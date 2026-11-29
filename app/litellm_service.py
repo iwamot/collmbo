@@ -4,7 +4,7 @@ This module provides functions to interact with the LiteLLM API.
 
 import logging
 import os
-from collections.abc import Coroutine, Iterator
+from collections.abc import AsyncIterator
 from importlib import import_module
 from typing import cast
 
@@ -45,7 +45,7 @@ if LITELLM_CALLBACK_MODULE_NAME is not None:
     litellm.callbacks = [callback_module.CallbackHandler()]
 
 
-def call_litellm_completion(
+async def call_litellm_completion(
     *,
     messages: list[dict],
     user: str,
@@ -95,15 +95,10 @@ def call_litellm_completion(
             param.strip() for param in LITELLM_DROP_PARAMS.split(",")
         ]
 
-    response = litellm.completion(**kwargs, **additional_kwargs)
-    # litellm types completion() as also returning a coroutine, which it does
-    # only when called with acompletion=True. This call never passes it.
-    if isinstance(response, Coroutine):
-        raise TypeError("litellm.completion() returned a coroutine")
-    return response
+    return await litellm.acompletion(**kwargs, **additional_kwargs)
 
 
-def start_litellm_stream(
+async def start_litellm_stream(
     *,
     temperature: float,
     messages: list[dict],
@@ -122,7 +117,7 @@ def start_litellm_stream(
     Returns:
         CustomStreamWrapper: The stream wrapper for the response.
     """
-    response = call_litellm_completion(
+    response = await call_litellm_completion(
         messages=messages,
         max_tokens=LLM_MAX_TOKENS,
         temperature=temperature,
@@ -135,12 +130,12 @@ def start_litellm_stream(
     return response
 
 
-def stream_reply_events(
+async def stream_reply_events(
     *,
     channel: str,
     user_id: str,
     messages: list[dict],
-) -> Iterator[ReplyEvent]:
+) -> AsyncIterator[ReplyEvent]:
     """
     Runs the reply with LiteLLM, turn by turn, and yields what it streams.
 
@@ -163,7 +158,7 @@ def stream_reply_events(
     rejected_tool_rounds = 0
     while True:
         tools = get_all_tools(channel=channel, user_id=user_id)
-        stream = start_litellm_stream(
+        stream = await start_litellm_stream(
             temperature=LLM_TEMPERATURE,
             messages=messages,
             user=user_id,
@@ -171,7 +166,7 @@ def stream_reply_events(
         )
         assistant_message = build_assistant_message()
         response_chunks: list = []
-        for chunk in stream:
+        async for chunk in stream:
             response_chunks.append(chunk)
             delta_content = extract_delta_content(cast("ModelResponse", chunk))
             if delta_content is None:
@@ -186,13 +181,16 @@ def stream_reply_events(
         if response_message is None or response_message.tool_calls is None:
             return
 
-        rejections = yield from process_tool_calls(
+        rejections: list[str] = []
+        async for event in process_tool_calls(
             response_message=response_message,
             assistant_message=assistant_message,
             messages=messages,
             tool_names=collect_tool_names(tools),
+            rejections=rejections,
             user_id=user_id,
-        )
+        ):
+            yield event
         match decide_after_tool_calls(rejections, rejected_tool_rounds):
             case AbandonReply(message=message):
                 raise RejectedToolCallsError(message)

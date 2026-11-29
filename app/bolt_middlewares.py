@@ -3,20 +3,21 @@ This module contains middleware functions for the Slack Bolt app.
 """
 
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 
-from slack_bolt import BoltContext, BoltResponse
-from slack_sdk.web import WebClient
+from slack_bolt import BoltResponse
+from slack_bolt.context.async_context import AsyncBoltContext
+from slack_sdk.web.async_client import AsyncWebClient
 
 from app.bolt_logic import extract_user_id_from_context, should_skip_event
 
 logger = logging.getLogger(__name__)
 
 
-def before_authorize(
+async def before_authorize(
     body: dict,
     payload: dict,
-    next_: Callable[[], None],
+    next_: Callable[[], Awaitable[None]],
 ) -> BoltResponse | None:
     """
     Skip message changed/deleted events to reduce unnecessary workload.
@@ -27,7 +28,7 @@ def before_authorize(
     Args:
         body (dict): The request body.
         payload (dict): The request payload.
-        next_ (Callable[[], None]): The next middleware function to call.
+        next_ (Callable[[], Awaitable[None]]): The next middleware function to call.
 
     Returns:
         Optional[BoltResponse]: A BoltResponse object if the event is skipped, None otherwise.
@@ -38,30 +39,30 @@ def before_authorize(
             f"for this message event (subtype: {payload.get('subtype')})"
         )
         return BoltResponse(status=200, body="")
-    next_()
+    await next_()
     return None
 
 
-def set_locale(
-    context: BoltContext,
-    client: WebClient,
-    next_: Callable[[], None],
+async def set_locale(
+    context: AsyncBoltContext,
+    client: AsyncWebClient,
+    next_: Callable[[], Awaitable[None]],
 ) -> None:
     """
     Set the locale for the user based on their Slack profile.
 
     Args:
-        context (BoltContext): The Bolt context object.
-        client (WebClient): The Slack WebClient instance.
-        next_ (Callable[[], None]): The next middleware function to call.
+        context (AsyncBoltContext): The Bolt context object.
+        client (AsyncWebClient): The Slack WebClient instance.
+        next_ (Callable[[], Awaitable[None]]): The next middleware function to call.
 
     Returns:
         None
     """
     if user_id := extract_user_id_from_context(context):
-        user_info = client.users_info(user=user_id, include_locale=True)
+        user_info = await client.users_info(user=user_id, include_locale=True)
         user: dict = user_info.get("user", {})
         context["locale"] = user.get("locale")
     else:
         context["locale"] = None
-    next_()
+    await next_()

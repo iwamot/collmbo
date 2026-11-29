@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from slack_sdk.errors import SlackApiError
-from slack_sdk.web import SlackResponse
+from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
 from app.litellm_logic import ToolUse
 
@@ -32,7 +32,7 @@ def is_message_too_long(error: SlackApiError) -> bool:
         bool: True if Slack answered `msg_too_long`; False for any other
             failure, including one that never carried a response.
     """
-    if not isinstance(error.response, SlackResponse):
+    if not isinstance(error.response, AsyncSlackResponse):
         return False
     reason = error.response.get("error")
     return isinstance(reason, str) and reason == "msg_too_long"

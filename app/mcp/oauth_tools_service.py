@@ -2,6 +2,7 @@
 Service functions for MCP OAuth session management.
 """
 
+import asyncio
 import time
 
 from strands.tools.mcp.mcp_client import MCPClient
@@ -205,9 +206,13 @@ async def fetch_mcp_oauth_tools(
     additional_headers = server_config.get("additional_headers", {})
     headers = create_bearer_auth_headers(token, additional_headers)
 
-    client = MCPClient(url=server_url, headers=headers)
-    with client:
-        mcp_tools = list_all_tools(client)
+    def list_tools() -> list:
+        client = MCPClient(url=server_url, headers=headers)
+        with client:
+            return list_all_tools(client)
+
+    # The strands MCP client is synchronous.
+    mcp_tools = await asyncio.to_thread(list_tools)
 
     for mcp_tool in mcp_tools:
         tool_spec = mcp_tool.tool_spec
@@ -222,7 +227,7 @@ async def fetch_mcp_oauth_tools(
     return tools
 
 
-def process_oauth_mcp_tool_call(
+async def process_oauth_mcp_tool_call(
     *,
     tool_call_id: str,
     tool_name: str,
@@ -252,9 +257,9 @@ def process_oauth_mcp_tool_call(
 
     additional_headers = server_config.get("additional_headers", {})
     headers = create_bearer_auth_headers(session["token"], additional_headers)
-    mcp_client = MCPClient(url=server_config["url"], headers=headers)
 
-    try:
+    def call() -> str:
+        mcp_client = MCPClient(url=server_config["url"], headers=headers)
         with mcp_client:
             result = mcp_client.call_tool_sync(
                 tool_use_id=tool_call_id,
@@ -262,6 +267,10 @@ def process_oauth_mcp_tool_call(
                 arguments=arguments,
             )
         return render_tool_result(result)
+
+    try:
+        # The strands MCP client is synchronous.
+        return await asyncio.to_thread(call)
     except MCPClientInitializationError as err:
         # MCP client failed to initialize, likely due to authentication error
         # Clear the invalid session and cached tools

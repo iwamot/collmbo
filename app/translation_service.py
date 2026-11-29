@@ -32,7 +32,7 @@ LOCALE_TO_LANG = {
 _translation_result_cache: dict[str, str] = {}
 
 
-def translate(locale: str | None, text: str) -> str:
+async def translate(locale: str | None, text: str) -> str:
     """
     Translate the given text into the language specified by the locale.
 
@@ -55,7 +55,7 @@ def translate(locale: str | None, text: str) -> str:
     if cached_result is not None:
         return cached_result
 
-    response = call_litellm_completion(
+    response = await call_litellm_completion(
         messages=build_translation_messages(lang, text),
         temperature=1,
         user="system",

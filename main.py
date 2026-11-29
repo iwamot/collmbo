@@ -2,19 +2,19 @@
 This module is the entry point for Collmbo, the Slack chatbot.
 
 It initializes the Slack Bolt app, sets up signal handlers for graceful shutdown,
-and starts the Socket Mode handler.
+and runs the Socket Mode handler on an asyncio event loop.
 """
 
+import asyncio
 import logging
 import os
 import re
 import signal
-import sys
 import warnings
-from types import FrameType
 
-from slack_bolt import Ack, App
-from slack_bolt.adapter.socket_mode import SocketModeHandler
+from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
+from slack_bolt.app.async_app import AsyncApp
+from slack_bolt.context.ack.async_ack import AsyncAck
 
 from app.bolt_listeners import (
     handle_app_home_opened,
@@ -32,7 +32,7 @@ from app.mcp.shared_tools_service import start_shared_mcp_tools_refresh_loop
 logger = logging.getLogger(__name__)
 
 
-def main() -> None:
+async def main() -> None:
     """
     Main entry point for Collmbo, the Slack chatbot application.
 
@@ -52,14 +52,20 @@ def main() -> None:
     app = create_bolt_app(os.environ["SLACK_BOT_TOKEN"], USE_SLACK_LOCALE)
     append_rate_limit_retry_handler(app.client.retry_handlers, 2)
 
-    start_shared_mcp_tools_refresh_loop()
+    refresh = await start_shared_mcp_tools_refresh_loop()
 
-    slack_handler = SocketModeHandler(app, os.environ["SLACK_APP_TOKEN"])
-    register_signal_handlers(slack_handler)
-    slack_handler.start()
+    slack_handler = AsyncSocketModeHandler(app, os.environ["SLACK_APP_TOKEN"])
+    await slack_handler.connect_async()
+    await wait_for_shutdown_signal()
+    shutdown_all_oauth_pollers()
+    refresh.cancel()
+    try:
+        await slack_handler.close_async()
+    except Exception:
+        logger.debug("Failed to close slack handler", exc_info=True)
 
 
-def create_bolt_app(slack_bot_token: str, use_slack_locale: bool) -> App:
+def create_bolt_app(slack_bot_token: str, use_slack_locale: bool) -> AsyncApp:
     """
     Create and configure a Slack Bolt app instance.
 
@@ -68,9 +74,9 @@ def create_bolt_app(slack_bot_token: str, use_slack_locale: bool) -> App:
         use_slack_locale (bool): Whether to use Slack's locale preference.
 
     Returns:
-        App: The configured Slack Bolt app instance.
+        AsyncApp: The configured Slack Bolt app instance.
     """
-    app = App(
+    app = AsyncApp(
         token=slack_bot_token,
         before_authorize=before_authorize,
         process_before_response=True,
@@ -93,44 +99,35 @@ def create_bolt_app(slack_bot_token: str, use_slack_locale: bool) -> App:
     return app
 
 
-def just_ack(ack: Ack) -> None:
+async def just_ack(ack: AsyncAck) -> None:
     """
     A simple acknowledgment function that does nothing.
 
     This is used as a placeholder for the ack parameter in Slack Bolt events.
 
     Args:
-        ack (Ack): The acknowledgment function provided by Slack Bolt.
+        ack (AsyncAck): The acknowledgment function provided by Slack Bolt.
 
     Returns:
         None
     """
-    ack()
+    await ack()
 
 
-def register_signal_handlers(slack_handler: SocketModeHandler) -> None:
+async def wait_for_shutdown_signal() -> None:
     """
-    Register signal handlers for graceful shutdown.
-
-    Args:
-        slack_handler (SocketModeHandler): The active SocketModeHandler instance to shut down.
+    Wait until the process is asked to stop (SIGTERM or SIGINT).
 
     Returns:
         None
     """
-
-    def handler(signum: int, _: FrameType | None) -> None:
-        logger.info("Received %s, shutting down...", signal.Signals(signum).name)
-        shutdown_all_oauth_pollers()
-        try:
-            slack_handler.close()
-        except Exception:
-            logger.debug("Failed to close slack handler", exc_info=True)
-        sys.exit(0)
-
+    loop = asyncio.get_running_loop()
+    stop = asyncio.Event()
     for signum in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(signum, handler)
+        loop.add_signal_handler(signum, stop.set)
+    await stop.wait()
+    logger.info("Received a shutdown signal, shutting down...")
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())

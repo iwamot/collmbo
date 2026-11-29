@@ -62,7 +62,8 @@ class CancellableTokenPoller(TokenPoller):
             if self.cancelled:
                 raise asyncio.CancelledError("Token polling was cancelled")
 
-            resp = self.polling_func()
+            # The AgentCore Identity client is boto3, which blocks.
+            resp = await asyncio.to_thread(self.polling_func)
             if resp is not None:
                 self.logger.info("Token is ready")
                 return resp
@@ -176,9 +177,9 @@ async def initiate_oauth_flow_with_callback(
     provider_name: str,
     scopes: list[str],
     callback_url: str,
-    on_auth_url_callback: Callable[[str, str], None],
+    on_auth_url_callback: Callable[[str, str], Awaitable[None]],
     on_token_callback: Callable[[str], Awaitable[None]],
-    on_timeout_callback: Callable[[], None] | None = None,
+    on_timeout_callback: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
     """
     Initiate OAuth flow using callbacks for auth URL and token.
@@ -207,7 +208,8 @@ async def initiate_oauth_flow_with_callback(
 
     # Create or update workload identity with callback URL
     callback_urls = [callback_url] if callback_url else []
-    identity_token = create_workload_identity_token(
+    identity_token = await asyncio.to_thread(
+        create_workload_identity_token,
         client=client,
         workload_name=workload_name,
         agentcore_user_id=agentcore_user_id,
@@ -235,6 +237,9 @@ async def initiate_oauth_flow_with_callback(
     key = create_poller_key(user_id, server_name)
     active_oauth_pollers[key] = poller
 
+    async def on_auth_url(auth_url: str) -> None:
+        await on_auth_url_callback(auth_url, oauth_verification_code)
+
     try:
         # Check if cancelled before starting token retrieval
         if poller.cancelled:
@@ -244,9 +249,7 @@ async def initiate_oauth_flow_with_callback(
             provider_name=provider_name,
             scopes=scopes,
             agent_identity_token=identity_token,
-            on_auth_url=lambda auth_url: on_auth_url_callback(
-                auth_url, oauth_verification_code
-            ),
+            on_auth_url=on_auth_url,
             auth_flow="USER_FEDERATION",
             callback_url=callback_url,
             custom_state=agentcore_user_id_without_last8,
@@ -262,7 +265,7 @@ async def initiate_oauth_flow_with_callback(
     except TimeoutError:
         # Timeout occurred - reset UI state
         if on_timeout_callback:
-            on_timeout_callback()
+            await on_timeout_callback()
     finally:
         # Remove poller from active list
         active_oauth_pollers.pop(key, None)

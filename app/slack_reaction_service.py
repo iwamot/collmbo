@@ -11,8 +11,8 @@ from __future__ import annotations
 
 import logging
 
-from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
+from slack_sdk.web.async_client import AsyncWebClient
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +25,7 @@ class WaitingReaction:
 
     def __init__(
         self,
-        client: WebClient,
+        client: AsyncWebClient,
         *,
         channel_id: str,
         message_ts: str,
@@ -34,7 +34,7 @@ class WaitingReaction:
         Bind the marker to the post it will sit on.
 
         Args:
-            client (WebClient): The Slack Web API client.
+            client (AsyncWebClient): The Slack Web API client.
             channel_id (str): The ID of the channel holding the post.
             message_ts (str): The timestamp of the post to mark.
         """
@@ -43,7 +43,7 @@ class WaitingReaction:
         self._message_ts = message_ts
         self._active = False
 
-    def add(self) -> None:
+    async def add(self) -> None:
         """
         Put the marker on the post; a failure just leaves it off.
 
@@ -51,7 +51,7 @@ class WaitingReaction:
             None
         """
         try:
-            self._client.reactions_add(
+            await self._client.reactions_add(
                 channel=self._channel_id,
                 timestamp=self._message_ts,
                 name=WAITING_REACTION,
@@ -61,7 +61,7 @@ class WaitingReaction:
             return
         self._active = True
 
-    def clear(self) -> None:
+    async def clear(self) -> None:
         """
         Take the marker off the post. Idempotent — later calls no-op.
 
@@ -72,7 +72,7 @@ class WaitingReaction:
             return
         self._active = False
         try:
-            self._client.reactions_remove(
+            await self._client.reactions_remove(
                 channel=self._channel_id,
                 timestamp=self._message_ts,
                 name=WAITING_REACTION,

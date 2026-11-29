@@ -2,7 +2,7 @@
 
 ## Usage
 
-1. Create a [custom callback](https://docs.litellm.ai/docs/observability/custom_callback) module.
+1. Create a [custom callback](https://docs.litellm.ai/docs/observability/custom_callback) module. Collmbo calls LiteLLM asynchronously, so a completed call reaches `async_log_success_event` and a failed one `async_log_failure_event`, not their synchronous counterparts. `log_pre_api_call` is called as before, and the per-chunk stream hooks (`log_stream_event`, `async_log_stream_event`) are not called.
 2. Set your module name in the environment variable `LITELLM_CALLBACK_MODULE_NAME`.
 3. Run Collmbo.
 4. Send a message in Slack.

@@ -2,12 +2,10 @@
 Service functions for MCP servers with OAuth authentication.
 """
 
-import asyncio
-import concurrent.futures
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 
-from slack_sdk import WebClient
+from slack_sdk.web.async_client import AsyncWebClient
 
 from app.mcp.agentcore_service import (
     cancel_oauth_polling,
@@ -33,25 +31,11 @@ user_oauth_urls: dict[str, dict[str, str]] = {}
 user_oauth_verification_codes: dict[str, dict[str, str]] = {}
 
 
-def has_running_loop() -> bool:
-    """
-    Check if there's a running asyncio event loop.
-
-    Returns:
-        bool: True if there's a running loop, False otherwise.
-    """
-    try:
-        asyncio.get_running_loop()
-        return True
-    except RuntimeError:
-        return False
-
-
 def create_auth_url_callback(
-    client: WebClient,
+    client: AsyncWebClient,
     user_id: str,
     server_name: str,
-    on_update: Callable,
+    on_update: Callable[[AsyncWebClient, str], Awaitable[None]],
 ):
     """
     Create callback function for handling auth URL.
@@ -66,7 +50,7 @@ def create_auth_url_callback(
         Callable: Auth URL callback function.
     """
 
-    def on_auth_url_callback(auth_url: str, oauth_verification_code: str):
+    async def on_auth_url_callback(auth_url: str, oauth_verification_code: str):
         # Check if OAuth was cancelled before setting auth URL
         if get_oauth_polling_status(user_id, server_name):
             set_user_oauth_url(
@@ -79,17 +63,17 @@ def create_auth_url_callback(
                 server_name=server_name,
                 oauth_verification_code=oauth_verification_code,
             )
-            on_update(client, user_id)
+            await on_update(client, user_id)
 
     return on_auth_url_callback
 
 
 def create_token_callback(
-    client: WebClient,
+    client: AsyncWebClient,
     user_id: str,
     server_name: str,
     server_url: str,
-    on_update: Callable,
+    on_update: Callable[[AsyncWebClient, str], Awaitable[None]],
 ):
     """
     Create callback function for handling OAuth token.
@@ -118,7 +102,7 @@ def create_token_callback(
 
         clear_user_oauth_url(user_id, server_name)
         clear_user_oauth_oauth_verification_code(user_id, server_name)
-        on_update(client, user_id)
+        await on_update(client, user_id)
 
         try:
             await fetch_mcp_oauth_tools(
@@ -127,7 +111,7 @@ def create_token_callback(
                 server_url=server_url,
                 token=token,
             )
-            on_update(client, user_id)
+            await on_update(client, user_id)
         except Exception:
             # If tool fetching fails, clear the session to return to disabled state
             clear_user_oauth_session(user_id, server_name)
@@ -138,10 +122,10 @@ def create_token_callback(
 
 
 def create_timeout_callback(
-    client: WebClient,
+    client: AsyncWebClient,
     user_id: str,
     server_name: str,
-    on_update: Callable,
+    on_update: Callable[[AsyncWebClient, str], Awaitable[None]],
 ):
     """
     Create callback function for handling OAuth timeout.
@@ -156,19 +140,19 @@ def create_timeout_callback(
         Callable: Timeout callback function.
     """
 
-    def on_timeout_callback():
+    async def on_timeout_callback():
         clear_user_oauth_url(user_id, server_name)
         clear_user_oauth_oauth_verification_code(user_id, server_name)
-        on_update(client, user_id)
+        await on_update(client, user_id)
 
     return on_timeout_callback
 
 
-def enable_user_oauth_session(
-    client: WebClient,
+async def enable_user_oauth_session(
+    client: AsyncWebClient,
     user_id: str,
     server_index: int,
-    on_update: Callable,
+    on_update: Callable[[AsyncWebClient, str], Awaitable[None]],
 ) -> None:
     """
     Enable OAuth session for a user and server.
@@ -183,7 +167,7 @@ def enable_user_oauth_session(
     server_name = server["name"]
 
     set_user_oauth_url_as_processing(user_id, server_name)
-    on_update(client, user_id)
+    await on_update(client, user_id)
 
     on_auth_url_callback = create_auth_url_callback(
         client=client,
@@ -209,33 +193,25 @@ def enable_user_oauth_session(
     if not provider_name:
         raise ValueError(f"Invalid AgentCore provider for server: {server_name}")
 
-    async def run_oauth_flow():
-        await initiate_oauth_flow_with_callback(
-            region=get_agentcore_region(),
-            workload_name=get_workload_name(),
-            user_id=user_id,
-            server_name=server_name,
-            provider_name=provider_name,
-            scopes=server.get("scopes", []),
-            callback_url=get_oauth_callback_url(),
-            on_auth_url_callback=on_auth_url_callback,
-            on_token_callback=on_token_callback,
-            on_timeout_callback=on_timeout_callback,
-        )
-
-    if has_running_loop():
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            future = executor.submit(asyncio.run, run_oauth_flow())
-            future.result()
-    else:
-        asyncio.run(run_oauth_flow())
+    await initiate_oauth_flow_with_callback(
+        region=get_agentcore_region(),
+        workload_name=get_workload_name(),
+        user_id=user_id,
+        server_name=server_name,
+        provider_name=provider_name,
+        scopes=server.get("scopes", []),
+        callback_url=get_oauth_callback_url(),
+        on_auth_url_callback=on_auth_url_callback,
+        on_token_callback=on_token_callback,
+        on_timeout_callback=on_timeout_callback,
+    )
 
 
-def disable_user_oauth_session(
-    client: WebClient,
+async def disable_user_oauth_session(
+    client: AsyncWebClient,
     user_id: str,
     server_index: int,
-    on_update: Callable,
+    on_update: Callable[[AsyncWebClient, str], Awaitable[None]],
 ) -> None:
     """
     Disable OAuth session for a user and server.
@@ -250,14 +226,14 @@ def disable_user_oauth_session(
     clear_user_oauth_session(user_id, server["name"])
     clear_user_oauth_url(user_id, server["name"])
     clear_user_oauth_oauth_verification_code(user_id, server["name"])
-    on_update(client, user_id)
+    await on_update(client, user_id)
 
 
-def cancel_user_oauth_polling(
-    client: WebClient,
+async def cancel_user_oauth_polling(
+    client: AsyncWebClient,
     user_id: str,
     server_index: int,
-    on_update: Callable,
+    on_update: Callable[[AsyncWebClient, str], Awaitable[None]],
 ) -> None:
     """
     Cancel OAuth polling for a user and server.
@@ -279,7 +255,7 @@ def cancel_user_oauth_polling(
     clear_user_oauth_oauth_verification_code(user_id, server_name)
 
     # Update the UI
-    on_update(client, user_id)
+    await on_update(client, user_id)
 
 
 def set_user_oauth_url(user_id: str, server_name: str, auth_url: str) -> None:

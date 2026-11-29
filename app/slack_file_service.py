@@ -6,7 +6,7 @@ import httpx
 from slack_sdk.errors import SlackApiError
 
 
-def get_slack_file_content(
+async def get_slack_file_content(
     *,
     url: str,
     token: str,
@@ -23,12 +23,8 @@ def get_slack_file_content(
     Returns:
         - bytes: The content of the Slack file.
     """
-    response = httpx.get(
-        url,
-        headers={"Authorization": f"Bearer {token}"},
-        timeout=10,
-        follow_redirects=True,
-    )
+    async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
+        response = await client.get(url, headers={"Authorization": f"Bearer {token}"})
     if response.status_code != 200:
         raise SlackApiError(
             f"Request to {url} failed with status code {response.status_code}", response

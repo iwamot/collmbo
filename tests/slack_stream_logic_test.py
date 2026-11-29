@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
-from slack_sdk.web import SlackResponse
+from slack_sdk.web.async_client import AsyncWebClient
+from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
 from app.litellm_logic import ToolUse
 from app.slack_stream_logic import (
@@ -97,8 +97,8 @@ def test_a_drained_list_is_the_callers_own():
 
 
 def _stream_error(data: dict) -> SlackApiError:
-    response = SlackResponse(
-        client=WebClient(),
+    response = AsyncSlackResponse(
+        client=AsyncWebClient(),
         http_verb="POST",
         api_url="https://slack.com/api/chat.appendStream",
         req_args={},

@@ -2,15 +2,15 @@
 This module contains logic for handling Slack events and interactions.
 """
 
-from slack_bolt import BoltContext
 from slack_bolt.authorization.authorize_result import AuthorizeResult
+from slack_bolt.context.base_context import BaseContext
 from slack_bolt.request.payload_utils import is_event
-from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
+from slack_sdk.http_retry.builtin_async_handlers import AsyncRateLimitErrorRetryHandler
 
 
 def append_rate_limit_retry_handler(retry_handlers: list, max_retry_count: int) -> None:
     """
-    Append a RateLimitErrorRetryHandler to the list of retry handlers.
+    Append an AsyncRateLimitErrorRetryHandler to the list of retry handlers.
 
     Args:
         retry_handlers (list): The list of existing retry handlers.
@@ -19,7 +19,9 @@ def append_rate_limit_retry_handler(retry_handlers: list, max_retry_count: int) 
     Returns:
         None
     """
-    retry_handlers.append(RateLimitErrorRetryHandler(max_retry_count=max_retry_count))
+    retry_handlers.append(
+        AsyncRateLimitErrorRetryHandler(max_retry_count=max_retry_count)
+    )
 
 
 def should_skip_event(body: dict, payload: dict) -> bool:
@@ -40,12 +42,12 @@ def should_skip_event(body: dict, payload: dict) -> bool:
     )
 
 
-def extract_user_id_from_context(context: BoltContext) -> str | None:
+def extract_user_id_from_context(context: BaseContext) -> str | None:
     """
     Extract the user ID from a Bolt context object.
 
     Args:
-        context (BoltContext): The Bolt context object.
+        context (BaseContext): The Bolt context object.
 
     Returns:
         Optional[str]: The user ID if available, None otherwise.
