@@ -134,10 +134,10 @@ PROMPT_CACHING_TTL = get_env("PROMPT_CACHING_TTL")
 # Redaction
 REDACTION_ENABLED = get_env("REDACTION_ENABLED", "false") == "true"
 REDACT_EMAIL_PATTERN = get_env(
-    "REDACT_EMAIL_PATTERN", r"\b[A-Za-z0-9.*%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
+    "REDACT_EMAIL_PATTERN", r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
 )
 REDACT_PHONE_PATTERN = get_env(
-    "REDACT_PHONE_PATTERN", r"\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b"
+    "REDACT_PHONE_PATTERN", r"(?<!\d)\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b"
 )
 REDACT_CREDIT_CARD_PATTERN = get_env(
     "REDACT_CREDIT_CARD_PATTERN", r"\b\d{4}[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}\b"

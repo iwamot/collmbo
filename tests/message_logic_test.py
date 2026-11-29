@@ -4,6 +4,7 @@ from itertools import product
 
 import pytest
 
+from app.env import REDACT_EMAIL_PATTERN, REDACT_PHONE_PATTERN
 from app.message_logic import (
     build_assistant_message,
     build_image_url_item,
@@ -399,6 +400,62 @@ def test_maybe_redact_string(
     )
 
     assert result == expected_output
+
+
+def redact_with(pattern: str, replacement: str, text: str) -> str:
+    return maybe_redact_string(
+        input_string=text, patterns=[(pattern, replacement)], redaction_enabled=True
+    )
+
+
+@pytest.mark.parametrize(
+    "char, position, domain",
+    list(product("aZ9._%+-", ("middle", "end"), ("example.com", "mail.example.co.jp"))),
+)
+def test_default_email_pattern_replaces_the_whole_address(char, position, domain):
+    local = f"first{char}last" if position == "middle" else f"first{char}"
+    text = f"write to {local}@{domain} today"
+    assert redact_with(REDACT_EMAIL_PATTERN, "[EMAIL]", text) == (
+        "write to [EMAIL] today"
+    )
+
+
+def test_default_email_pattern_replaces_both_halves_of_a_mailto_link():
+    text = "[taro_yamada@example.com](mailto:taro_yamada@example.com)"
+    assert redact_with(REDACT_EMAIL_PATTERN, "[EMAIL]", text) == (
+        "[[EMAIL]](mailto:[EMAIL])"
+    )
+
+
+@pytest.mark.parametrize(
+    "area, first, second",
+    list(product(("555", "(555)"), ("", "-", ".", " "), ("", "-", ".", " "))),
+)
+def test_default_phone_pattern_replaces_a_standalone_number(area, first, second):
+    text = f"call {area}{first}123{second}4567 now"
+    assert redact_with(REDACT_PHONE_PATTERN, "[PHONE]", text) == "call [PHONE] now"
+
+
+@pytest.mark.parametrize(
+    "first, second, before, after",
+    [
+        (first, second, before, after)
+        for first, second, before, after in product(
+            ("", "-", ".", " "), ("", "-", ".", " "), ("", "1"), ("", "1", "x")
+        )
+        if before or after
+    ],
+)
+def test_default_phone_pattern_leaves_a_number_inside_a_longer_run(
+    first, second, before, after
+):
+    text = f"id {before}555{first}123{second}4567{after} end"
+    assert redact_with(REDACT_PHONE_PATTERN, "[PHONE]", text) == text
+
+
+def test_default_phone_pattern_leaves_a_slack_permalink():
+    text = "https://example.slack.com/archives/C1/p1764392000123456"
+    assert redact_with(REDACT_PHONE_PATTERN, "[PHONE]", text) == text
 
 
 def test_a_post_forwarding_a_message_is_read_with_what_it_forwards():
