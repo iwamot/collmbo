@@ -6,9 +6,7 @@ import asyncio
 import logging
 import os
 
-from strands.tools.mcp.mcp_client import MCPClient
-
-from app.mcp.client_service import list_all_tools
+from app.mcp.client_service import call_tool, list_all_tools
 from app.mcp.config_logic import build_bearer_headers
 from app.mcp.config_service import get_bearer_servers, get_no_auth_servers
 from app.mcp.tools_logic import render_tool_result, transform_mcp_spec_to_classic_tool
@@ -20,7 +18,7 @@ REFRESH_INTERVAL_SECONDS = 3600
 shared_mcp_tools: list[dict] = []
 
 
-def _load_server_tools(
+async def _load_server_tools(
     *,
     url: str,
     headers: dict[str, str] | None,
@@ -39,20 +37,17 @@ def _load_server_tools(
     Returns:
         list[dict]: Tools in classic format.
     """
-    client = MCPClient(url=url, headers=headers)
-    with client:
-        tools = list_all_tools(client)
     return [
         transform_mcp_spec_to_classic_tool(
-            mcp_spec=tool.tool_spec,
+            mcp_spec=tool,
             auth_type=auth_type,
             server_index=server_index,
         )
-        for tool in tools
+        for tool in await list_all_tools(url, headers)
     ]
 
 
-def load_shared_mcp_tools() -> None:
+async def load_shared_mcp_tools() -> None:
     """
     Loads tools from servers Collmbo authenticates itself (none and bearer)
     and updates the cache.
@@ -63,7 +58,7 @@ def load_shared_mcp_tools() -> None:
         url = server["url"]
         try:
             result.extend(
-                _load_server_tools(
+                await _load_server_tools(
                     url=url, headers=None, auth_type="none", server_index=idx
                 )
             )
@@ -81,7 +76,7 @@ def load_shared_mcp_tools() -> None:
             continue
         try:
             result.extend(
-                _load_server_tools(
+                await _load_server_tools(
                     url=url, headers=headers, auth_type="bearer", server_index=idx
                 )
             )
@@ -108,12 +103,12 @@ async def start_shared_mcp_tools_refresh_loop() -> asyncio.Task[None]:
         asyncio.Task[None]: The refresh loop, for the caller to cancel on
             shutdown.
     """
-    await asyncio.to_thread(load_shared_mcp_tools)
+    await load_shared_mcp_tools()
 
     async def refresh_loop() -> None:
         while True:
             await asyncio.sleep(REFRESH_INTERVAL_SECONDS)
-            await asyncio.to_thread(load_shared_mcp_tools)
+            await load_shared_mcp_tools()
             logger.info(f"Shared MCP tools refreshed: {len(shared_mcp_tools)} tools")
 
     return asyncio.create_task(refresh_loop(), name="shared-mcp-tools-refresh")
@@ -122,17 +117,15 @@ async def start_shared_mcp_tools_refresh_loop() -> asyncio.Task[None]:
 async def process_shared_mcp_tool_call(
     *,
     server_url: str,
-    tool_call_id: str,
     tool_name: str,
     arguments: dict,
     headers: dict[str, str] | None = None,
 ) -> str:
     """
-    Processes a shared MCP tool call by creating an MCP client.
+    Processes a shared MCP tool call.
 
     Args:
         server_url (str): The URL of the MCP server.
-        tool_call_id (str): The ID of the tool call.
         tool_name (str): The name of the tool to call.
         arguments (dict): The arguments to pass to the function.
         headers (Optional[dict[str, str]]): Headers to send (e.g. a bearer
@@ -141,16 +134,7 @@ async def process_shared_mcp_tool_call(
     Returns:
         str: The response from the tool call.
     """
-
-    def call() -> str:
-        mcp_client = MCPClient(url=server_url, headers=headers)
-        with mcp_client:
-            result = mcp_client.call_tool_sync(
-                tool_use_id=tool_call_id,
-                name=tool_name,
-                arguments=arguments,
-            )
-        return render_tool_result(result)
-
-    # The strands MCP client is synchronous.
-    return await asyncio.to_thread(call)
+    result = await call_tool(
+        url=server_url, headers=headers, name=tool_name, arguments=arguments
+    )
+    return render_tool_result(result)
