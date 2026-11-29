@@ -2,13 +2,13 @@
 This module contains functions to handle message logic.
 """
 
-import base64
 import re
 from collections.abc import Mapping
 
 from slack_as_markdown import message_as_markdown, mrkdwn_as_markdown
 
 from app.litellm_logic import ToolUse
+from app.slack_file_logic import FileBlock
 
 
 def is_reply_from_bot(reply: dict, bot_user_id: str | None) -> bool:
@@ -162,45 +162,6 @@ def build_tool_message(*, tool_call_id: str, name: str, content: str) -> dict:
     }
 
 
-def build_image_url_item(mime_type: str, image_bytes: bytes) -> dict:
-    """
-    Build an image URL item for the bot.
-
-    Args:
-        - mime_type (str): The MIME type of the image.
-        - image_bytes (bytes): The image data in bytes.
-
-    Returns:
-        - dict: The image URL content as a dictionary with "type" and "image_url".
-    """
-    encoded_image = base64.b64encode(image_bytes).decode("utf-8")
-    return {
-        "type": "image_url",
-        "image_url": {"url": f"data:{mime_type};base64,{encoded_image}"},
-    }
-
-
-def build_pdf_file_item(filename: str | None, pdf_bytes: bytes) -> dict:
-    """
-    Build a PDF file item for the bot.
-
-    Args:
-        - filename (Optional[str]): The name of the PDF file.
-        - pdf_bytes (bytes): The PDF data in bytes.
-
-    Returns:
-        - dict: The PDF file content as a dictionary with "type" and "file".
-    """
-    encoded_pdf = base64.b64encode(pdf_bytes).decode("utf-8")
-    return {
-        "type": "file",
-        "file": {
-            "filename": filename or "unnamed.pdf",
-            "file_data": f"data:application/pdf;base64,{encoded_pdf}",
-        },
-    }
-
-
 def remove_bot_mention(text: str, bot_user_id: str | None) -> str:
     """
     Remove the bot mention from the text.
@@ -321,6 +282,8 @@ def _said(
     `collect_user_ids` reads to know who there is to name. The bot's own
     replies carry no speaker: they become the assistant's turns, and a
     speaker there is something the model would copy into its next reply.
+    Everyone else's replies name the files they show, which the bot's own
+    never carry.
 
     Args:
         reply (dict): A message from the thread.
@@ -332,15 +295,168 @@ def _said(
         str: The reply's words, behind its speaker's mention unless the bot
             sent it.
     """
-    text = remove_bot_mention(message_as_markdown(reply), bot_user_id)
+    from_bot = is_reply_from_bot(reply, bot_user_id)
+    shown = message_as_markdown(reply)
+    if not from_bot:
+        shown = _with_file_names(reply, shown)
+    text = remove_bot_mention(shown, bot_user_id)
     text = maybe_redact_string(
         input_string=text,
         patterns=redact_patterns,
         redaction_enabled=redaction_enabled,
     )
-    if is_reply_from_bot(reply, bot_user_id):
+    if from_bot:
         return text
     return build_slack_user_prefixed_text(reply, text)
+
+
+def _with_file_names(reply: dict, spoken: str) -> str:
+    """
+    Name the files a reply shows, under what it said.
+
+    A thread shows a file by name whether or not its bytes are anywhere
+    the model can read them, so the name travels either way: an image a
+    person sent reaches the model as the picture and nothing else, and a
+    file nobody downloaded — one an app uploaded, one of a kind Collmbo does
+    not take, one too large for the payload — would otherwise not reach it
+    at all.
+
+    Args:
+        reply (dict): A Slack reply.
+        spoken (str): What the reply says.
+
+    Returns:
+        str: The reply's words and the files it shows.
+    """
+    shown = "\n".join(_file_lines(reply))
+    return "\n\n".join(part for part in (spoken, shown) if part)
+
+
+def _file_lines(reply: dict) -> list[str]:
+    """
+    Name the files a reply shows, in the order it shows them.
+
+    A file is shown under its title, which is its file name unless someone
+    gave it one of its own; where the two differ, the thread shows the
+    title and the name is what the file downloads as, so both travel.
+
+    Args:
+        reply (dict): A Slack reply.
+
+    Returns:
+        list[str]: One line per file; a file Slack names in neither field
+            is left out.
+    """
+    files = reply.get("files")
+    if not isinstance(files, list):
+        return []
+    lines = []
+    for file in files:
+        if not isinstance(file, dict):
+            continue
+        name = file.get("name")
+        title = file.get("title")
+        name = name if isinstance(name, str) and name else ""
+        title = title if isinstance(title, str) and title else ""
+        if title and name and title != name:
+            lines.append(f"[file: {title} ({name})]")
+        elif title or name:
+            lines.append(f"[file: {title or name}]")
+    return lines
+
+
+def build_reply_messages(
+    replies: list[dict],
+    bot_user_id: str | None,
+    *,
+    file_blocks_by_id: Mapping[str, FileBlock],
+    redact_patterns: list[tuple[str, str]],
+    redaction_enabled: bool,
+    display_names: Mapping[str, str],
+) -> list[dict]:
+    """
+    Turn the thread's replies into the conversation the model is given.
+
+    The bot's replies at either end are dropped: trailing ones (a loading
+    reply among them) answer nothing yet, and leading ones, which a cut can
+    leave at the start, would open the conversation on an assistant message,
+    which some models (Nova) refuse. The bot's
+    own replies become assistant messages, and everyone else's become user
+    messages carrying the reply's text and the files downloaded for it:
+    documents ahead of the text, because Bedrock Converse refuses a cache
+    point right after a document and the cache point goes on a message's
+    last item, and images and videos behind it.
+
+    Args:
+        replies (list[dict]): Slack replies in chronological order.
+        bot_user_id (str | None): The bot's user ID.
+        file_blocks_by_id (Mapping[str, FileBlock]): Downloaded files by
+            Slack file ID.
+        redact_patterns (list[tuple[str, str]]): (regex, replacement) pairs.
+        redaction_enabled (bool): Whether to apply the patterns.
+        display_names (Mapping[str, str]): Names by Slack ID.
+
+    Returns:
+        list[dict]: The messages, in chronological order.
+    """
+    start, end = 0, len(replies)
+    while end and is_reply_from_bot(replies[end - 1], bot_user_id):
+        end -= 1
+    while start < end and is_reply_from_bot(replies[start], bot_user_id):
+        start += 1
+    messages: list[dict] = []
+    for reply in replies[start:end]:
+        text = build_reply_text(
+            reply,
+            bot_user_id,
+            redact_patterns=redact_patterns,
+            redaction_enabled=redaction_enabled,
+            display_names=display_names,
+        )
+        if is_reply_from_bot(reply, bot_user_id):
+            messages.append(build_assistant_message(text))
+            continue
+        documents, media = _file_items_of(reply, file_blocks_by_id)
+        messages.append(
+            build_user_message([*documents, {"type": "text", "text": text}, *media])
+        )
+    return messages
+
+
+def _file_items_of(
+    reply: dict, file_blocks_by_id: Mapping[str, FileBlock]
+) -> tuple[list[dict], list[dict]]:
+    """
+    Find the content items downloaded for a reply's files.
+
+    Args:
+        reply (dict): A Slack reply.
+        file_blocks_by_id (Mapping[str, FileBlock]): Downloaded files by
+            Slack file ID.
+
+    Returns:
+        tuple[list[dict], list[dict]]: The document items, then the image
+            and video items, each in the order the reply lists its files.
+    """
+    documents: list[dict] = []
+    media: list[dict] = []
+    files = reply.get("files")
+    if not isinstance(files, list):
+        return documents, media
+    for file in files:
+        if not isinstance(file, dict):
+            continue
+        file_id = file.get("id")
+        if not isinstance(file_id, str):
+            continue
+        block = file_blocks_by_id.get(file_id)
+        if block is None:
+            continue
+        if block.modality == "document":
+            documents.append(block.item)
+        else:
+            media.append(block.item)
+    return documents, media
 
 
 def collect_user_ids(replies: list[dict], bot_user_id: str | None) -> set[str]:
