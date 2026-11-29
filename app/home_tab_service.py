@@ -4,7 +4,7 @@ Service functions for home tab that have side effects or external dependencies.
 
 import logging
 
-from slack_sdk import WebClient
+from slack_sdk.web.async_client import AsyncWebClient
 
 from app.home_tab_logic import build_home_tab_view
 from app.mcp.config_service import get_mcp_config
@@ -20,19 +20,19 @@ from app.mcp.oauth_tools_service import (
 logger = logging.getLogger(__name__)
 
 
-def get_user_timezone(client: WebClient, user_id: str) -> str:
+async def get_user_timezone(client: AsyncWebClient, user_id: str) -> str:
     """
     Get user's timezone from Slack API.
 
     Args:
-        client (WebClient): Slack WebClient instance.
+        client (AsyncWebClient): Slack WebClient instance.
         user_id (str): User ID.
 
     Returns:
         str: User's timezone string (defaults to UTC if unavailable).
     """
     try:
-        user_info = client.users_info(user=user_id)
+        user_info = await client.users_info(user=user_id)
         if user_info.get("ok"):
             user_data = user_info.get("user")
             if user_data and hasattr(user_data, "get"):
@@ -42,8 +42,8 @@ def get_user_timezone(client: WebClient, user_id: str) -> str:
     return "UTC"
 
 
-def update_home_tab(
-    client: WebClient,
+async def update_home_tab(
+    client: AsyncWebClient,
     user_id: str,
     error_message: str | None = None,
 ) -> None:
@@ -51,11 +51,11 @@ def update_home_tab(
     Update home tab by fetching all data from mcp_service.
 
     Args:
-        client (WebClient): Slack WebClient instance.
+        client (AsyncWebClient): Slack WebClient instance.
         user_id (str): User ID.
         error_message (str, optional): Error message to display.
     """
-    user_tz = get_user_timezone(client, user_id)
+    user_tz = await get_user_timezone(client, user_id)
     view = build_home_tab_view(
         mcp_config=get_mcp_config(),
         user_oauth_urls=get_user_oauth_urls(user_id),
@@ -65,4 +65,4 @@ def update_home_tab(
         user_tz=user_tz,
         error_message=error_message,
     )
-    client.views_publish(user_id=user_id, view=view)
+    await client.views_publish(user_id=user_id, view=view)

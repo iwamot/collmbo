@@ -2,10 +2,9 @@
 Service functions for shared MCP tools integration.
 """
 
+import asyncio
 import logging
 import os
-import threading
-import time
 
 from strands.tools.mcp.mcp_client import MCPClient
 
@@ -101,28 +100,26 @@ def get_shared_mcp_tools() -> list[dict]:
     return shared_mcp_tools
 
 
-def start_shared_mcp_tools_refresh_loop() -> None:
+async def start_shared_mcp_tools_refresh_loop() -> asyncio.Task[None]:
     """
-    Start background thread to periodically refresh shared MCP tools.
-    Performs initial load before starting the refresh loop.
-    """
-    load_shared_mcp_tools()
+    Load the shared MCP tools, then keep refreshing them in the background.
 
-    def refresh_loop():
-        """Background refresh loop for shared MCP tools."""
+    Returns:
+        asyncio.Task[None]: The refresh loop, for the caller to cancel on
+            shutdown.
+    """
+    await asyncio.to_thread(load_shared_mcp_tools)
+
+    async def refresh_loop() -> None:
         while True:
-            time.sleep(REFRESH_INTERVAL_SECONDS)
-            load_shared_mcp_tools()
+            await asyncio.sleep(REFRESH_INTERVAL_SECONDS)
+            await asyncio.to_thread(load_shared_mcp_tools)
             logger.info(f"Shared MCP tools refreshed: {len(shared_mcp_tools)} tools")
 
-    threading.Thread(
-        target=refresh_loop,
-        daemon=True,
-        name="shared-mcp-tools-refresh",
-    ).start()
+    return asyncio.create_task(refresh_loop(), name="shared-mcp-tools-refresh")
 
 
-def process_shared_mcp_tool_call(
+async def process_shared_mcp_tool_call(
     *,
     server_url: str,
     tool_call_id: str,
@@ -144,11 +141,16 @@ def process_shared_mcp_tool_call(
     Returns:
         str: The response from the tool call.
     """
-    mcp_client = MCPClient(url=server_url, headers=headers)
-    with mcp_client:
-        result = mcp_client.call_tool_sync(
-            tool_use_id=tool_call_id,
-            name=tool_name,
-            arguments=arguments,
-        )
-    return render_tool_result(result)
+
+    def call() -> str:
+        mcp_client = MCPClient(url=server_url, headers=headers)
+        with mcp_client:
+            result = mcp_client.call_tool_sync(
+                tool_use_id=tool_call_id,
+                name=tool_name,
+                arguments=arguments,
+            )
+        return render_tool_result(result)
+
+    # The strands MCP client is synchronous.
+    return await asyncio.to_thread(call)

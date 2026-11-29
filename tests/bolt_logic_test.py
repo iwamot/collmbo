@@ -1,7 +1,9 @@
 import pytest
 from slack_bolt import BoltContext
 from slack_bolt.authorization import AuthorizeResult
-from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
+from slack_sdk.http_retry.builtin_async_handlers import (
+    AsyncRateLimitErrorRetryHandler,
+)
 
 from app.bolt_logic import (
     append_rate_limit_retry_handler,
@@ -20,11 +22,11 @@ def test_append_rate_limit_retry_handler():
 
     append_rate_limit_retry_handler(handlers, 3)
 
-    expected_handler = RateLimitErrorRetryHandler(max_retry_count=3)
+    expected_handler = AsyncRateLimitErrorRetryHandler(max_retry_count=3)
     expected_handlers = [expected_handler]
 
     assert len(handlers) == len(expected_handlers)
-    assert isinstance(handlers[0], RateLimitErrorRetryHandler)
+    assert isinstance(handlers[0], AsyncRateLimitErrorRetryHandler)
     assert handlers[0].max_retry_count == expected_handlers[0].max_retry_count
 
 

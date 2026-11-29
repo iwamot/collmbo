@@ -13,7 +13,7 @@ SUPPORTED_IMAGE_FORMATS = ["jpeg", "png", "gif", "webp"]
 SUPPORTED_IMAGE_MIME_TYPES = [f"image/{fmt}" for fmt in SUPPORTED_IMAGE_FORMATS]
 
 
-def build_image_url_items_from_slack_files(
+async def build_image_url_items_from_slack_files(
     *,
     bot_token: str,
     files: list[dict] | None,
@@ -41,7 +41,7 @@ def build_image_url_items_from_slack_files(
             logger.warning("Skipped an image file due to missing 'url_private'")
             continue
 
-        image_bytes = get_slack_file_content(
+        image_bytes = await get_slack_file_content(
             url=file_url,
             token=bot_token,
             expected_content_types=SUPPORTED_IMAGE_MIME_TYPES,

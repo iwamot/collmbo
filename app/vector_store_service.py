@@ -2,7 +2,7 @@
 This module provides service functions for vector store retrieval.
 
 The model decides when to search via a function tool. On a tool call, Collmbo runs the
-search through ``litellm.vector_stores.search()`` and returns the results as the tool
+search through ``litellm.vector_stores.asearch()`` and returns the results as the tool
 output, so no separate LiteLLM proxy is required.
 """
 
@@ -47,7 +47,7 @@ def get_vector_store_tools() -> list[dict]:
     return [build_vector_store_tool(VECTOR_STORE_TOOL_DESCRIPTION)]
 
 
-def run_vector_store_search(query: str) -> str:
+async def run_vector_store_search(query: str) -> str:
     """
     Search the configured vector stores and return the results as tool content.
 
@@ -62,7 +62,7 @@ def run_vector_store_search(query: str) -> str:
     search_responses = []
     for vector_store_id in parse_vector_store_ids(VECTOR_STORE_IDS or ""):
         try:
-            search_response = litellm.vector_stores.search(
+            search_response = await litellm.vector_stores.asearch(
                 vector_store_id=vector_store_id,
                 query=query,
                 custom_llm_provider=VECTOR_STORE_PROVIDER,

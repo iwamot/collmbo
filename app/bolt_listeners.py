@@ -5,8 +5,8 @@ This module contains the logic for responding to new Slack posts.
 import logging
 
 from litellm.exceptions import ContextWindowExceededError, Timeout
-from slack_bolt import BoltContext
-from slack_sdk.web import WebClient
+from slack_bolt.context.async_context import AsyncBoltContext
+from slack_sdk.web.async_client import AsyncWebClient
 
 from app.bolt_logic import (
     determine_thread_ts_to_reply,
@@ -84,10 +84,10 @@ REDACT_PATTERNS = [
 MAX_PDF_SLOTS = 5
 
 
-def respond_to_new_post(
-    context: BoltContext,
+async def respond_to_new_post(
+    context: AsyncBoltContext,
     payload: dict,
-    client: WebClient,
+    client: AsyncWebClient,
 ) -> None:
     """
     Responds to a new Slack post.
@@ -97,9 +97,9 @@ def respond_to_new_post(
     language model into the post's thread.
 
     Args:
-        context (BoltContext): The Bolt context object.
+        context (AsyncBoltContext): The Bolt context object.
         payload (dict): The payload of the incoming Slack post.
-        client (WebClient): The Slack WebClient instance.
+        client (AsyncWebClient): The Slack AsyncWebClient instance.
 
     Returns:
         None
@@ -119,21 +119,21 @@ def respond_to_new_post(
         if not (
             is_post_mentioned(context.bot_user_id, payload)
             or is_post_in_dm(payload)
-            or has_parent_post_mentioned(context, payload, client)
+            or await has_parent_post_mentioned(context, payload, client)
         ):
             return
         waiting = WaitingReaction(
             client, channel_id=context.channel_id, message_ts=payload["ts"]
         )
-        waiting.add()
-        messages = build_messages(
+        await waiting.add()
+        messages = await build_messages(
             client=client,
             context=context,
             payload=payload,
             channel_id=context.channel_id,
             user_id=user_id,
         )
-        render_reply_to_slack(
+        await render_reply_to_slack(
             streamer=RotatingChatStream(
                 client,
                 channel=context.channel_id,
@@ -149,14 +149,14 @@ def respond_to_new_post(
             ),
         )
     except Timeout, TimeoutError:
-        handle_timeout_error(
+        await handle_timeout_error(
             client=client,
             channel_id=context.channel_id,
             locale=context.get("locale"),
             thread_ts=reply_thread_ts,
         )
     except ContextWindowExceededError as e:
-        handle_context_window_exceeded_error(
+        await handle_context_window_exceeded_error(
             client=client,
             channel_id=context.channel_id,
             e=e,
@@ -164,7 +164,7 @@ def respond_to_new_post(
         )
     except Exception as e:
         logger.exception("Failed to reply")
-        handle_exception(
+        await handle_exception(
             client=client,
             channel_id=context.channel_id,
             e=e,
@@ -172,26 +172,26 @@ def respond_to_new_post(
         )
     finally:
         if waiting is not None:
-            waiting.clear()
+            await waiting.clear()
 
 
-def has_parent_post_mentioned(
-    context: BoltContext,
+async def has_parent_post_mentioned(
+    context: AsyncBoltContext,
     payload: dict,
-    client: WebClient,
+    client: AsyncWebClient,
 ) -> bool:
     """
     Checks whether the Slack post should be ignored based on certain conditions.
 
     Args:
-        context (BoltContext): The Bolt context object.
+        context (AsyncBoltContext): The Bolt context object.
         payload (dict): The payload of the incoming Slack post.
-        client (WebClient): The Slack WebClient instance.
+        client (AsyncWebClient): The Slack AsyncWebClient instance.
 
     Returns:
         bool: True if the post should be ignored, False otherwise.
     """
-    parent_post = find_parent_post(
+    parent_post = await find_parent_post(
         client=client,
         channel_id=context.channel_id,
         thread_ts=payload.get("thread_ts"),
@@ -199,14 +199,14 @@ def has_parent_post_mentioned(
     return is_post_mentioned(context.bot_user_id, parent_post)
 
 
-def find_parent_post(
-    client: WebClient, channel_id: str | None, thread_ts: str | None
+async def find_parent_post(
+    client: AsyncWebClient, channel_id: str | None, thread_ts: str | None
 ) -> dict | None:
     """
     Finds the parent post of a thread in Slack.
 
     Args:
-        client (WebClient): The Slack WebClient instance.
+        client (AsyncWebClient): The Slack AsyncWebClient instance.
         channel_id (Optional[str]): The ID of the channel containing the thread.
         thread_ts (Optional[str]): The timestamp of the thread.
 
@@ -215,19 +215,20 @@ def find_parent_post(
     """
     if channel_id is None or thread_ts is None:
         return None
-    posts: list[dict] = client.conversations_history(
+    response = await client.conversations_history(
         channel=channel_id,
         latest=thread_ts,
         limit=1,
         inclusive=True,
-    ).get("messages", [])
+    )
+    posts: list[dict] = response.get("messages", [])
     return posts[0] if posts else None
 
 
-def build_messages(
+async def build_messages(
     *,
-    client: WebClient,
-    context: BoltContext,
+    client: AsyncWebClient,
+    context: AsyncBoltContext,
     payload: dict,
     channel_id: str,
     user_id: str,
@@ -236,8 +237,8 @@ def build_messages(
     Builds the conversation history for the Slack post.
 
     Args:
-        client (WebClient): The Slack WebClient instance.
-        context (BoltContext): The Bolt context object.
+        client (AsyncWebClient): The Slack AsyncWebClient instance.
+        context (AsyncBoltContext): The Bolt context object.
         payload (dict): The payload of the incoming Slack post.
         channel_id (str): The ID of the channel where the post was made.
         user_id (str): The ID of the user who made the post.
@@ -251,7 +252,7 @@ def build_messages(
         prompt_caching_enabled=PROMPT_CACHING_ENABLED,
         prompt_caching_ttl=PROMPT_CACHING_TTL,
     )
-    replies = get_replies(
+    replies = await get_replies(
         client=client,
         payload=payload,
         channel_id=channel_id,
@@ -262,7 +263,9 @@ def build_messages(
         bot_user_id=context.bot_user_id,
         marker_text=CONTEXT_WINDOW_EXCEEDED_ERROR_MESSAGE,
     )
-    messages = [system_message] + convert_replies_to_messages(filtered_replies, context)
+    messages = [system_message] + await convert_replies_to_messages(
+        filtered_replies, context
+    )
     maybe_set_cache_points(
         messages=messages,
         prompt_caching_enabled=PROMPT_CACHING_ENABLED,
@@ -271,9 +274,9 @@ def build_messages(
     return messages
 
 
-def get_replies(
+async def get_replies(
     *,
-    client: WebClient,
+    client: AsyncWebClient,
     payload: dict,
     channel_id: str,
     user_id: str,
@@ -283,7 +286,7 @@ def get_replies(
     post.
 
     Args:
-        client (WebClient): The Slack WebClient instance.
+        client (AsyncWebClient): The Slack AsyncWebClient instance.
         payload (dict): The payload of the incoming Slack post.
         channel_id (str): The ID of the channel where the post was made.
         user_id (str): The ID of the user who made the post.
@@ -293,42 +296,43 @@ def get_replies(
     """
     thread_ts = payload.get("thread_ts")
     if thread_ts is not None:
-        return get_thread_replies(client, channel_id, thread_ts)
+        return await get_thread_replies(client, channel_id, thread_ts)
     # A post outside a thread, in a channel or a DM, starts a new conversation
     return [build_reply_from_post(payload, user_id)]
 
 
-def get_thread_replies(
-    client: WebClient, channel_id: str, thread_ts: str
+async def get_thread_replies(
+    client: AsyncWebClient, channel_id: str, thread_ts: str
 ) -> list[dict]:
     """
     Retrieves all replies to a Slack thread.
 
     Args:
-        client (WebClient): The Slack WebClient instance.
+        client (AsyncWebClient): The Slack AsyncWebClient instance.
         channel_id (str): The ID of the channel containing the thread.
         thread_ts (str): The timestamp of the parent post.
 
     Returns:
         list[dict]: A list of replies in the thread.
     """
-    return client.conversations_replies(
+    response = await client.conversations_replies(
         channel=channel_id,
         ts=thread_ts,
         limit=1000,
-    ).get("messages", [])
+    )
+    return response.get("messages", [])
 
 
-def convert_replies_to_messages(
+async def convert_replies_to_messages(
     replies: list[dict],
-    context: BoltContext,
+    context: AsyncBoltContext,
 ) -> list[dict]:
     """
     Converts Slack replies to a list of messages for the language model.
 
     Args:
         replies (list[dict]): The list of replies to convert.
-        context (BoltContext): The Bolt context object.
+        context (AsyncBoltContext): The Bolt context object.
 
     Returns:
         list[dict]: A list of messages representing the conversation history.
@@ -362,7 +366,7 @@ def convert_replies_to_messages(
         ):
             if context.bot_token is None:
                 raise ValueError("context.bot_token cannot be None")
-            content += build_image_url_items_from_slack_files(
+            content += await build_image_url_items_from_slack_files(
                 bot_token=context.bot_token,
                 files=reply.get("files"),
             )
@@ -376,7 +380,7 @@ def convert_replies_to_messages(
         ):
             if context.bot_token is None:
                 raise ValueError("context.bot_token cannot be None")
-            pdf_file_items = build_pdf_file_items_from_slack_files(
+            pdf_file_items = await build_pdf_file_items_from_slack_files(
                 bot_token=context.bot_token,
                 files=reply.get("files"),
                 pdf_slots=MAX_PDF_SLOTS,
@@ -396,9 +400,9 @@ def convert_replies_to_messages(
     return messages
 
 
-def handle_timeout_error(
+async def handle_timeout_error(
     *,
-    client: WebClient,
+    client: AsyncWebClient,
     channel_id: str,
     locale: str | None,
     thread_ts: str | None = None,
@@ -407,7 +411,7 @@ def handle_timeout_error(
     Handles timeout errors by posting an error message as a separate reply.
 
     Args:
-        client (WebClient): The Slack WebClient instance.
+        client (AsyncWebClient): The Slack AsyncWebClient instance.
         channel_id (str): The ID of the channel where the post was made.
         locale (Optional[str]): The locale for translation.
         thread_ts (Optional[str]): The thread timestamp to reply to.
@@ -415,17 +419,17 @@ def handle_timeout_error(
     Returns:
         None
     """
-    text = translate(locale, TIMEOUT_ERROR_MESSAGE)
-    client.chat_postMessage(
+    text = await translate(locale, TIMEOUT_ERROR_MESSAGE)
+    await client.chat_postMessage(
         channel=channel_id,
         thread_ts=thread_ts,
         text=text,
     )
 
 
-def handle_context_window_exceeded_error(
+async def handle_context_window_exceeded_error(
     *,
-    client: WebClient,
+    client: AsyncWebClient,
     channel_id: str,
     e: ContextWindowExceededError,
     thread_ts: str | None = None,
@@ -434,7 +438,7 @@ def handle_context_window_exceeded_error(
     Handles context window exceeded errors by posting an error message as a separate reply.
 
     Args:
-        client (WebClient): The Slack WebClient instance.
+        client (AsyncWebClient): The Slack AsyncWebClient instance.
         channel_id (str): The ID of the channel where the post was made.
         e (ContextWindowExceededError): The exception that occurred.
         thread_ts (Optional[str]): The thread timestamp to reply to.
@@ -443,16 +447,16 @@ def handle_context_window_exceeded_error(
         None
     """
     text = CONTEXT_WINDOW_EXCEEDED_ERROR_MESSAGE + "\n\n" + f"Error: {e}"
-    client.chat_postMessage(
+    await client.chat_postMessage(
         channel=channel_id,
         thread_ts=thread_ts,
         text=text,
     )
 
 
-def handle_exception(
+async def handle_exception(
     *,
-    client: WebClient,
+    client: AsyncWebClient,
     channel_id: str,
     e: Exception,
     thread_ts: str | None = None,
@@ -461,7 +465,7 @@ def handle_exception(
     Handles exceptions by posting an error message as a separate reply.
 
     Args:
-        client (WebClient): The Slack WebClient instance.
+        client (AsyncWebClient): The Slack AsyncWebClient instance.
         channel_id (str): The ID of the channel where the post was made.
         e (Exception): The exception that occurred.
         thread_ts (Optional[str]): The thread timestamp to reply to.
@@ -470,20 +474,20 @@ def handle_exception(
         None
     """
     text = f":warning: Failed to reply: {e}"
-    client.chat_postMessage(
+    await client.chat_postMessage(
         channel=channel_id,
         thread_ts=thread_ts,
         text=text,
     )
 
 
-def handle_app_home_opened(client: WebClient, event: dict) -> None:
+async def handle_app_home_opened(client: AsyncWebClient, event: dict) -> None:
     """
     Handle app_home_opened event to display MCP server information.
     Also cleans up expired OAuth sessions.
 
     Args:
-        client (WebClient): Slack WebClient instance.
+        client (AsyncWebClient): Slack AsyncWebClient instance.
         event (dict): The app_home_opened event payload.
 
     Returns:
@@ -492,30 +496,30 @@ def handle_app_home_opened(client: WebClient, event: dict) -> None:
     user_id = event["user"]
     expire_old_oauth_sessions(user_id)
     try:
-        update_home_tab(client=client, user_id=user_id)
+        await update_home_tab(client=client, user_id=user_id)
     except Exception:
         logger.exception("Failed to update home tab")
-        update_home_tab(
+        await update_home_tab(
             client=client,
             user_id=user_id,
             error_message="A system error occurred. Please contact your administrator.",
         )
 
 
-def handle_enable_mcp_oauth_action(body: dict, client: WebClient) -> None:
+async def handle_enable_mcp_oauth_action(body: dict, client: AsyncWebClient) -> None:
     """
     Handle enable MCP OAuth action from Slack button.
 
     Args:
         body (dict): Slack event body.
-        client: Slack WebClient instance.
+        client: Slack AsyncWebClient instance.
 
     Returns:
         None
     """
     try:
         server_index = extract_enable_server_index(body["actions"][0]["action_id"])
-        enable_user_oauth_session(
+        await enable_user_oauth_session(
             client=client,
             user_id=body["user"]["id"],
             server_index=server_index,
@@ -523,30 +527,30 @@ def handle_enable_mcp_oauth_action(body: dict, client: WebClient) -> None:
         )
     except Exception:
         logger.exception("Failed to handle enable auth action")
-        update_home_tab(
+        await update_home_tab(
             client=client,
             user_id=body["user"]["id"],
             error_message="A system error occurred. Please contact your administrator.",
         )
 
 
-def handle_disable_mcp_oauth_action(
+async def handle_disable_mcp_oauth_action(
     body: dict,
-    client: WebClient,
+    client: AsyncWebClient,
 ) -> None:
     """
     Handle disable authentication action from home tab.
 
     Args:
         body (dict): Action payload from Slack.
-        client (WebClient): Slack WebClient instance.
+        client (AsyncWebClient): Slack AsyncWebClient instance.
 
     Returns:
         None
     """
     try:
         server_index = extract_disable_server_index(body["actions"][0]["action_id"])
-        disable_user_oauth_session(
+        await disable_user_oauth_session(
             client=client,
             user_id=body["user"]["id"],
             server_index=server_index,
@@ -554,30 +558,30 @@ def handle_disable_mcp_oauth_action(
         )
     except Exception:
         logger.exception("Failed to handle disable auth action")
-        update_home_tab(
+        await update_home_tab(
             client=client,
             user_id=body["user"]["id"],
             error_message="A system error occurred. Please contact your administrator.",
         )
 
 
-def handle_cancel_mcp_oauth_action(
+async def handle_cancel_mcp_oauth_action(
     body: dict,
-    client: WebClient,
+    client: AsyncWebClient,
 ) -> None:
     """
     Handle cancel OAuth polling action from home tab.
 
     Args:
         body (dict): Action payload from Slack.
-        client (WebClient): Slack WebClient instance.
+        client (AsyncWebClient): Slack AsyncWebClient instance.
 
     Returns:
         None
     """
     try:
         server_index = extract_cancel_server_index(body["actions"][0]["action_id"])
-        cancel_user_oauth_polling(
+        await cancel_user_oauth_polling(
             client=client,
             user_id=body["user"]["id"],
             server_index=server_index,
@@ -585,7 +589,7 @@ def handle_cancel_mcp_oauth_action(
         )
     except Exception:
         logger.exception("Failed to handle cancel auth action")
-        update_home_tab(
+        await update_home_tab(
             client=client,
             user_id=body["user"]["id"],
             error_message="A system error occurred. Please contact your administrator.",

@@ -9,7 +9,7 @@ message continues in the next (see `RotatingChatStream`).
 """
 
 import logging
-from collections.abc import Iterator
+from collections.abc import AsyncIterator
 
 from app.litellm_logic import ReplyEvent, TextDelta, ToolResult, ToolUse
 from app.slack_stream_logic import tool_chunks
@@ -18,10 +18,10 @@ from app.slack_stream_service import RotatingChatStream
 logger = logging.getLogger(__name__)
 
 
-def render_reply_to_slack(
+async def render_reply_to_slack(
     *,
     streamer: RotatingChatStream,
-    events: Iterator[ReplyEvent],
+    events: AsyncIterator[ReplyEvent],
 ) -> None:
     """
     Streams the reply events into Slack and finalizes the reply.
@@ -33,30 +33,30 @@ def render_reply_to_slack(
 
     Args:
         streamer (RotatingChatStream): The stream for this reply.
-        events (Iterator[ReplyEvent]): The reply as it streams.
+        events (AsyncIterator[ReplyEvent]): The reply as it streams.
 
     Returns:
         None
     """
     tools: dict[str, ToolUse] = {}
     try:
-        for event in events:
+        async for event in events:
             match event:
                 case TextDelta(text=text):
-                    streamer.append(markdown_text=text)
+                    await streamer.append(markdown_text=text)
                 case ToolUse(tool_use_id=tool_use_id):
                     tools[tool_use_id] = event
-                    streamer.append(chunks=tool_chunks(event, "in_progress"))
+                    await streamer.append(chunks=tool_chunks(event, "in_progress"))
                 case ToolResult(tool_use_id=tool_use_id, error=error):
-                    streamer.append(
+                    await streamer.append(
                         chunks=tool_chunks(
                             tools.pop(tool_use_id), "error" if error else "complete"
                         )
                     )
     except Exception:
         try:
-            streamer.stop()
+            await streamer.stop()
         except Exception:
             logger.warning("Failed to finalize the reply", exc_info=True)
         raise
-    streamer.stop()
+    await streamer.stop()

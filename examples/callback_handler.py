@@ -40,17 +40,11 @@ class CallbackHandler(CustomLogger):
     def log_post_api_call(self, kwargs, response_obj, start_time, end_time):
         pass
 
-    def log_success_event(self, kwargs, response_obj, start_time, end_time):
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
         if "complete_streaming_response" in kwargs:
             print(
                 f"complete streaming response: {kwargs['complete_streaming_response']}"
             )
-
-    def log_failure_event(self, kwargs, response_obj, start_time, end_time):
-        pass
-
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
-        pass
 
     async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
         pass

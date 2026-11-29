@@ -18,9 +18,9 @@ from __future__ import annotations
 
 import logging
 
-from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
-from slack_sdk.web.chat_stream import ChatStream
+from slack_sdk.web.async_chat_stream import AsyncChatStream
+from slack_sdk.web.async_client import AsyncWebClient
 
 from app.slack_stream_logic import (
     SOFT_MESSAGE_LENGTH,
@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 class RotatingChatStream:
     """A streaming reply that rolls over to a new message when one fills up.
 
-    Wraps the SDK's `ChatStream` with the same append/stop surface. On
+    Wraps the SDK's `AsyncChatStream` with the same append/stop surface. On
     `msg_too_long` the current message is finalized as-is (a normal stop, no
     error shown), a new stream opens in the same thread, and the undelivered
     tail continues there.
@@ -49,7 +49,7 @@ class RotatingChatStream:
 
     def __init__(
         self,
-        client: WebClient,
+        client: AsyncWebClient,
         *,
         channel: str,
         thread_ts: str,
@@ -63,12 +63,12 @@ class RotatingChatStream:
         self._recipient_team_id = recipient_team_id
         self._recipient_user_id = recipient_user_id
         self._buffer_size = buffer_size
-        self._streamer: ChatStream | None = None
+        self._streamer: AsyncChatStream | None = None
         self._pending = PendingAppends()
         # The markdown handed to the current message, delivered or not.
         self._text = ""
 
-    def append(
+    async def append(
         self,
         *,
         markdown_text: str | None = None,
@@ -85,7 +85,7 @@ class RotatingChatStream:
             None
         """
         if self._streamer is None:
-            self._streamer = self._new_streamer()
+            self._streamer = await self._new_streamer()
         if markdown_text and not chunks:
             split = split_point(self._text, markdown_text, SOFT_MESSAGE_LENGTH)
             if split is not None:
@@ -93,14 +93,14 @@ class RotatingChatStream:
                 # The part up to the break is appended as it is: checked
                 # again, it would end at the same break.
                 if at > 0:
-                    self._append_or_rotate(markdown_text=markdown_text[:at])
-                self._move_on(fence=fence)
+                    await self._append_or_rotate(markdown_text=markdown_text[:at])
+                await self._move_on(fence=fence)
                 if at < len(markdown_text):
-                    self.append(markdown_text=markdown_text[at:])
+                    await self.append(markdown_text=markdown_text[at:])
                 return
-        self._append_or_rotate(markdown_text=markdown_text, chunks=chunks)
+        await self._append_or_rotate(markdown_text=markdown_text, chunks=chunks)
 
-    def stop(
+    async def stop(
         self,
         *,
         markdown_text: str | None = None,
@@ -124,18 +124,18 @@ class RotatingChatStream:
             return
         self._pending.record(markdown_text=markdown_text, chunks=chunks)
         if self._streamer is None:
-            self._streamer = self._new_streamer()
+            self._streamer = await self._new_streamer()
         try:
-            self._streamer.stop(markdown_text=markdown_text, chunks=chunks)
+            await self._streamer.stop(markdown_text=markdown_text, chunks=chunks)
         except SlackApiError as error:
             if not is_message_too_long(error):
                 raise
-            self._rotate()
-            self._require_streamer().stop()
+            await self._rotate()
+            await self._require_streamer().stop()
         else:
             self._pending.clear()
 
-    def _rotate(self) -> None:
+    async def _rotate(self) -> None:
         """Finalize the full message and continue in a fresh one.
 
         Replays the undelivered appends into the new stream directly on the
@@ -145,7 +145,7 @@ class RotatingChatStream:
         """
         current = self._require_streamer()
         if current.ts is not None:
-            self._client.chat_stopStream(channel=self._channel, ts=current.ts)
+            await self._client.chat_stopStream(channel=self._channel, ts=current.ts)
         logger.debug(
             "Streamed message hit the length limit; continuing in a new message "
             "(channel: %s, thread: %s)",
@@ -158,26 +158,26 @@ class RotatingChatStream:
         # one the cut fell in is opened again for the rest of it.
         fence = open_fence(self._text[: len(self._text) - len(undelivered)])
         self._text = ""
-        self._streamer = self._new_streamer()
+        self._streamer = await self._new_streamer()
         if fence is not None:
-            self._append_to_streamer(markdown_text=fence + "\n", chunks=None)
+            await self._append_to_streamer(markdown_text=fence + "\n", chunks=None)
         for item in replay:
-            self._append_to_streamer(
+            await self._append_to_streamer(
                 markdown_text=item.markdown_text, chunks=item.chunks
             )
 
-    def _append_or_rotate(
+    async def _append_or_rotate(
         self, *, markdown_text: str | None, chunks: list[dict] | None = None
     ) -> None:
         """Append to the current message, rolling over where Slack refuses."""
         try:
-            self._append_to_streamer(markdown_text=markdown_text, chunks=chunks)
+            await self._append_to_streamer(markdown_text=markdown_text, chunks=chunks)
         except SlackApiError as error:
             if not is_message_too_long(error):
                 raise
-            self._rotate()
+            await self._rotate()
 
-    def _move_on(self, *, fence: str | None) -> None:
+    async def _move_on(self, *, fence: str | None) -> None:
         """Finalize the current message at a break and open the next one.
 
         The SDK helper delivers what it still holds as it stops. Should that
@@ -186,19 +186,19 @@ class RotatingChatStream:
         block opens the next message with the block's fence.
         """
         try:
-            self._require_streamer().stop()
+            await self._require_streamer().stop()
         except SlackApiError as error:
             if not is_message_too_long(error):
                 raise
-            self._rotate()
+            await self._rotate()
             return
         self._pending.clear()
         self._text = ""
-        self._streamer = self._new_streamer()
+        self._streamer = await self._new_streamer()
         if fence is not None:
-            self._append_or_rotate(markdown_text=fence + "\n")
+            await self._append_or_rotate(markdown_text=fence + "\n")
 
-    def _append_to_streamer(
+    async def _append_to_streamer(
         self, *, markdown_text: str | None, chunks: list[dict] | None
     ) -> None:
         """Append to the open stream, keeping the append until it lands.
@@ -209,14 +209,14 @@ class RotatingChatStream:
         """
         self._pending.record(markdown_text=markdown_text, chunks=chunks)
         self._text += markdown_text or ""
-        response = self._require_streamer().append(
+        response = await self._require_streamer().append(
             markdown_text=markdown_text, chunks=chunks
         )
         if response is not None:
             self._pending.clear()
 
-    def _new_streamer(self) -> ChatStream:
-        return self._client.chat_stream(
+    async def _new_streamer(self) -> AsyncChatStream:
+        return await self._client.chat_stream(
             channel=self._channel,
             thread_ts=self._thread_ts,
             recipient_team_id=self._recipient_team_id,
@@ -225,7 +225,7 @@ class RotatingChatStream:
             buffer_size=self._buffer_size,
         )
 
-    def _require_streamer(self) -> ChatStream:
+    def _require_streamer(self) -> AsyncChatStream:
         if self._streamer is None:
             raise RuntimeError("The stream has not been opened by an append")
         return self._streamer

@@ -10,7 +10,7 @@ from app.slack_file_service import get_slack_file_content
 logger = logging.getLogger(__name__)
 
 
-def build_pdf_file_items_from_slack_files(
+async def build_pdf_file_items_from_slack_files(
     *,
     bot_token: str,
     files: list[dict] | None,
@@ -43,7 +43,7 @@ def build_pdf_file_items_from_slack_files(
             logger.warning("Skipped a PDF file due to missing 'url_private'")
             continue
 
-        pdf_bytes = get_slack_file_content(
+        pdf_bytes = await get_slack_file_content(
             url=file_url,
             token=bot_token,
             expected_content_types=["application/pdf", "binary/octet-stream"],

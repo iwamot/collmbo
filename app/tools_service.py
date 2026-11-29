@@ -2,9 +2,10 @@
 This module provides service functions for tools.
 """
 
+import asyncio
 import logging
 import os
-from collections.abc import Generator
+from collections.abc import AsyncIterator
 from importlib import import_module
 from types import ModuleType
 
@@ -101,14 +102,15 @@ def get_all_tools(
     return tools
 
 
-def process_tool_calls(
+async def process_tool_calls(
     *,
     response_message: Message,
     assistant_message: dict,
     messages: list[dict],
     tool_names: frozenset[str],
+    rejections: list[str],
     user_id: str | None = None,
-) -> Generator[ToolUse | ToolResult, None, list[str]]:
+) -> AsyncIterator[ToolUse | ToolResult]:
     """
     Processes the tool calls in the response message, one at a time.
 
@@ -119,24 +121,21 @@ def process_tool_calls(
         assistant_message (dict): The assistant message to update.
         messages (list[dict]): The list of messages to include in the reply.
         tool_names (frozenset[str]): The names of the tools offered to the model.
+        rejections (list[str]): Collects the reasons of the tool calls that were
+            rejected instead of dispatched.
         user_id (Optional[str]): User ID for authenticated tool access.
 
     Yields:
         ToolUse | ToolResult: Each call as it starts and as it ends.
-
-    Returns:
-        list[str]: The reasons of the tool calls that were rejected instead of
-        dispatched; empty when every call was dispatched.
     """
     if response_message.tool_calls is None:
-        return []
+        return
 
     assistant_message["tool_calls"] = response_message.model_dump()["tool_calls"]
 
     no_auth_servers = get_no_auth_servers()
     bearer_servers = get_bearer_servers()
 
-    rejections: list[str] = []
     for tool_call in response_message.tool_calls:
         if not isinstance(tool_call, ChatCompletionMessageToolCall):
             # Custom tool calls carry freeform text instead of a function
@@ -148,7 +147,7 @@ def process_tool_calls(
             tool_use_id=tool_call.id,
             name=tool_display_name(tool_call.function.name or ""),
         )
-        rejection = process_tool_call(
+        rejection = await process_tool_call(
             tool_call=tool_call,
             messages=messages,
             tool_names=tool_names,
@@ -159,10 +158,9 @@ def process_tool_calls(
         yield ToolResult(tool_use_id=tool_call.id, error=rejection is not None)
         if rejection is not None:
             rejections.append(rejection)
-    return rejections
 
 
-def process_tool_call(
+async def process_tool_call(
     *,
     tool_call: ChatCompletionMessageToolCall,
     messages: list[dict],
@@ -205,7 +203,7 @@ def process_tool_call(
     arguments = decoded.arguments
 
     if tool_name == VECTOR_STORE_TOOL_NAME:
-        tool_response = run_vector_store_search(arguments.get("query", ""))
+        tool_response = await run_vector_store_search(arguments.get("query", ""))
         tool_message = build_tool_message(
             tool_call_id=tool_call.id,
             name=tool_name,
@@ -216,7 +214,10 @@ def process_tool_call(
 
     if not is_mcp_tool_name(tool_name) and TOOLS_MODULE_NAME is not None:
         tools_module = import_module(TOOLS_MODULE_NAME)
-        tool_response = process_classic_tool_call(
+        # Classic tools are plain functions; one that blocks must not hold up
+        # the other replies the event loop is serving.
+        tool_response = await asyncio.to_thread(
+            process_classic_tool_call,
             tools_module=tools_module,
             tool_name=tool_name,
             arguments=arguments,
@@ -232,7 +233,7 @@ def process_tool_call(
     spec_name, auth_type, server_index = parse_mcp_tool_name(tool_name)
 
     if auth_type == "user_federation" and user_id:
-        tool_response = process_oauth_mcp_tool_call(
+        tool_response = await process_oauth_mcp_tool_call(
             tool_call_id=tool_call.id,
             tool_name=spec_name,
             arguments=arguments,
@@ -250,7 +251,7 @@ def process_tool_call(
     if auth_type == "bearer":
         server = bearer_servers[server_index]
         headers = build_bearer_headers(server, os.environ)
-        tool_response = process_shared_mcp_tool_call(
+        tool_response = await process_shared_mcp_tool_call(
             server_url=server["url"],
             tool_call_id=tool_call.id,
             tool_name=spec_name,
@@ -265,7 +266,7 @@ def process_tool_call(
         messages.append(tool_message)
         return None
 
-    tool_response = process_shared_mcp_tool_call(
+    tool_response = await process_shared_mcp_tool_call(
         server_url=no_auth_servers[server_index]["url"],
         tool_call_id=tool_call.id,
         tool_name=spec_name,
