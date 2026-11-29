@@ -3,9 +3,11 @@ This module contains the logic for responding to new Slack posts.
 """
 
 import logging
+from collections.abc import Collection, Mapping
 
 from litellm.exceptions import ContextWindowExceededError, Timeout
 from slack_bolt.context.async_context import AsyncBoltContext
+from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 
 from app.bolt_logic import (
@@ -50,9 +52,11 @@ from app.message_logic import (
     build_reply_text,
     build_system_message,
     build_user_message,
+    collect_user_ids,
     filter_replies_after_last_marker,
     is_reply_from_bot,
     maybe_set_cache_points,
+    pick_display_name,
 )
 from app.slack_image_service import build_image_url_items_from_slack_files
 from app.slack_pdf_service import build_pdf_file_items_from_slack_files
@@ -295,8 +299,11 @@ async def build_messages(
         bot_user_id=context.bot_user_id,
         marker_text=CONTEXT_WINDOW_EXCEEDED_ERROR_MESSAGE,
     )
+    display_names = await fetch_display_names(
+        client, collect_user_ids(filtered_replies, context.bot_user_id)
+    )
     messages = [system_message] + await convert_replies_to_messages(
-        filtered_replies, context
+        filtered_replies, context, display_names
     )
     maybe_set_cache_points(
         messages=messages,
@@ -355,9 +362,56 @@ async def get_thread_replies(
     return response.get("messages", [])
 
 
+# Display names by Slack ID, kept for the life of the process: a name changed
+# later is picked up on restart. Whether users.info can be read at all is
+# remembered too, so an install without users:read does not pay a failed
+# call per speaker on every reply.
+_display_names: dict[str, str] = {}
+_names_readable = True
+
+
+async def fetch_display_names(
+    client: AsyncWebClient, user_ids: Collection[str]
+) -> dict[str, str]:
+    """
+    Look up what a thread's people and apps are called.
+
+    A thread shows names, not IDs, so the conversation the model is given
+    says the same. Whoever cannot be looked up is left out, and their ID
+    travels as it was: a name is worth a call, never a failed reply.
+
+    Args:
+        client (AsyncWebClient): The Slack AsyncWebClient instance.
+        user_ids (Collection[str]): The Slack IDs the conversation mentions.
+
+    Returns:
+        dict[str, str]: Names by Slack ID, for those that have one.
+    """
+    global _names_readable
+    for user_id in [uid for uid in user_ids if uid not in _display_names]:
+        if not _names_readable:
+            break
+        try:
+            user = (await client.users_info(user=user_id))["user"]
+        except SlackApiError as error:
+            # Without users:read there is nothing to come back for; asking
+            # again every turn would only spend a round trip per speaker.
+            _names_readable = error.response.get("error") != "missing_scope"
+            logger.debug("Failed to look up %s", user_id, exc_info=True)
+            continue
+        except Exception:
+            logger.debug("Failed to look up %s", user_id, exc_info=True)
+            continue
+        name = pick_display_name(user)
+        if name is not None:
+            _display_names[user_id] = name
+    return {uid: _display_names[uid] for uid in user_ids if uid in _display_names}
+
+
 async def convert_replies_to_messages(
     replies: list[dict],
     context: AsyncBoltContext,
+    display_names: Mapping[str, str],
 ) -> list[dict]:
     """
     Converts Slack replies to a list of messages for the language model.
@@ -365,6 +419,7 @@ async def convert_replies_to_messages(
     Args:
         replies (list[dict]): The list of replies to convert.
         context (AsyncBoltContext): The Bolt context object.
+        display_names (Mapping[str, str]): Names by Slack ID.
 
     Returns:
         list[dict]: A list of messages representing the conversation history.
@@ -384,6 +439,7 @@ async def convert_replies_to_messages(
             context.bot_user_id,
             redact_patterns=REDACT_PATTERNS,
             redaction_enabled=REDACTION_ENABLED,
+            display_names=display_names,
         )
 
         if is_reply_from_bot(reply, context.bot_user_id):

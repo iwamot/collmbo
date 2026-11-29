@@ -4,6 +4,7 @@ This module contains functions to handle message logic.
 
 import base64
 import re
+from collections.abc import Mapping
 
 from slack_as_markdown import message_as_markdown, mrkdwn_as_markdown
 
@@ -264,12 +265,17 @@ def build_reply_from_post(payload: dict, user_id: str) -> dict:
     }
 
 
+# A mention as Slack writes it, of a person or an app.
+_MENTION = re.compile(r"<@([UW][A-Z0-9]{2,})>")
+
+
 def build_reply_text(
     reply: dict,
     bot_user_id: str | None,
     *,
     redact_patterns: list[tuple[str, str]],
     redaction_enabled: bool,
+    display_names: Mapping[str, str],
 ) -> str:
     """
     Read a reply in the thread as the text the model receives.
@@ -277,6 +283,44 @@ def build_reply_text(
     The reply is read as the Markdown it shows, blocks and attachments
     included, before the bot's own mention is removed and the redaction
     patterns are applied, so that both reach everything the model reads.
+    Everyone in it is then named rather than mentioned (see `_named`).
+
+    Args:
+        reply (dict): A message from the thread.
+        bot_user_id (str | None): The bot's user ID.
+        redact_patterns (list[tuple[str, str]]): (regex, replacement) pairs.
+        redaction_enabled (bool): Whether to apply the patterns.
+        display_names (Mapping[str, str]): Names by Slack ID.
+
+    Returns:
+        str: The reply's text, behind its sender's name unless the bot sent
+            it.
+    """
+    return _named(
+        _said(
+            reply,
+            bot_user_id,
+            redact_patterns=redact_patterns,
+            redaction_enabled=redaction_enabled,
+        ),
+        display_names,
+    )
+
+
+def _said(
+    reply: dict,
+    bot_user_id: str | None,
+    *,
+    redact_patterns: list[tuple[str, str]],
+    redaction_enabled: bool,
+) -> str:
+    """
+    Say what a reply contributes, with its mentions still in Slack's form.
+
+    What `build_reply_text` reads before it names anyone, and what
+    `collect_user_ids` reads to know who there is to name. The bot's own
+    replies carry no speaker: they become the assistant's turns, and a
+    speaker there is something the model would copy into its next reply.
 
     Args:
         reply (dict): A message from the thread.
@@ -285,7 +329,8 @@ def build_reply_text(
         redaction_enabled (bool): Whether to apply the patterns.
 
     Returns:
-        str: The reply's text behind its sender's mention.
+        str: The reply's words, behind its speaker's mention unless the bot
+            sent it.
     """
     text = remove_bot_mention(message_as_markdown(reply), bot_user_id)
     text = maybe_redact_string(
@@ -293,7 +338,78 @@ def build_reply_text(
         patterns=redact_patterns,
         redaction_enabled=redaction_enabled,
     )
+    if is_reply_from_bot(reply, bot_user_id):
+        return text
     return build_slack_user_prefixed_text(reply, text)
+
+
+def collect_user_ids(replies: list[dict], bot_user_id: str | None) -> set[str]:
+    """
+    Find the people and apps a thread mentions.
+
+    Args:
+        replies (list[dict]): Slack replies in chronological order.
+        bot_user_id (str | None): The bot's user ID.
+
+    Returns:
+        set[str]: The Slack IDs mentioned anywhere in them — every reply's
+            sender among them, since a reply is prefixed with its own.
+    """
+    found: set[str] = set()
+    for reply in replies:
+        said = _said(reply, bot_user_id, redact_patterns=[], redaction_enabled=False)
+        found.update(_MENTION.findall(said))
+    return found
+
+
+def _named(said: str, display_names: Mapping[str, str]) -> str:
+    """
+    Say who a reply names, in words rather than in Slack's mentions.
+
+    A Slack ID means nothing to a model, and a thread shows nobody by one:
+    it shows the names, and so should the conversation the model is given.
+    An ID that resolves to no name is still written as a name — the ID
+    itself — because of the second thing this does.
+
+    It takes the mention syntax off: `<@U0123>` copied out of the history
+    into a reply posts as a real mention and notifies somebody, where
+    `@iwamot` is only ever text.
+
+    Args:
+        said (str): What a reply says.
+        display_names (Mapping[str, str]): Names by Slack ID.
+
+    Returns:
+        str: The same, everyone in it named.
+    """
+    return _MENTION.sub(lambda match: f"@{display_names.get(match[1], match[1])}", said)
+
+
+def pick_display_name(user: object) -> str | None:
+    """
+    Pick a human-readable name from a users.info user object.
+
+    Args:
+        user (object): The `user` value of a users.info response.
+
+    Returns:
+        str | None: The profile display name, falling back to the profile
+            real name, then the top-level real name and username; None when
+            nothing usable is present.
+    """
+    if not isinstance(user, dict):
+        return None
+    profile = user.get("profile")
+    if isinstance(profile, dict):
+        for key in ("display_name", "real_name"):
+            name = profile.get(key)
+            if isinstance(name, str) and name:
+                return name
+    for key in ("real_name", "name"):
+        name = user.get(key)
+        if isinstance(name, str) and name:
+            return name
+    return None
 
 
 # What Slack calls a person or an app. Anything else standing where one
@@ -311,8 +427,8 @@ def build_slack_user_prefixed_text(reply: dict, text: str) -> str:
 
     Returns:
         str: The text behind whoever sent it — an ID as the mention that
-            `converse_logic` goes on to name, and anything else as the
-            name it already is.
+            `_named` goes on to name, and anything else as the name it
+            already is.
     """
     speaker = reply.get("user", reply.get("username"))
     if isinstance(speaker, str) and _SLACK_ID.fullmatch(speaker):
