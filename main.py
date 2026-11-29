@@ -25,8 +25,8 @@ from app.bolt_listeners import (
     respond_to_new_post,
 )
 from app.bolt_logic import append_rate_limit_retry_handler
-from app.bolt_middlewares import before_authorize, set_locale
-from app.env import SLACK_APP_LOG_LEVEL, USE_SLACK_LOCALE
+from app.bolt_middlewares import before_authorize
+from app.env import SLACK_APP_LOG_LEVEL
 from app.mcp.agentcore_service import shutdown_all_oauth_pollers
 from app.mcp.shared_tools_service import start_shared_mcp_tools_refresh_loop
 from app.slack_stream_service import close_open_streams
@@ -51,7 +51,7 @@ async def main() -> None:
     # https://github.com/BerriAI/litellm/issues/17631
     warnings.filterwarnings("ignore", message="Pydantic serializer warnings")
 
-    app = create_bolt_app(os.environ["SLACK_BOT_TOKEN"], USE_SLACK_LOCALE)
+    app = create_bolt_app(os.environ["SLACK_BOT_TOKEN"])
     append_rate_limit_retry_handler(app.client.retry_handlers, 2)
 
     refresh = await start_shared_mcp_tools_refresh_loop()
@@ -71,13 +71,12 @@ async def main() -> None:
     await close_open_streams(markdown_text=SHUTDOWN_TEXT)
 
 
-def create_bolt_app(slack_bot_token: str, use_slack_locale: bool) -> AsyncApp:
+def create_bolt_app(slack_bot_token: str) -> AsyncApp:
     """
     Create and configure a Slack Bolt app instance.
 
     Args:
         slack_bot_token (str): The Slack bot token for authentication.
-        use_slack_locale (bool): Whether to use Slack's locale preference.
 
     Returns:
         AsyncApp: The configured Slack Bolt app instance.
@@ -100,8 +99,6 @@ def create_bolt_app(slack_bot_token: str, use_slack_locale: bool) -> AsyncApp:
         ack=just_ack, lazy=[handle_cancel_mcp_oauth_action]
     )
 
-    if use_slack_locale:
-        app.middleware(set_locale)
     return app
 
 
