@@ -1,12 +1,13 @@
 # Optional Settings
 
-Collmbo works fine with defaults, but you can customize its behavior by setting the following environment variables:
+Collmbo works fine with defaults, but you can customize its behavior by setting the following environment variables. An empty value counts as unset, and a value a setting cannot take (a misspelled `true`, a number that is not one) stops Collmbo at startup with a message naming the variable.
 
+- `DEPS_LOG_LEVEL` (Logging level for the libraries Collmbo uses, such as LiteLLM and Slack Bolt. Kept separate because their debug logs can include credentials. Default: `INFO`)
 - `LITELLM_DROP_PARAMS` (Comma-separated list of parameters to drop when calling LiteLLM. Example: `"top_p"`)
 - `LLM_MAX_TOKENS`
 - `LLM_TEMPERATURE`
 - `LLM_TIMEOUT_SECONDS` (How long to wait for the model to send the next piece of a reply. A reply that keeps streaming is never cut off.)
-- `SLACK_APP_LOG_LEVEL`
+- `LOG_LEVEL` (Logging level for Collmbo's own logs. Default: `INFO`)
 - `SLACK_STREAM_BUFFER_SIZE` (Markdown characters buffered before each streaming update; larger values mean fewer Slack API calls. Default: `256`)
 - `SYSTEM_PROMPT_TEMPLATE` (Use `{bot_user_id}` placeholder for the bot's Slack user ID.)
 
