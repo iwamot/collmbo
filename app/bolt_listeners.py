@@ -3,7 +3,7 @@ This module contains the logic for responding to new Slack posts.
 """
 
 import logging
-from collections.abc import Collection, Mapping
+from collections.abc import Collection
 
 from litellm.exceptions import ContextWindowExceededError, Timeout
 from slack_bolt.context.async_context import AsyncBoltContext
@@ -13,15 +13,13 @@ from slack_sdk.web.async_client import AsyncWebClient
 from app.bolt_logic import (
     determine_thread_ts_to_reply,
     extract_user_id_from_context,
-    has_read_files_scope,
     is_post_from_bot,
     is_post_in_dm,
     is_post_mentioned,
 )
 from app.env import (
-    IMAGE_INPUT_ENABLED,
+    FILE_INPUT_MODALITIES,
     LLM_TIMEOUT_SECONDS,
-    PDF_INPUT_ENABLED,
     PROMPT_CACHING_ENABLED,
     PROMPT_CACHING_TTL,
     REDACT_CREDIT_CARD_PATTERN,
@@ -47,19 +45,17 @@ from app.mcp.oauth_control_service import (
 )
 from app.mcp.oauth_tools_service import expire_old_oauth_sessions
 from app.message_logic import (
-    build_assistant_message,
     build_reply_from_post,
-    build_reply_text,
+    build_reply_messages,
     build_system_message,
-    build_user_message,
     collect_user_ids,
     filter_replies_after_last_marker,
-    is_reply_from_bot,
     maybe_set_cache_points,
     pick_display_name,
 )
-from app.slack_image_service import build_image_url_items_from_slack_files
-from app.slack_pdf_service import build_pdf_file_items_from_slack_files
+from app.payload_logic import MAX_PAYLOAD_BYTES, compact_to_payload_budget
+from app.slack_file_logic import FileBlock, FileToFetch, select_files_for_replies
+from app.slack_file_service import fetch_file_blocks
 from app.slack_reaction_service import WaitingReaction
 from app.slack_reply_service import render_reply_to_slack
 from app.slack_stream_logic import note_after_reply
@@ -91,7 +87,6 @@ REDACT_PATTERNS = [
     (REDACT_SSN_PATTERN, "[SSN]"),
     (REDACT_USER_DEFINED_PATTERN, "[REDACTED]"),
 ]
-MAX_PDF_SLOTS = 5
 
 
 async def respond_to_new_post(
@@ -299,11 +294,31 @@ async def build_messages(
         bot_user_id=context.bot_user_id,
         marker_text=CONTEXT_WINDOW_EXCEEDED_ERROR_MESSAGE,
     )
+    selections = select_files_for_replies(
+        context, filtered_replies, allowed_modalities=FILE_INPUT_MODALITIES
+    )
+    # Names are read before the thread is trimmed, so what the budget counts
+    # is the text the request will carry.
     display_names = await fetch_display_names(
         client, collect_user_ids(filtered_replies, context.bot_user_id)
     )
-    messages = [system_message] + await convert_replies_to_messages(
-        filtered_replies, context, display_names
+    kept_replies, selections = compact_to_payload_budget(
+        filtered_replies,
+        selections,
+        bot_user_id=context.bot_user_id,
+        redact_patterns=REDACT_PATTERNS,
+        redaction_enabled=REDACTION_ENABLED,
+        display_names=display_names,
+        max_payload_bytes=MAX_PAYLOAD_BYTES,
+    )
+    file_blocks = await fetch_file_blocks_for_selections(context, selections)
+    messages = [system_message] + build_reply_messages(
+        kept_replies,
+        context.bot_user_id,
+        file_blocks_by_id=file_blocks,
+        redact_patterns=REDACT_PATTERNS,
+        redaction_enabled=REDACTION_ENABLED,
+        display_names=display_names,
     )
     maybe_set_cache_points(
         messages=messages,
@@ -408,84 +423,24 @@ async def fetch_display_names(
     return {uid: _display_names[uid] for uid in user_ids if uid in _display_names}
 
 
-async def convert_replies_to_messages(
-    replies: list[dict],
-    context: AsyncBoltContext,
-    display_names: Mapping[str, str],
-) -> list[dict]:
+async def fetch_file_blocks_for_selections(
+    context: AsyncBoltContext, selections: list[FileToFetch]
+) -> dict[str, FileBlock]:
     """
-    Converts Slack replies to a list of messages for the language model.
+    Download the selected files.
 
     Args:
-        replies (list[dict]): The list of replies to convert.
         context (AsyncBoltContext): The Bolt context object.
-        display_names (Mapping[str, str]): Names by Slack ID.
+        selections (list[FileToFetch]): The files that survived the trim.
 
     Returns:
-        list[dict]: A list of messages representing the conversation history.
+        dict[str, FileBlock]: Content items keyed by Slack file ID.
     """
-
-    # Ignore trailing bot replies (including a loading reply)
-    while replies and is_reply_from_bot(replies[-1], context.bot_user_id):
-        replies.pop()
-
-    messages: list[dict] = []
-    used_pdf_slots = 0
-
-    # Process replies in reverse order to prioritize recent PDFs and avoid unnecessary downloads
-    for reply in reversed(replies):
-        text = build_reply_text(
-            reply,
-            context.bot_user_id,
-            redact_patterns=REDACT_PATTERNS,
-            redaction_enabled=REDACTION_ENABLED,
-            display_names=display_names,
-        )
-
-        if is_reply_from_bot(reply, context.bot_user_id):
-            messages.append(build_assistant_message(text))
-            continue
-
-        content = [{"type": "text", "text": text}]
-        if (
-            reply.get("bot_id") is None
-            and IMAGE_INPUT_ENABLED
-            and has_read_files_scope(context.authorize_result)
-        ):
-            if context.bot_token is None:
-                raise ValueError("context.bot_token cannot be None")
-            content += await build_image_url_items_from_slack_files(
-                bot_token=context.bot_token,
-                files=reply.get("files"),
-            )
-
-        # Only process PDFs if we haven't reached the limit
-        if (
-            used_pdf_slots < MAX_PDF_SLOTS
-            and reply.get("bot_id") is None
-            and PDF_INPUT_ENABLED
-            and has_read_files_scope(context.authorize_result)
-        ):
-            if context.bot_token is None:
-                raise ValueError("context.bot_token cannot be None")
-            pdf_file_items = await build_pdf_file_items_from_slack_files(
-                bot_token=context.bot_token,
-                files=reply.get("files"),
-                pdf_slots=MAX_PDF_SLOTS,
-                used_pdf_slots=used_pdf_slots,
-            )
-
-            # Count and add PDFs
-            # Note: Prepend PDFs to avoid Bedrock Converse API error
-            # (cache control cannot immediately follow document type)
-            used_pdf_slots += len(pdf_file_items)
-            content = pdf_file_items + content
-
-        messages.append(build_user_message(content))
-
-    # Reverse the messages to restore chronological order
-    messages.reverse()
-    return messages
+    if not selections:
+        return {}
+    if context.bot_token is None:
+        raise ValueError("context.bot_token cannot be None")
+    return await fetch_file_blocks(selections, bot_token=context.bot_token)
 
 
 async def report_reply_failure(

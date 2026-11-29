@@ -5,6 +5,8 @@ This module loads and exposes environment variables used by the app.
 import os
 from typing import overload
 
+from app.slack_file_logic import parse_file_input_modalities
+
 
 @overload
 def get_env(name: str, default: str) -> str: ...
@@ -63,9 +65,11 @@ SLACK_APP_LOG_LEVEL = get_env("SLACK_APP_LOG_LEVEL", "DEBUG")
 SLACK_STREAM_BUFFER_SIZE = get_env("SLACK_STREAM_BUFFER_SIZE", 256)
 USE_SLACK_LOCALE = get_env("USE_SLACK_LOCALE", "true") == "true"
 
-# Input
-IMAGE_INPUT_ENABLED = get_env("IMAGE_INPUT_ENABLED", "false") == "true"
-PDF_INPUT_ENABLED = get_env("PDF_INPUT_ENABLED", "false") == "true"
+# Input. Parsed here so that a value naming an unknown modality stops the
+# app at startup rather than at the first file.
+FILE_INPUT_MODALITIES = parse_file_input_modalities(
+    get_env("FILE_INPUT_MODALITIES", "")
+)
 
 # Tools
 TOOLS_MODULE_NAME = get_env("TOOLS_MODULE_NAME")

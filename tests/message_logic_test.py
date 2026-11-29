@@ -1,4 +1,3 @@
-import base64
 from copy import deepcopy
 from itertools import product
 
@@ -8,9 +7,8 @@ from app.env import REDACT_EMAIL_PATTERN, REDACT_PHONE_PATTERN
 from app.litellm_logic import ToolUse
 from app.message_logic import (
     build_assistant_message,
-    build_image_url_item,
-    build_pdf_file_item,
     build_reply_from_post,
+    build_reply_messages,
     build_reply_text,
     build_slack_user_prefixed_text,
     build_system_message,
@@ -26,6 +24,7 @@ from app.message_logic import (
     remove_bot_mention,
     tool_chunks,
 )
+from app.slack_file_logic import FileBlock
 
 
 @pytest.mark.parametrize(
@@ -272,71 +271,6 @@ def test_build_user_message(content, expected):
 )
 def test_build_tool_message(tool_call_id, name, content, expected):
     result = build_tool_message(tool_call_id=tool_call_id, name=name, content=content)
-
-    assert result == expected
-
-
-@pytest.mark.parametrize(
-    "mime_type, image_bytes, expected",
-    [
-        (
-            "image/png",
-            b"\x89PNG\r\n\x1a\n...",
-            {
-                "type": "image_url",
-                "image_url": {
-                    "url": "data:image/png;base64,"
-                    + base64.b64encode(b"\x89PNG\r\n\x1a\n...").decode()
-                },
-            },
-        ),
-        (
-            "image/gif",
-            b"GIF89a",
-            {
-                "type": "image_url",
-                "image_url": {
-                    "url": f"data:image/gif;base64,{base64.b64encode(b'GIF89a').decode()}"
-                },
-            },
-        ),
-    ],
-)
-def test_build_image_url_item(mime_type, image_bytes, expected):
-    result = build_image_url_item(mime_type, image_bytes)
-
-    assert result == expected
-
-
-@pytest.mark.parametrize(
-    "filename, pdf_bytes, expected",
-    [
-        (
-            "document.pdf",
-            b"%PDF-1.4 content",
-            {
-                "type": "file",
-                "file": {
-                    "filename": "document.pdf",
-                    "file_data": f"data:application/pdf;base64,{base64.b64encode(b'%PDF-1.4 content').decode()}",
-                },
-            },
-        ),
-        (
-            None,
-            b"%PDF-1.7 content",
-            {
-                "type": "file",
-                "file": {
-                    "filename": "unnamed.pdf",
-                    "file_data": f"data:application/pdf;base64,{base64.b64encode(b'%PDF-1.7 content').decode()}",
-                },
-            },
-        ),
-    ],
-)
-def test_build_pdf_file_item(filename, pdf_bytes, expected):
-    result = build_pdf_file_item(filename, pdf_bytes)
 
     assert result == expected
 
@@ -754,3 +688,197 @@ def test_display_name_falls_back_through_real_names():
 def test_display_name_of_an_unreadable_user_is_none():
     assert pick_display_name("not a dict") is None
     assert pick_display_name({"name": "", "real_name": 42}) is None
+
+
+# --- naming files ----------------------------------------------------------------
+
+
+def test_a_file_another_app_uploaded_is_named():
+    # Bot attachments are never downloaded, so naming it is all the model
+    # can be told about it.
+    reply = {
+        "user": "U0CI",
+        "bot_id": "B_CI",
+        "files": [{"id": "F1", "name": "build.log"}],
+    }
+
+    assert _text(reply, {}) == "@U0CI: [file: build.log]"
+
+
+def test_a_file_a_person_attached_is_named_under_what_they_said():
+    reply = {"user": "U0AAA", "text": "look", "files": [{"id": "F1", "name": "a.png"}]}
+
+    assert _text(reply, {}) == "@U0AAA: look\n\n[file: a.png]"
+
+
+def test_a_file_given_a_title_of_its_own_shows_both():
+    # The thread shows the title; the name is what it downloads as.
+    reply = {
+        "user": "U0AAA",
+        "text": "look",
+        "files": [
+            {"id": "F1", "name": "sample.csv", "title": "Weekly report"},
+            {"id": "F2", "name": "plain.csv", "title": "plain.csv"},
+            {"id": "F3", "title": "Named by nothing else"},
+        ],
+    }
+
+    assert _text(reply, {}) == (
+        "@U0AAA: look\n\n"
+        "[file: Weekly report (sample.csv)]\n"
+        "[file: plain.csv]\n"
+        "[file: Named by nothing else]"
+    )
+
+
+def test_an_attachment_slack_names_in_neither_field_is_left_out():
+    reply = {
+        "user": "U0AAA",
+        "files": [{"id": "F1"}, "not a file", {"id": "F2", "name": "kept.png"}],
+    }
+
+    assert _text(reply, {}) == "@U0AAA: [file: kept.png]"
+
+
+def test_a_reply_whose_files_key_is_not_a_list_is_read_for_its_words_alone():
+    reply = {"user": "U0AAA", "text": "said something", "files": "no"}
+
+    assert _text(reply, {}) == "@U0AAA: said something"
+
+
+def test_a_mention_only_post_with_a_file_still_names_the_file():
+    reply = {"user": "U0AAA", "text": "<@UBOT0>", "files": [{"name": "a.png"}]}
+
+    assert _text(reply, {}) == "@U0AAA: [file: a.png]"
+
+
+def test_the_files_in_a_reply_mention_nobody():
+    replies = [
+        {"user": "U0AAA", "text": "look", "files": [{"id": "F1", "name": "a.png"}]}
+    ]
+
+    assert collect_user_ids(replies, "UBOT0") == {"U0AAA"}
+
+
+def test_file_names_are_redacted_with_the_rest():
+    reply = {"user": "U0AAA", "text": "", "files": [{"name": "to a@example.com"}]}
+
+    assert (
+        build_reply_text(
+            reply,
+            "UBOT0",
+            redact_patterns=[(REDACT_EMAIL_PATTERN, "[EMAIL]")],
+            redaction_enabled=True,
+            display_names={},
+        )
+        == "@U0AAA: [file: to [EMAIL]]"
+    )
+
+
+# --- the conversation ------------------------------------------------------------
+
+
+def _messages(
+    replies: list[dict], file_blocks_by_id: dict[str, FileBlock] | None = None
+) -> list[dict]:
+    return build_reply_messages(
+        replies,
+        "UBOT0",
+        file_blocks_by_id=file_blocks_by_id or {},
+        redact_patterns=[],
+        redaction_enabled=False,
+        display_names={"U0AAA": "iwamot"},
+    )
+
+
+_IMAGE = FileBlock(modality="image", item={"type": "image_url", "image_url": {}})
+_DOCUMENT = FileBlock(modality="document", item={"type": "file", "file": {}})
+_VIDEO = FileBlock(modality="video", item={"type": "file", "file": {"v": 1}})
+
+
+def test_the_bots_replies_are_the_assistants_and_trailing_ones_are_dropped():
+    replies = [
+        _reply("U0AAA", "ask"),
+        _reply("UBOT0", "answer"),
+        _reply("U0AAA", "more"),
+        _reply("UBOT0", "loading..."),
+    ]
+    before = deepcopy(replies)
+
+    assert _messages(replies) == [
+        {"role": "user", "content": [{"type": "text", "text": "@iwamot: ask"}]},
+        {"role": "assistant", "content": "answer"},
+        {"role": "user", "content": [{"type": "text", "text": "@iwamot: more"}]},
+    ]
+    assert replies == before
+
+
+def test_the_bots_replies_at_the_start_are_dropped_too():
+    # A cut can leave the conversation opening on the bot's reply, and some
+    # models refuse a conversation that starts with the assistant.
+    replies = [
+        _reply("UBOT0", "earlier answer"),
+        _reply("UBOT0", "and more"),
+        _reply("U0AAA", "next"),
+    ]
+
+    assert _messages(replies) == [
+        {"role": "user", "content": [{"type": "text", "text": "@iwamot: next"}]},
+    ]
+    assert _messages([_reply("UBOT0", "only the bot")]) == []
+
+
+def test_file_blocks_attached_documents_before_text_media_after():
+    replies = [
+        {
+            "user": "U0AAA",
+            "text": "see",
+            "files": [{"id": "F_IMG"}, {"id": "F_DOC"}, {"id": "F_VID"}],
+        }
+    ]
+
+    result = _messages(
+        replies,
+        {"F_IMG": _IMAGE, "F_DOC": _DOCUMENT, "F_VID": _VIDEO},
+    )
+
+    assert result == [
+        {
+            "role": "user",
+            "content": [
+                _DOCUMENT.item,
+                {"type": "text", "text": "@iwamot: see"},
+                _IMAGE.item,
+                _VIDEO.item,
+            ],
+        }
+    ]
+
+
+def test_malformed_file_entries_and_files_not_fetched_are_ignored():
+    replies = [
+        {
+            "user": "U0AAA",
+            "text": "hi",
+            "files": ["not-a-dict", {"id": 123}, {"id": "F_UNKNOWN"}, {"id": "F1"}],
+        },
+        {"user": "U0AAA", "text": "again", "files": "not a list"},
+    ]
+
+    result = _messages(replies, {"F1": _IMAGE})
+
+    assert [message["content"] for message in result] == [
+        [{"type": "text", "text": "@iwamot: hi"}, _IMAGE.item],
+        [{"type": "text", "text": "@iwamot: again"}],
+    ]
+
+
+def test_a_file_several_replies_carry_goes_into_each_of_them():
+    replies = [
+        {"user": "U0AAA", "text": "one", "files": [{"id": "F1"}]},
+        {"user": "U0AAA", "text": "two", "files": [{"id": "F1"}]},
+    ]
+
+    result = _messages(replies, {"F1": _IMAGE})
+
+    assert [message["content"][-1] for message in result] == [_IMAGE.item] * 2
