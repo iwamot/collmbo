@@ -17,10 +17,12 @@ from app.message_logic import (
     build_tool_message,
     build_tool_use_task_chunk,
     build_user_message,
+    collect_user_ids,
     filter_replies_after_last_marker,
     is_reply_from_bot,
     maybe_redact_string,
     maybe_set_cache_points,
+    pick_display_name,
     remove_bot_mention,
     tool_chunks,
 )
@@ -494,9 +496,13 @@ def test_a_post_forwarding_a_message_is_read_with_what_it_forwards():
     reply = build_reply_from_post(payload, "U123")
 
     assert build_reply_text(
-        reply, "UBOT", redact_patterns=[], redaction_enabled=False
+        reply,
+        "UBOT",
+        redact_patterns=[],
+        redaction_enabled=False,
+        display_names={},
     ) == (
-        "<@U123>: list the headings\n\n## Plan\n\n"
+        "@U123: list the headings\n\n## Plan\n\n"
         "https://example.slack.com/archives/C1/p1"
     )
 
@@ -549,15 +555,23 @@ def test_build_reply_text_reads_the_blocks_then_removes_and_redacts():
 
     assert (
         build_reply_text(
-            reply, "UBOT", redact_patterns=patterns, redaction_enabled=True
+            reply,
+            "UBOT",
+            redact_patterns=patterns,
+            redaction_enabled=True,
+            display_names={},
         )
-        == "<@U123>: see the plan\n## Plan\n- mail **[EMAIL]**"
+        == "@U123: see the plan\n## Plan\n- mail **[EMAIL]**"
     )
     assert (
         build_reply_text(
-            reply, "UBOT", redact_patterns=patterns, redaction_enabled=False
+            reply,
+            "UBOT",
+            redact_patterns=patterns,
+            redaction_enabled=False,
+            display_names={},
         )
-        == "<@U123>: see the plan\n## Plan\n- mail **a@example.com**"
+        == "@U123: see the plan\n## Plan\n- mail **a@example.com**"
     )
 
 
@@ -651,3 +665,92 @@ def test_tool_chunks_mark_a_failed_tool_as_an_error():
 
     assert chunks[0] == {"type": "plan_update", "title": "Tool calls"}
     assert [(c["id"], c["status"]) for c in chunks[1:]] == [("t1", "error")]
+
+
+# --- naming people ---------------------------------------------------------------
+
+
+def _reply(user: str, text: str) -> dict:
+    return {"user": user, "text": text}
+
+
+def _text(reply: dict, display_names: dict[str, str]) -> str:
+    return build_reply_text(
+        reply,
+        "UBOT0",
+        redact_patterns=[],
+        redaction_enabled=False,
+        display_names=display_names,
+    )
+
+
+def test_a_person_and_whoever_they_mention_are_named():
+    reply = _reply("U0AAA1", "ask <@U0BBB2> and <@W0CCC3> about it")
+    names = {"U0AAA1": "iwamot", "U0BBB2": "alice", "W0CCC3": "bob"}
+
+    assert _text(reply, names) == "@iwamot: ask @alice and @bob about it"
+
+
+def test_an_id_without_a_name_is_written_as_a_name_not_a_mention():
+    assert _text(_reply("U0AAA1", "ping <@U0BBB2>"), {}) == "@U0AAA1: ping @U0BBB2"
+
+
+def test_the_bots_own_reply_carries_no_speaker():
+    # The model would copy a speaker on its own turns into its next reply.
+    assert _text(_reply("UBOT0", "Here you go, <@U0AAA1>."), {"U0AAA1": "iwamot"}) == (
+        "Here you go, @iwamot."
+    )
+
+
+def test_the_bots_mention_is_removed_rather_than_named():
+    assert (
+        _text(_reply("U0AAA1", "<@UBOT0> hello"), {"UBOT0": "Collmbo"})
+        == "@U0AAA1: hello"
+    )
+
+
+def test_text_that_only_looks_like_a_mention_is_left_alone():
+    for text in ("<@channel>", "<@u123>", "<@U0AAA1", "@U0AAA1", "<@U1>", "<#C123>"):
+        assert _text(_reply("U0FFF9", text), {}) == f"@U0FFF9: {text}", text
+
+
+def test_the_ids_to_look_up_are_every_speaker_and_mention_but_the_bot():
+    replies = [
+        _reply("U0AAA1", "<@UBOT0> hi, also <@U0BBB2>"),
+        _reply("UBOT0", "hello <@U0DDD3>"),
+        {"username": "deploy-webhook", "text": "deployed by <@W0EEE4>"},
+    ]
+
+    assert collect_user_ids(replies, "UBOT0") == {
+        "U0AAA1",
+        "U0BBB2",
+        "U0DDD3",
+        "W0EEE4",
+    }
+
+
+def test_display_name_prefers_the_profile():
+    user = {
+        "name": "iwamot",
+        "real_name": "Takashi Iwamoto",
+        "profile": {"display_name": "iwamot-display", "real_name": "Takashi Iwamoto"},
+    }
+
+    assert pick_display_name(user) == "iwamot-display"
+
+
+def test_display_name_falls_back_through_real_names():
+    assert (
+        pick_display_name({"profile": {"display_name": "", "real_name": "Takashi"}})
+        == "Takashi"
+    )
+    assert (
+        pick_display_name({"real_name": "Takashi", "profile": {"display_name": ""}})
+        == "Takashi"
+    )
+    assert pick_display_name({"name": "iwamot", "profile": "x"}) == "iwamot"
+
+
+def test_display_name_of_an_unreadable_user_is_none():
+    assert pick_display_name("not a dict") is None
+    assert pick_display_name({"name": "", "real_name": 42}) is None
