@@ -3,7 +3,7 @@ This module contains the logic for responding to new Slack posts.
 """
 
 import logging
-from collections.abc import Collection
+from collections.abc import AsyncIterator, Collection, Mapping
 
 from litellm.exceptions import ContextWindowExceededError, Timeout
 from slack_bolt.context.async_context import AsyncBoltContext
@@ -37,6 +37,7 @@ from app.home_tab_logic import (
     extract_enable_server_index,
 )
 from app.home_tab_service import update_home_tab
+from app.litellm_logic import ReplyEvent
 from app.litellm_service import stream_reply_events
 from app.mcp.oauth_control_service import (
     cancel_user_oauth_polling,
@@ -49,11 +50,15 @@ from app.message_logic import (
     build_reply_messages,
     build_system_message,
     collect_user_ids,
-    filter_replies_after_last_marker,
     maybe_set_cache_points,
     pick_display_name,
 )
 from app.payload_logic import MAX_PAYLOAD_BYTES, compact_to_payload_budget
+from app.resend_logic import (
+    apply_history_cut,
+    drop_older_turns,
+    history_cut_metadata,
+)
 from app.slack_file_logic import FileBlock, FileToFetch, select_files_for_replies
 from app.slack_file_service import fetch_file_blocks
 from app.slack_reaction_service import WaitingReaction
@@ -75,9 +80,11 @@ TIMEOUT_ERROR_MESSAGE = (
 SHUTDOWN_TEXT = (
     ":warning: The app is shutting down. This reply is incomplete — please try again."
 )
+# Reached only when even the newest turn alone is too long: older turns are
+# dropped before it comes to this.
 CONTEXT_WINDOW_EXCEEDED_ERROR_MESSAGE = (
-    ":warning: The conversation has grown too long for the AI to process. "
-    "To continue, only your upcoming messages will be used and previous ones will be ignored."
+    ":warning: This message is too long for the AI to process. "
+    "Please shorten it and try again."
 )
 
 REDACT_PATTERNS = [
@@ -132,7 +139,7 @@ async def respond_to_new_post(
             client, channel_id=context.channel_id, message_ts=payload["ts"]
         )
         await waiting.add()
-        messages = await build_messages(
+        replies, file_blocks, display_names = await gather_conversation(
             client=client,
             context=context,
             payload=payload,
@@ -147,14 +154,61 @@ async def respond_to_new_post(
             recipient_user_id=user_id,
             buffer_size=SLACK_STREAM_BUFFER_SIZE,
         )
-        await render_reply_to_slack(
-            streamer=streamer,
-            events=stream_reply_events(
-                channel=context.channel_id,
-                user_id=user_id,
-                messages=messages,
-            ),
-        )
+        # The agent part is treated as if it ran elsewhere, as Welt treats
+        # its agent: a failure before anything of the reply streamed is
+        # resent, once as it was, then without the oldest turns (see
+        # `resend_logic`). One after it started is not, since tools may
+        # already have run, and neither is the model going quiet past its
+        # timeout, which no overflow causes.
+        sent = replies
+        resent_unchanged = False
+        dropping_tries = 0
+        while True:
+            arrival = _Arrival()
+            events = arrival.watch(
+                stream_reply_events(
+                    channel=context.channel_id,
+                    user_id=user_id,
+                    messages=conversation_messages(
+                        sent,
+                        bot_user_id=context.bot_user_id,
+                        file_blocks=file_blocks,
+                        display_names=display_names,
+                    ),
+                )
+            )
+            try:
+                await render_reply_to_slack(
+                    streamer=streamer,
+                    events=events,
+                    metadata=(
+                        history_cut_metadata(sent[0]["ts"]) if dropping_tries else None
+                    ),
+                )
+                break
+            except Timeout, TimeoutError:
+                raise
+            except Exception:
+                if arrival.arrived:
+                    raise
+                if resent_unchanged:
+                    dropping_tries += 1
+                    shorter = drop_older_turns(
+                        replies, bot_user_id=context.bot_user_id, attempt=dropping_tries
+                    )
+                    if shorter is None:
+                        raise
+                else:
+                    shorter = sent
+                    resent_unchanged = True
+                logger.warning(
+                    "The reply failed before anything streamed; resending %d of %d "
+                    "replies",
+                    len(shorter),
+                    len(replies),
+                    exc_info=True,
+                )
+                sent = shorter
     except Timeout, TimeoutError:
         await handle_timeout_error(
             client=client,
@@ -183,6 +237,29 @@ async def respond_to_new_post(
     finally:
         if waiting is not None:
             await waiting.clear()
+
+
+class _Arrival:
+    """Notes whether the reply's event stream has delivered anything yet."""
+
+    def __init__(self) -> None:
+        self.arrived = False
+
+    async def watch(
+        self, events: AsyncIterator[ReplyEvent]
+    ) -> AsyncIterator[ReplyEvent]:
+        """
+        Pass the events through, noting the first one.
+
+        Args:
+            events (AsyncIterator[ReplyEvent]): The reply's event stream.
+
+        Yields:
+            ReplyEvent: The same events.
+        """
+        async for event in events:
+            self.arrived = True
+            yield event
 
 
 # Parent-mention decisions, keyed by (channel, thread_ts): without this,
@@ -256,16 +333,20 @@ async def find_parent_post(
     return posts[0] if posts else None
 
 
-async def build_messages(
+async def gather_conversation(
     *,
     client: AsyncWebClient,
     context: AsyncBoltContext,
     payload: dict,
     channel_id: str,
     user_id: str,
-) -> list[dict]:
+) -> tuple[list[dict], dict[str, FileBlock], dict[str, str]]:
     """
-    Builds the conversation history for the Slack post.
+    Read what the conversation is made of: the replies, their files, the names.
+
+    The thread is read from where the conversation was last cut (see
+    `resend_logic`), its eligible files are kept within the payload budget,
+    and only the files that survive it are downloaded.
 
     Args:
         client (AsyncWebClient): The Slack AsyncWebClient instance.
@@ -275,35 +356,29 @@ async def build_messages(
         user_id (str): The ID of the user who made the post.
 
     Returns:
-        list[dict]: A list of messages representing the conversation history.
+        tuple[list[dict], dict[str, FileBlock], dict[str, str]]: The replies
+            to send, the downloaded files by Slack file ID, and the names by
+            Slack ID.
     """
-    system_message = build_system_message(
-        system_prompt_template=SYSTEM_PROMPT_TEMPLATE,
+    replies = apply_history_cut(
+        await get_replies(
+            client=client,
+            payload=payload,
+            channel_id=channel_id,
+            user_id=user_id,
+        ),
         bot_user_id=context.bot_user_id,
-        prompt_caching_enabled=PROMPT_CACHING_ENABLED,
-        prompt_caching_ttl=PROMPT_CACHING_TTL,
-    )
-    replies = await get_replies(
-        client=client,
-        payload=payload,
-        channel_id=channel_id,
-        user_id=user_id,
-    )
-    filtered_replies = filter_replies_after_last_marker(
-        replies=replies,
-        bot_user_id=context.bot_user_id,
-        marker_text=CONTEXT_WINDOW_EXCEEDED_ERROR_MESSAGE,
     )
     selections = select_files_for_replies(
-        context, filtered_replies, allowed_modalities=FILE_INPUT_MODALITIES
+        context, replies, allowed_modalities=FILE_INPUT_MODALITIES
     )
     # Names are read before the thread is trimmed, so what the budget counts
     # is the text the request will carry.
     display_names = await fetch_display_names(
-        client, collect_user_ids(filtered_replies, context.bot_user_id)
+        client, collect_user_ids(replies, context.bot_user_id)
     )
     kept_replies, selections = compact_to_payload_budget(
-        filtered_replies,
+        replies,
         selections,
         bot_user_id=context.bot_user_id,
         redact_patterns=REDACT_PATTERNS,
@@ -312,9 +387,37 @@ async def build_messages(
         max_payload_bytes=MAX_PAYLOAD_BYTES,
     )
     file_blocks = await fetch_file_blocks_for_selections(context, selections)
+    return kept_replies, file_blocks, display_names
+
+
+def conversation_messages(
+    replies: list[dict],
+    *,
+    bot_user_id: str | None,
+    file_blocks: Mapping[str, FileBlock],
+    display_names: Mapping[str, str],
+) -> list[dict]:
+    """
+    Build the messages the model is given for these replies.
+
+    Args:
+        replies (list[dict]): The replies to send, in chronological order.
+        bot_user_id (str | None): The bot's user ID.
+        file_blocks (Mapping[str, FileBlock]): Downloaded files by Slack file ID.
+        display_names (Mapping[str, str]): Names by Slack ID.
+
+    Returns:
+        list[dict]: The system message followed by the conversation.
+    """
+    system_message = build_system_message(
+        system_prompt_template=SYSTEM_PROMPT_TEMPLATE,
+        bot_user_id=bot_user_id,
+        prompt_caching_enabled=PROMPT_CACHING_ENABLED,
+        prompt_caching_ttl=PROMPT_CACHING_TTL,
+    )
     messages = [system_message] + build_reply_messages(
-        kept_replies,
-        context.bot_user_id,
+        replies,
+        bot_user_id,
         file_blocks_by_id=file_blocks,
         redact_patterns=REDACT_PATTERNS,
         redaction_enabled=REDACTION_ENABLED,
@@ -373,6 +476,9 @@ async def get_thread_replies(
         channel=channel_id,
         ts=thread_ts,
         limit=1000,
+        # Where the conversation was last cut is recorded in the bot's
+        # replies' metadata (see `resend_logic`).
+        include_all_metadata=True,
     )
     return response.get("messages", [])
 

@@ -16,7 +16,6 @@ from app.message_logic import (
     build_tool_use_task_chunk,
     build_user_message,
     collect_user_ids,
-    filter_replies_after_last_marker,
     is_reply_from_bot,
     maybe_redact_string,
     maybe_set_cache_points,
@@ -49,36 +48,6 @@ def test_is_reply_from_bot(reply, bot_user_id, expected):
     result = is_reply_from_bot(reply, bot_user_id)
 
     assert result == expected
-
-
-def test_history_keeps_exactly_the_suffix_after_the_last_bot_marker():
-    for marker in ("marker", "RESET [a].* = 日本語"):
-        kinds = (
-            ({"user": "U456", "text": "hello"}, False),
-            ({"user": "U123", "text": "world"}, False),
-            ({"user": "U123", "text": f"prefix {marker} suffix"}, True),
-            ({"user": "U456", "text": marker}, False),
-            ({"user": "U123", "text": ""}, False),
-            ({"user": "U123"}, False),
-        )
-        for size in range(5):
-            for selected in product(kinds, repeat=size):
-                replies = [
-                    deepcopy(reply) | {"ts": str(i)}
-                    for i, (reply, _) in enumerate(selected)
-                ]
-                before = deepcopy(replies)
-                cut = max(
-                    (i + 1 for i, (_, boundary) in enumerate(selected) if boundary),
-                    default=0,
-                )
-                assert (
-                    filter_replies_after_last_marker(
-                        replies=replies, bot_user_id="U123", marker_text=marker
-                    )
-                    == replies[cut:]
-                )
-                assert replies == before
 
 
 def test_cache_points_change_only_the_last_blocks_of_the_last_two_user_turns():
