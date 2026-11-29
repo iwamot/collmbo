@@ -63,7 +63,6 @@ LITELLM_DROP_PARAMS = get_env("LITELLM_DROP_PARAMS")
 # Slack
 SLACK_APP_LOG_LEVEL = get_env("SLACK_APP_LOG_LEVEL", "DEBUG")
 SLACK_STREAM_BUFFER_SIZE = get_env("SLACK_STREAM_BUFFER_SIZE", 256)
-USE_SLACK_LOCALE = get_env("USE_SLACK_LOCALE", "true") == "true"
 
 # Input. Parsed here so that a value naming an unknown modality stops the
 # app at startup rather than at the first file.

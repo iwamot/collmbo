@@ -6,10 +6,8 @@ import logging
 from collections.abc import Awaitable, Callable
 
 from slack_bolt import BoltResponse
-from slack_bolt.context.async_context import AsyncBoltContext
-from slack_sdk.web.async_client import AsyncWebClient
 
-from app.bolt_logic import extract_user_id_from_context, should_skip_event
+from app.bolt_logic import should_skip_event
 
 logger = logging.getLogger(__name__)
 
@@ -41,28 +39,3 @@ async def before_authorize(
         return BoltResponse(status=200, body="")
     await next_()
     return None
-
-
-async def set_locale(
-    context: AsyncBoltContext,
-    client: AsyncWebClient,
-    next_: Callable[[], Awaitable[None]],
-) -> None:
-    """
-    Set the locale for the user based on their Slack profile.
-
-    Args:
-        context (AsyncBoltContext): The Bolt context object.
-        client (AsyncWebClient): The Slack WebClient instance.
-        next_ (Callable[[], Awaitable[None]]): The next middleware function to call.
-
-    Returns:
-        None
-    """
-    if user_id := extract_user_id_from_context(context):
-        user_info = await client.users_info(user=user_id, include_locale=True)
-        user: dict = user_info.get("user", {})
-        context["locale"] = user.get("locale")
-    else:
-        context["locale"] = None
-    await next_()

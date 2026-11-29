@@ -5,7 +5,7 @@ This module contains the logic for responding to new Slack posts.
 import logging
 from collections.abc import AsyncIterator, Collection, Mapping
 
-from litellm.exceptions import ContextWindowExceededError, Timeout
+from litellm.exceptions import Timeout
 from slack_bolt.context.async_context import AsyncBoltContext
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
@@ -19,7 +19,6 @@ from app.bolt_logic import (
 )
 from app.env import (
     FILE_INPUT_MODALITIES,
-    LLM_TIMEOUT_SECONDS,
     PROMPT_CACHING_ENABLED,
     PROMPT_CACHING_TTL,
     REDACT_CREDIT_CARD_PATTERN,
@@ -65,26 +64,21 @@ from app.slack_reaction_service import WaitingReaction
 from app.slack_reply_service import render_reply_to_slack
 from app.slack_stream_logic import note_after_reply
 from app.slack_stream_service import RotatingChatStream
-from app.translation_service import translate
+from app.tools_logic import UserFacingError
 
 logger = logging.getLogger(__name__)
 
-TIMEOUT_ERROR_MESSAGE = (
-    f":warning: Apologies! It seems that the AI didn't respond within the "
-    f"{LLM_TIMEOUT_SECONDS}-second timeframe. Please try your request again later. "
-    "If you wish to extend the timeout limit, you may consider deploying this app with "
-    "customized settings on your infrastructure. :bow:"
+# The texts the thread gets when a reply fails. They are fixed rather than
+# the error itself, which can carry internals; the cause goes to the log.
+REPLY_FAILURE_TEXT = ":warning: Failed to reply. Please check the app logs."
+MODEL_TIMEOUT_TEXT = (
+    ":warning: The model went quiet for too long, so this reply was ended. "
+    "It may just be slow — please ask again."
 )
 # Appended to a reply that a shutdown cut off, so it says the answer is
 # unfinished as well as why.
 SHUTDOWN_TEXT = (
     ":warning: The app is shutting down. This reply is incomplete — please try again."
-)
-# Reached only when even the newest turn alone is too long: older turns are
-# dropped before it comes to this.
-CONTEXT_WINDOW_EXCEEDED_ERROR_MESSAGE = (
-    ":warning: This message is too long for the AI to process. "
-    "Please shorten it and try again."
 )
 
 REDACT_PATTERNS = [
@@ -210,29 +204,24 @@ async def respond_to_new_post(
                 )
                 sent = shorter
     except Timeout, TimeoutError:
-        await handle_timeout_error(
+        logger.warning("The model went quiet", exc_info=True)
+        await report_reply_failure(
             client=client,
             channel_id=context.channel_id,
-            locale=context.get("locale"),
             thread_ts=reply_thread_ts,
             streamer=streamer,
-        )
-    except ContextWindowExceededError as e:
-        await handle_context_window_exceeded_error(
-            client=client,
-            channel_id=context.channel_id,
-            e=e,
-            thread_ts=reply_thread_ts,
-            streamer=streamer,
+            text=MODEL_TIMEOUT_TEXT,
         )
     except Exception as e:
         logger.exception("Failed to reply")
-        await handle_exception(
+        await report_reply_failure(
             client=client,
             channel_id=context.channel_id,
-            e=e,
             thread_ts=reply_thread_ts,
             streamer=streamer,
+            # An error meant for the user says what they can do about it;
+            # any other stays in the log.
+            text=str(e) if isinstance(e, UserFacingError) else REPLY_FAILURE_TEXT,
         )
     finally:
         if waiting is not None:
@@ -583,99 +572,6 @@ async def report_reply_failure(
     await client.chat_postMessage(
         channel=channel_id,
         thread_ts=thread_ts,
-        text=text,
-    )
-
-
-async def handle_timeout_error(
-    *,
-    client: AsyncWebClient,
-    channel_id: str,
-    locale: str | None,
-    thread_ts: str,
-    streamer: RotatingChatStream | None,
-) -> None:
-    """
-    Handles timeout errors by reporting them in the reply's thread.
-
-    Args:
-        client (AsyncWebClient): The Slack AsyncWebClient instance.
-        channel_id (str): The ID of the channel where the post was made.
-        locale (Optional[str]): The locale for translation.
-        thread_ts (str): The thread timestamp to reply to.
-        streamer (RotatingChatStream | None): The reply's stream, if created.
-
-    Returns:
-        None
-    """
-    text = await translate(locale, TIMEOUT_ERROR_MESSAGE)
-    await report_reply_failure(
-        client=client,
-        channel_id=channel_id,
-        thread_ts=thread_ts,
-        streamer=streamer,
-        text=text,
-    )
-
-
-async def handle_context_window_exceeded_error(
-    *,
-    client: AsyncWebClient,
-    channel_id: str,
-    e: ContextWindowExceededError,
-    thread_ts: str,
-    streamer: RotatingChatStream | None,
-) -> None:
-    """
-    Handles context window exceeded errors by reporting them in the reply's thread.
-
-    Args:
-        client (AsyncWebClient): The Slack AsyncWebClient instance.
-        channel_id (str): The ID of the channel where the post was made.
-        e (ContextWindowExceededError): The exception that occurred.
-        thread_ts (str): The thread timestamp to reply to.
-        streamer (RotatingChatStream | None): The reply's stream, if created.
-
-    Returns:
-        None
-    """
-    text = CONTEXT_WINDOW_EXCEEDED_ERROR_MESSAGE + "\n\n" + f"Error: {e}"
-    await report_reply_failure(
-        client=client,
-        channel_id=channel_id,
-        thread_ts=thread_ts,
-        streamer=streamer,
-        text=text,
-    )
-
-
-async def handle_exception(
-    *,
-    client: AsyncWebClient,
-    channel_id: str,
-    e: Exception,
-    thread_ts: str,
-    streamer: RotatingChatStream | None,
-) -> None:
-    """
-    Handles exceptions by reporting them in the reply's thread.
-
-    Args:
-        client (AsyncWebClient): The Slack AsyncWebClient instance.
-        channel_id (str): The ID of the channel where the post was made.
-        e (Exception): The exception that occurred.
-        thread_ts (str): The thread timestamp to reply to.
-        streamer (RotatingChatStream | None): The reply's stream, if created.
-
-    Returns:
-        None
-    """
-    text = f":warning: Failed to reply: {e}"
-    await report_reply_failure(
-        client=client,
-        channel_id=channel_id,
-        thread_ts=thread_ts,
-        streamer=streamer,
         text=text,
     )
 

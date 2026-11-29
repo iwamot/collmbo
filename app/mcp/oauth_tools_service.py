@@ -8,6 +8,7 @@ from app.mcp.client_service import MCPConnectionError, call_tool, list_all_tools
 from app.mcp.config_service import get_oauth_server, get_oauth_server_index
 from app.mcp.oauth_tools_logic import create_bearer_auth_headers, is_session_not_expired
 from app.mcp.tools_logic import render_tool_result, transform_mcp_spec_to_classic_tool
+from app.tools_logic import UserFacingError
 
 user_oauth_sessions: dict[str, dict[str, dict]] = {}
 
@@ -260,7 +261,7 @@ async def process_oauth_mcp_tool_call(
     return render_tool_result(result)
 
 
-def reauthorization_required_error(server_name: str) -> RuntimeError:
+def reauthorization_required_error(server_name: str) -> UserFacingError:
     """
     Builds the error raised when a user has no usable OAuth session for a server.
 
@@ -268,9 +269,9 @@ def reauthorization_required_error(server_name: str) -> RuntimeError:
         server_name (str): The MCP server name.
 
     Returns:
-        RuntimeError: The error telling the user how to re-authorize.
+        UserFacingError: The error telling the user how to re-authorize.
     """
-    return RuntimeError(
-        f"Authentication error for {server_name}. "
+    return UserFacingError(
+        f":warning: Authentication error for {server_name}. "
         "Please visit the Home tab to re-authorize."
     )

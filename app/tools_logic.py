@@ -131,6 +131,10 @@ class RejectedToolCall:
     reason: str
 
 
+class UserFacingError(RuntimeError):
+    """An error whose message tells the user what to do, shown to them as is."""
+
+
 class RejectedToolCallsError(RuntimeError):
     """Raised when the model keeps issuing tool calls that cannot be dispatched."""
 
