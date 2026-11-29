@@ -2,7 +2,20 @@
 Tests for MCP tools logic module.
 """
 
+import base64
+
 import pytest
+from mcp.types import (
+    AudioContent,
+    BlobResourceContents,
+    CallToolResult,
+    EmbeddedResource,
+    ImageContent,
+    ResourceLink,
+    TextContent,
+    TextResourceContents,
+    Tool,
+)
 
 from app.mcp.oauth_tools_logic import parse_mcp_tool_name
 from app.mcp.tools_logic import (
@@ -90,16 +103,14 @@ def test_is_mcp_tool_name(name, expected):
     "mcp_spec, auth_type, server_index, expected",
     [
         (
-            {
-                "name": "test_tool",
-                "description": "Test tool",
-                "inputSchema": {
-                    "json": {
-                        "type": "object",
-                        "properties": {"param": {"type": "string"}},
-                    }
+            Tool(
+                name="test_tool",
+                description="Test tool",
+                input_schema={
+                    "type": "object",
+                    "properties": {"param": {"type": "string"}},
                 },
-            },
+            ),
             "none",
             0,
             {
@@ -115,18 +126,14 @@ def test_is_mcp_tool_name(name, expected):
             },
         ),
         (
-            {
-                "name": "test_tool",
-                "description": "Test tool",
-                "inputSchema": {
-                    "json": {
-                        "type": "object",
-                        "properties": {
-                            "param": {"type": "string", "format": "invalid"}
-                        },
-                    }
+            Tool(
+                name="test_tool",
+                description="Test tool",
+                input_schema={
+                    "type": "object",
+                    "properties": {"param": {"type": "string", "format": "invalid"}},
                 },
-            },
+            ),
             "none",
             0,
             {
@@ -144,18 +151,14 @@ def test_is_mcp_tool_name(name, expected):
             },
         ),
         (
-            {
-                "name": "test_tool",
-                "description": "Test tool",
-                "inputSchema": {
-                    "json": {
-                        "type": "object",
-                        "properties": {
-                            "param": {"type": "string", "format": "date-time"}
-                        },
-                    }
+            Tool(
+                name="test_tool",
+                description="Test tool",
+                input_schema={
+                    "type": "object",
+                    "properties": {"param": {"type": "string", "format": "date-time"}},
                 },
-            },
+            ),
             "none",
             0,
             {
@@ -173,11 +176,11 @@ def test_is_mcp_tool_name(name, expected):
             },
         ),
         (
-            {
-                "name": "test_tool",
-                "description": "Test tool without type",
-                "inputSchema": {"json": {"properties": {"param": {"type": "string"}}}},
-            },
+            Tool(
+                name="test_tool",
+                description="Test tool without type",
+                input_schema={"properties": {"param": {"type": "string"}}},
+            ),
             "none",
             0,
             {
@@ -193,11 +196,11 @@ def test_is_mcp_tool_name(name, expected):
             },
         ),
         (
-            {
-                "name": "test_tool",
-                "description": "Test tool without properties",
-                "inputSchema": {"json": {"type": "object"}},
-            },
+            Tool(
+                name="test_tool",
+                description="Test tool without properties",
+                input_schema={"type": "object"},
+            ),
             "none",
             0,
             {
@@ -205,6 +208,19 @@ def test_is_mcp_tool_name(name, expected):
                 "function": {
                     "name": "n_0_test_tool",
                     "description": "Test tool without properties",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+        ),
+        (
+            Tool(name="bare_tool", input_schema={"type": "object"}),
+            "bearer",
+            2,
+            {
+                "type": "function",
+                "function": {
+                    "name": "b_2_bare_tool",
+                    "description": "Tool which performs bare_tool",
                     "parameters": {"type": "object", "properties": {}},
                 },
             },
@@ -223,43 +239,81 @@ def test_transform_mcp_spec_to_classic_tool(
     assert result == expected
 
 
+def _text(text: str) -> TextContent:
+    return TextContent(type="text", text=text)
+
+
+def _blob(data: bytes, mime_type: str | None) -> EmbeddedResource:
+    return EmbeddedResource(
+        type="resource",
+        resource=BlobResourceContents(
+            uri="file:///r",
+            mime_type=mime_type,
+            blob=base64.b64encode(data).decode(),
+        ),
+    )
+
+
 @pytest.mark.parametrize(
     "result, expected",
     [
+        (CallToolResult(content=[_text("hello")]), "hello"),
+        (CallToolResult(content=[_text("one"), _text("two")]), "one\ntwo"),
+        (CallToolResult(content=[]), ""),
         (
-            {"status": "success", "toolUseId": "t1", "content": [{"text": "hello"}]},
-            "hello",
-        ),
-        (
-            {
-                "status": "success",
-                "toolUseId": "t1",
-                "content": [{"text": "one"}, {"text": "two"}],
-            },
-            "one\ntwo",
-        ),
-        (
-            {"status": "success", "toolUseId": "t1", "content": []},
-            "",
-        ),
-        (
-            {
-                "status": "success",
-                "toolUseId": "t1",
-                "content": [
-                    {"image": {"format": "png", "source": {"bytes": b""}}},
-                    {"text": "caption"},
-                ],
-            },
+            CallToolResult(
+                content=[
+                    ImageContent(type="image", data="", mime_type="image/png"),
+                    _text("caption"),
+                ]
+            ),
             "[image omitted]\ncaption",
         ),
+        (CallToolResult(content=[_text("boom")], is_error=True), "Tool error: boom"),
+        (CallToolResult(content=[], is_error=True), "Tool error"),
+        # Resources read as text where they are text, and are noted otherwise.
         (
-            {"status": "error", "toolUseId": "t1", "content": [{"text": "boom"}]},
-            "Tool error: boom",
+            CallToolResult(
+                content=[
+                    EmbeddedResource(
+                        type="resource",
+                        resource=TextResourceContents(uri="file:///a", text="body"),
+                    )
+                ]
+            ),
+            "body",
+        ),
+        (CallToolResult(content=[_blob(b'{"a": 1}', "application/json")]), '{"a": 1}'),
+        (CallToolResult(content=[_blob("日本".encode(), "text/plain")]), "日本"),
+        (CallToolResult(content=[_blob(b"<x/>", "image/svg+xml")]), "<x/>"),
+        (CallToolResult(content=[_blob(b"\xff\xfe", "text/plain")]), "\ufffd\ufffd"),
+        (
+            CallToolResult(content=[_blob(b"%PDF", "application/pdf")]),
+            "[resource omitted]",
+        ),
+        (CallToolResult(content=[_blob(b"x", None)]), "[resource omitted]"),
+        (
+            CallToolResult(
+                content=[
+                    EmbeddedResource(
+                        type="resource",
+                        resource=BlobResourceContents(
+                            uri="file:///r", mime_type="text/plain", blob="not base64!"
+                        ),
+                    )
+                ]
+            ),
+            "[resource omitted]",
         ),
         (
-            {"status": "error", "toolUseId": "t1", "content": []},
-            "Tool error",
+            CallToolResult(
+                content=[
+                    AudioContent(type="audio", data="", mime_type="audio/wav"),
+                    ResourceLink(type="resource_link", name="doc", uri="https://x"),
+                ],
+                is_error=True,
+            ),
+            "Tool error: [audio omitted]\n[resource_link omitted]",
         ),
     ],
 )

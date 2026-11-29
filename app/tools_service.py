@@ -234,7 +234,6 @@ async def process_tool_call(
 
     if auth_type == "user_federation" and user_id:
         tool_response = await process_oauth_mcp_tool_call(
-            tool_call_id=tool_call.id,
             tool_name=spec_name,
             arguments=arguments,
             user_id=user_id,
@@ -253,7 +252,6 @@ async def process_tool_call(
         headers = build_bearer_headers(server, os.environ)
         tool_response = await process_shared_mcp_tool_call(
             server_url=server["url"],
-            tool_call_id=tool_call.id,
             tool_name=spec_name,
             arguments=arguments,
             headers=headers,
@@ -268,7 +266,6 @@ async def process_tool_call(
 
     tool_response = await process_shared_mcp_tool_call(
         server_url=no_auth_servers[server_index]["url"],
-        tool_call_id=tool_call.id,
         tool_name=spec_name,
         arguments=arguments,
     )
