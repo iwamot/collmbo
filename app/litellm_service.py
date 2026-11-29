@@ -23,7 +23,6 @@ from app.env import (
 from app.litellm_logic import (
     ReplyEvent,
     TextDelta,
-    ToolRoundStart,
     extract_delta_content,
     is_final_chunk,
 )
@@ -145,10 +144,10 @@ def stream_reply_events(
     """
     Runs the reply with LiteLLM, turn by turn, and yields what it streams.
 
-    Each turn streams the model's text. A turn that ends with tool calls yields
-    `ToolRoundStart`, runs the calls, and starts the next turn; a turn without
-    them ends the reply. The turns' assistant and tool messages are appended
-    to `messages`.
+    Each turn streams the model's text. A turn that ends with tool calls runs
+    them, yielding each as it starts and ends, and starts the next turn; a
+    turn without them ends the reply. The turns' assistant and tool messages
+    are appended to `messages`.
 
     Args:
         channel (str): The Slack channel ID.
@@ -187,8 +186,7 @@ def stream_reply_events(
         if response_message is None or response_message.tool_calls is None:
             return
 
-        yield ToolRoundStart()
-        rejections = process_tool_calls(
+        rejections = yield from process_tool_calls(
             response_message=response_message,
             assistant_message=assistant_message,
             messages=messages,

@@ -18,6 +18,7 @@ from app.tools_logic import (
     load_classic_tools,
     split_classic_tools_by_mcp_collision,
     split_classic_tools_by_reserved_name,
+    tool_display_name,
 )
 
 
@@ -241,3 +242,15 @@ def test_decide_after_tool_calls(rejections, rejected_tool_rounds, expected):
 
     assert decide_after_tool_calls(rejections, rejected_tool_rounds) == expected
     assert rejections == original
+
+
+def test_a_tool_is_shown_under_its_own_name():
+    for spec in ("search", "search_documentation", "a_b_c"):
+        for auth_type, index in product(("none", "user_federation", "bearer"), (0, 12)):
+            assert (
+                tool_display_name(build_mcp_tool_name(spec, auth_type, index)) == spec
+            )
+    # Classic tools, and names that only look like MCP names, stay as given.
+    for name in ("get_weather", "search", "x_0_y", "n_x_y", "", "n_0"):
+        assert not is_mcp_tool_name(name), name
+        assert tool_display_name(name) == name

@@ -3,11 +3,10 @@ This module contains the logic for responding to new Slack posts.
 """
 
 import logging
-import time
 
 from litellm.exceptions import ContextWindowExceededError, Timeout
 from slack_bolt import BoltContext
-from slack_sdk.web import SlackResponse, WebClient
+from slack_sdk.web import WebClient
 
 from app.bolt_logic import (
     determine_thread_ts_to_reply,
@@ -29,7 +28,7 @@ from app.env import (
     REDACT_SSN_PATTERN,
     REDACT_USER_DEFINED_PATTERN,
     REDACTION_ENABLED,
-    SLACK_FORMATTING_ENABLED,
+    SLACK_STREAM_BUFFER_SIZE,
     SYSTEM_PROMPT_TEMPLATE,
 )
 from app.home_tab_logic import (
@@ -57,12 +56,13 @@ from app.message_logic import (
 )
 from app.slack_image_service import build_image_url_items_from_slack_files
 from app.slack_pdf_service import build_pdf_file_items_from_slack_files
+from app.slack_reaction_service import WaitingReaction
 from app.slack_reply_service import render_reply_to_slack
+from app.slack_stream_service import RotatingChatStream
 from app.translation_service import translate
 
 logger = logging.getLogger(__name__)
 
-LOADING_TEXT = ":hourglass_flowing_sand: Wait a second, please ..."
 TIMEOUT_ERROR_MESSAGE = (
     f":warning: Apologies! It seems that the AI didn't respond within the "
     f"{LLM_TIMEOUT_SECONDS}-second timeframe. Please try your request again later. "
@@ -92,8 +92,9 @@ def respond_to_new_post(
     """
     Responds to a new Slack post.
 
-    This function filters irrelevant posts, posts a loading reply,
-    builds the conversation history, and sends a response using a language model.
+    This function filters irrelevant posts, marks the post with a waiting
+    reaction, builds the conversation history, and streams a response from a
+    language model into the post's thread.
 
     Args:
         context (BoltContext): The Bolt context object.
@@ -112,8 +113,8 @@ def respond_to_new_post(
     if is_post_from_bot(payload):
         return
 
-    wip_reply = None
-    reply_thread_ts = None
+    reply_thread_ts = determine_thread_ts_to_reply(payload)
+    waiting = None
     try:
         if not (
             is_post_mentioned(context.bot_user_id, payload)
@@ -121,13 +122,10 @@ def respond_to_new_post(
             or has_parent_post_mentioned(context, payload, client)
         ):
             return
-        loading_text = translate(context.get("locale"), LOADING_TEXT)
-        reply_thread_ts, wip_reply = post_loading_reply(
-            client=client,
-            channel_id=context.channel_id,
-            payload=payload,
-            loading_text=loading_text,
+        waiting = WaitingReaction(
+            client, channel_id=context.channel_id, message_ts=payload["ts"]
         )
+        waiting.add()
         messages = build_messages(
             client=client,
             context=context,
@@ -136,10 +134,14 @@ def respond_to_new_post(
             user_id=user_id,
         )
         render_reply_to_slack(
-            client=client,
-            channel=context.channel_id,
-            thread_ts=reply_thread_ts,
-            wip_reply=wip_reply,
+            streamer=RotatingChatStream(
+                client,
+                channel=context.channel_id,
+                thread_ts=reply_thread_ts,
+                recipient_team_id=context.team_id,
+                recipient_user_id=user_id,
+                buffer_size=SLACK_STREAM_BUFFER_SIZE,
+            ),
             events=stream_reply_events(
                 channel=context.channel_id,
                 user_id=user_id,
@@ -168,6 +170,9 @@ def respond_to_new_post(
             e=e,
             thread_ts=reply_thread_ts,
         )
+    finally:
+        if waiting is not None:
+            waiting.clear()
 
 
 def has_parent_post_mentioned(
@@ -219,34 +224,6 @@ def find_parent_post(
     return posts[0] if posts else None
 
 
-def post_loading_reply(
-    *,
-    client: WebClient,
-    channel_id: str,
-    payload: dict,
-    loading_text: str,
-) -> tuple[str | None, SlackResponse]:
-    """
-    Posts a loading reply to a Slack post in a channel or thread.
-
-    Args:
-        client (WebClient): The Slack WebClient instance.
-        channel_id (str): The ID of the channel to reply to.
-        payload (dict): The payload of the incoming Slack post.
-        loading_text (str): The loading text to display.
-
-    Returns:
-        tuple[Optional[str], SlackResponse]: Thread timestamp and Slack API response.
-    """
-    thread_ts = determine_thread_ts_to_reply(payload)
-    wip_reply = client.chat_postMessage(
-        channel=channel_id,
-        thread_ts=thread_ts,
-        text=loading_text,
-    )
-    return thread_ts, wip_reply
-
-
 def build_messages(
     *,
     client: WebClient,
@@ -271,7 +248,6 @@ def build_messages(
     system_message = build_system_message(
         system_prompt_template=SYSTEM_PROMPT_TEMPLATE,
         bot_user_id=context.bot_user_id,
-        slack_formatting_enabled=SLACK_FORMATTING_ENABLED,
         prompt_caching_enabled=PROMPT_CACHING_ENABLED,
         prompt_caching_ttl=PROMPT_CACHING_TTL,
     )
@@ -316,13 +292,9 @@ def get_replies(
         list[dict]: A list of replies based on the post context.
     """
     thread_ts = payload.get("thread_ts")
-    # In a DM with the bot (not part of a thread)
-    if payload.get("channel_type") == "im" and thread_ts is None:
-        return get_dm_replies(client, channel_id)
-    # In a thread
     if thread_ts is not None:
         return get_thread_replies(client, channel_id, thread_ts)
-    # In a channel (not in a thread), with a mention to the bot
+    # A post outside a thread, in a channel or a DM, starts a new conversation
     return [build_reply_from_post(payload, user_id)]
 
 
@@ -345,33 +317,6 @@ def get_thread_replies(
         ts=thread_ts,
         limit=1000,
     ).get("messages", [])
-
-
-def get_dm_replies(client: WebClient, channel_id: str) -> list[dict]:
-    """
-    Retrieves recent replies in a direct message (DM) conversation.
-    Returns up to 100 messages from the last 24 hours.
-
-    Args:
-        client (WebClient): The Slack WebClient instance.
-        channel_id (str): The ID of the DM channel.
-
-    Returns:
-        list[dict]: A list of replies in the DM conversation.
-    """
-    cutoff_time = time.time() - 86400  # 24 hours ago
-    replies: list[dict] = client.conversations_history(
-        channel=channel_id,
-        limit=100,
-        inclusive=True,
-    ).get("messages", [])
-
-    # Filter messages to only include those from the last 24 hours
-    recent_replies = [
-        message for message in replies if float(message.get("ts", "0")) >= cutoff_time
-    ]
-
-    return list(reversed(recent_replies))
 
 
 def convert_replies_to_messages(

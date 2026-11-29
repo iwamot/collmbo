@@ -50,11 +50,10 @@ Mention the bot in Slack and start chatting:
 @Collmbo hello!
 ```
 
-Collmbo should respond in channels, threads, and DMs. The conversation history it sees depends on where you talk to it:
+Collmbo should respond in channels, threads, and DMs. It puts :eyes: on your message while it works on it, and streams its reply into a thread, in channels and DMs alike. The conversation history it sees depends on where you talk to it:
 
-- **Channel**: only the message that mentions the bot
+- **Outside a thread** (a mention in a channel, or a DM): only that message. To continue the conversation, reply in the thread Collmbo started.
 - **Thread**: all messages in the thread
-- **DM (outside a thread)**: the most recent 100 messages from the last 24 hours. Older DM messages are not remembered, so a conversation from the previous day starts fresh.
 
 ## Want to Use a Different LLM?
 
@@ -102,7 +101,6 @@ Collmbo does not serve endpoints and can run in any environment with internet ac
 - **[Vector Store](docs/features/vector-store.md)** - Retrieves context from a knowledge base (RAG).
 - **[Custom Callbacks](docs/features/custom-callbacks.md)** - Hooks into requests and responses for custom processing.
 - **[Redaction](docs/features/redaction.md)** - Masks sensitive information before sending requests.
-- **[Slack-friendly Formatting](docs/features/slack-friendly-formatting.md)** - Formats replies for better readability in Slack (deprecated).
 - **[Image Input](docs/features/image-input.md)** - Enables AI models to analyze uploaded images.
 - **[PDF Input](docs/features/pdf-input.md)** - Enables AI models to analyze uploaded PDFs.
 - **[Prompt Caching](docs/features/prompt-caching.md)** - May help reduce costs by reusing context (Anthropic Claude, Amazon Bedrock).

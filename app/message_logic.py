@@ -4,7 +4,6 @@ This module contains functions to handle message logic.
 
 import base64
 import re
-import unicodedata
 
 from slack_as_markdown import message_as_markdown, mrkdwn_as_markdown
 
@@ -77,7 +76,6 @@ def filter_replies_after_last_marker(
 def build_system_message(
     system_prompt_template: str,
     bot_user_id: str | None,
-    slack_formatting_enabled: bool,
     prompt_caching_enabled: bool,
     prompt_caching_ttl: str | None = None,
 ) -> dict:
@@ -87,8 +85,6 @@ def build_system_message(
     Args:
         - system_prompt_template (str): The template for the system prompt.
         - bot_user_id (Optional[str]): The bot's user ID.
-        - slack_formatting_enabled (bool): Whether replies are converted to
-          Slack's mrkdwn, which is what decides how the template is read.
         - prompt_caching_enabled (bool): Flag indicating if prompt caching is enabled.
         - prompt_caching_ttl (Optional[str]): TTL for prompt caching (e.g., "5m", "1h").
 
@@ -96,12 +92,10 @@ def build_system_message(
         - dict: The system message as a dictionary with "role" and "content" keys.
     """
     system_text = system_prompt_template.format(bot_user_id=bot_user_id)
-    # The default template tells the model to write Slack's mrkdwn. Where
-    # replies are converted from Markdown to mrkdwn, it is read as Markdown,
-    # so the model writes what the conversion expects; where they are posted
-    # as written, it is left as mrkdwn, so the model writes what Slack shows.
-    if slack_formatting_enabled:
-        system_text = mrkdwn_as_markdown(system_text)
+    # The template is written in Slack's mrkdwn, as messages are. Replies are
+    # posted as Markdown, so it is read as Markdown: the formatting it asks
+    # for is the formatting Slack renders.
+    system_text = mrkdwn_as_markdown(system_text)
     content: list[dict[str, str | dict]] = [
         {
             "type": "text",
@@ -339,183 +333,3 @@ def maybe_set_cache_points(
         cache_control["ttl"] = prompt_caching_ttl
     for message in user_messages[-2:]:
         message["content"][-1]["cache_control"] = cache_control
-
-
-def format_assistant_reply_for_slack(content: str) -> str:
-    """
-    Format the assistant reply for Slack display.
-
-    Args:
-        content (str): The input string containing the assistant reply.
-
-    Returns:
-        str: The formatted string for Slack display.
-    """
-    for o, n in [
-        # Remove leading newlines
-        ("^\n+", ""),
-        # Remove prepended Slack user ID
-        ("^<@U.*?>\\s?:\\s?", ""),
-        # Remove code block tags since Slack doesn't render them in a message
-        ("```\\s*[Rr]ust\n", "```\n"),
-        ("```\\s*[Rr]uby\n", "```\n"),
-        ("```\\s*[Ss]cala\n", "```\n"),
-        ("```\\s*[Kk]otlin\n", "```\n"),
-        ("```\\s*[Jj]ava\n", "```\n"),
-        ("```\\s*[Gg]o\n", "```\n"),
-        ("```\\s*[Ss]wift\n", "```\n"),
-        ("```\\s*[Oo]bjective[Cc]\n", "```\n"),
-        ("```\\s*[Cc]\n", "```\n"),
-        ("```\\s*[Cc][+][+]\n", "```\n"),
-        ("```\\s*[Cc][Pp][Pp]\n", "```\n"),
-        ("```\\s*[Cc]sharp\n", "```\n"),
-        ("```\\s*[Mm][Aa][Tt][Ll][Aa][Bb]\n", "```\n"),
-        ("```\\s*[Jj][Ss][Oo][Nn]\n", "```\n"),
-        ("```\\s*[Ll]a[Tt]e[Xx]\n", "```\n"),
-        ("```\\s*[Ll][Uu][Aa]\n", "```\n"),
-        ("```\\s*[Cc][Mm][Aa][Kk][Ee]\n", "```\n"),
-        ("```\\s*bash\n", "```\n"),
-        ("```\\s*zsh\n", "```\n"),
-        ("```\\s*sh\n", "```\n"),
-        ("```\\s*[Ss][Qq][Ll]\n", "```\n"),
-        ("```\\s*[Pp][Hh][Pp]\n", "```\n"),
-        ("```\\s*[Pp][Ee][Rr][Ll]\n", "```\n"),
-        ("```\\s*[Jj]ava[Ss]cript\n", "```\n"),
-        ("```\\s*[Tt]ype[Ss]cript\n", "```\n"),
-        ("```\\s*[Pp]ython\n", "```\n"),
-    ]:
-        content = re.sub(o, n, content)
-    return content
-
-
-def convert_markdown_to_mrkdwn(content: str) -> str:
-    """
-    Convert Markdown to Slack mrkdwn format.
-
-    See also: https://api.slack.com/reference/surfaces/formatting#basics
-
-    Args:
-        content (str): The input string in Markdown format.
-
-    Returns:
-        str: The converted string in Slack mrkdwn format.
-    """
-    # Split the input string into parts based on code blocks and inline code
-    parts = re.split(r"(?s)(```.+?```|`[^`\n]+?`)", content)
-
-    # Apply the bold, italic, and strikethrough formatting to text not within code
-    result = ""
-    for idx, part in enumerate(parts):
-        if part.startswith(("```", "`")):
-            # Insert ASCII spaces around code spans/blocks when adjacent to
-            # East Asian wide/fullwidth characters to improve readability.
-            left_space = False
-            right_space = False
-            if result:
-                prev = result[-1]
-                if (not prev.isspace()) and unicodedata.east_asian_width(prev) in (
-                    "W",
-                    "F",
-                ):
-                    left_space = True
-            if idx + 1 < len(parts):
-                nxt_part = parts[idx + 1]
-                if nxt_part:
-                    nxt = nxt_part[0]
-                    if (not nxt.isspace()) and unicodedata.east_asian_width(nxt) in (
-                        "W",
-                        "F",
-                    ):
-                        right_space = True
-            if left_space:
-                result += " "
-            result += part
-            if right_space:
-                result += " "
-        else:
-            for o, n in [
-                (
-                    r"\*\*\*(?!\s)([^\*\n]+?)(?<!\s)\*\*\*",
-                    r"_*\1*_",
-                ),  # ***bold italic*** to *_bold italic_*
-                (
-                    r"(?<![\*_])\*(?!\s)([^\*\n]+?)(?<!\s)\*(?![\*_])",
-                    r"_\1_",
-                ),  # *italic* to _italic_
-                (r"\*\*(?!\s)([^\*\n]+?)(?<!\s)\*\*", r"*\1*"),  # **bold** to *bold*
-                (r"__(?!\s)([^_\n]+?)(?<!\s)__", r"*\1*"),  # __bold__ to *bold*
-                (r"~~(?!\s)([^~\n]+?)(?<!\s)~~", r"~\1~"),  # ~~strike~~ to ~strike~
-            ]:
-                part = re.sub(o, n, part)
-            # Insert ASCII spaces around Slack formatting when adjacent to
-            # East Asian wide/fullwidth characters (e.g., CJK, Hiragana,
-            # Katakana, Hangul, Bopomofo, and fullwidth punctuation).
-            # This improves mrkdwn rendering when tokens touch wide chars.
-
-            def _is_eaw_wide(ch: str) -> bool:
-                # East Asian Width: W (wide) and F (fullwidth)
-                return unicodedata.east_asian_width(ch) in ("W", "F")
-
-            def _add_space_around_matches(text: str, pattern: re.Pattern) -> str:
-                out = []
-                last = 0
-                for m in pattern.finditer(text):
-                    start, end = m.start(), m.end()
-                    out.append(text[last:start])
-                    if start > 0:
-                        prev = text[start - 1]
-                        if not prev.isspace() and _is_eaw_wide(prev):
-                            out.append(" ")
-                    out.append(m.group(0))
-                    if end < len(text):
-                        nxt = text[end]
-                        if not nxt.isspace() and _is_eaw_wide(nxt):
-                            out.append(" ")
-                    last = end
-                out.append(text[last:])
-                return "".join(out)
-
-            patterns = [
-                re.compile(r"_\*(?!\s)(.+?)(?<!\s)\*_"),  # *_bold italic_*
-                re.compile(r"\*(?!\s)([^\*\n]+?)(?<!\s)\*"),  # *bold*
-                re.compile(r"_(?!\s)([^_\n]+?)(?<!\s)_"),  # _italic_
-                re.compile(r"~(?!\s)([^~\n]+?)(?<!\s)~"),  # ~strike~
-            ]
-
-            for ptn in patterns:
-                part = _add_space_around_matches(part, ptn)
-            result += part
-    return result
-
-
-# A reply message moves on to a fresh one once its text passes this many
-# bytes, well under the length at which Slack rejects chat.update.
-SLACK_REPLY_TEXT_MAX_BYTES = 3500
-
-
-def build_slack_reply_text(content: str, *, formatting_enabled: bool) -> str:
-    """
-    Build the text that shows the assistant's reply in a Slack message.
-
-    Args:
-        content (str): The assistant content streamed into this message.
-        formatting_enabled (bool): Whether to convert Markdown to mrkdwn.
-
-    Returns:
-        str: The message text, without the loading character.
-    """
-    text = format_assistant_reply_for_slack(content)
-    return convert_markdown_to_mrkdwn(text) if formatting_enabled else text
-
-
-def exceeds_slack_reply_text_limit(text: str) -> bool:
-    """
-    Check whether a reply message's text is long enough to move on.
-
-    Args:
-        text (str): The message text.
-
-    Returns:
-        bool: True if the UTF-8 encoded text is longer than the limit.
-    """
-    return len(text.encode("utf-8")) > SLACK_REPLY_TEXT_MAX_BYTES

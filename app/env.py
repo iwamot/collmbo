@@ -3,47 +3,29 @@ This module loads and exposes environment variables used by the app.
 """
 
 import os
-import warnings
 from typing import overload
 
-# Mapping of deprecated environment variable names to their new names
-DEPRECATED_ENV_VARS: dict[str, str] = {
-    "LITELLM_MODEL": "LLM_MODEL",
-    "LITELLM_TIMEOUT_SECONDS": "LLM_TIMEOUT_SECONDS",
-    "LITELLM_TEMPERATURE": "LLM_TEMPERATURE",
-    "LITELLM_MAX_TOKENS": "LLM_MAX_TOKENS",
-    "LITELLM_TOOLS_MODULE_NAME": "TOOLS_MODULE_NAME",
-    "LITELLM_SYSTEM_TEXT": "SYSTEM_PROMPT_TEMPLATE",
-    "USE_SLACK_LANGUAGE": "USE_SLACK_LOCALE",
-    "TRANSLATE_MARKDOWN": "SLACK_FORMATTING_ENABLED",
-    "IMAGE_FILE_ACCESS_ENABLED": "IMAGE_INPUT_ENABLED",
-    "PDF_FILE_ACCESS_ENABLED": "PDF_INPUT_ENABLED",
-}
+
+@overload
+def get_env(name: str, default: str) -> str: ...
 
 
 @overload
-def get_env(new_name: str, default: str) -> str: ...
+def get_env(name: str, default: int) -> int: ...
 
 
 @overload
-def get_env(new_name: str, default: int) -> int: ...
+def get_env(name: str, default: float) -> float: ...
 
 
 @overload
-def get_env(new_name: str, default: float) -> float: ...
+def get_env(name: str, default: None = None) -> str | None: ...
 
 
-@overload
-def get_env(new_name: str, default: None = None) -> str | None: ...
-
-
-def get_env(
-    new_name: str, default: str | float | None = None
-) -> str | int | float | None:
+def get_env(name: str, default: str | float | None = None) -> str | int | float | None:
     """
-    Get an environment variable with deprecation warning support.
+    Get an environment variable.
 
-    If a deprecated name is set and the new name is not, warns and returns the old value.
     Returns the value converted to the same type as the default parameter.
     """
 
@@ -54,21 +36,8 @@ def get_env(
             return float(value)
         return value
 
-    new_value = os.environ.get(new_name)
-    if new_value is not None:
-        return convert(new_value)
-
-    for old_name, mapped_new_name in DEPRECATED_ENV_VARS.items():
-        if mapped_new_name == new_name:
-            old_value = os.environ.get(old_name)
-            if old_value is not None:
-                warnings.warn(
-                    f"{old_name} is deprecated, use {new_name} instead",
-                    stacklevel=2,
-                )
-                return convert(old_value)
-
-    return default
+    value = os.environ.get(name)
+    return default if value is None else convert(value)
 
 
 # LLM
@@ -94,19 +63,8 @@ LITELLM_DROP_PARAMS = get_env("LITELLM_DROP_PARAMS")
 
 # Slack
 SLACK_APP_LOG_LEVEL = get_env("SLACK_APP_LOG_LEVEL", "DEBUG")
-SLACK_UPDATE_TEXT_BUFFER_SIZE = get_env("SLACK_UPDATE_TEXT_BUFFER_SIZE", 20)
-SLACK_LOADING_CHARACTER = get_env("SLACK_LOADING_CHARACTER", " ... :writing_hand:")
+SLACK_STREAM_BUFFER_SIZE = get_env("SLACK_STREAM_BUFFER_SIZE", 256)
 USE_SLACK_LOCALE = get_env("USE_SLACK_LOCALE", "true") == "true"
-SLACK_FORMATTING_ENABLED = get_env("SLACK_FORMATTING_ENABLED", "false") == "true"
-# Messages in the thread are read as Markdown whatever this is set to; it now
-# decides only how replies are formatted (and so how the system prompt asks for
-# them), and goes once replies are posted as Markdown.
-if "SLACK_FORMATTING_ENABLED" in os.environ or "TRANSLATE_MARKDOWN" in os.environ:
-    warnings.warn(
-        "SLACK_FORMATTING_ENABLED is deprecated: it now affects only how replies "
-        "are formatted, and will be removed when replies are posted as Markdown",
-        stacklevel=1,
-    )
 
 # Input
 IMAGE_INPUT_ENABLED = get_env("IMAGE_INPUT_ENABLED", "false") == "true"
