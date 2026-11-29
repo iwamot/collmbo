@@ -4,7 +4,7 @@ COPY --from=dhi.io/uv:0.13.10-debian13-dev@sha256:694b8d99f88aa36295d9b2152483b9
 COPY pyproject.toml uv.lock /build/
 RUN uv sync --frozen --no-dev
 
-FROM dhi.io/python:3.14.10-debian13@sha256:12b99f729cdcf34f78402e3f61b2fe3df63f4099416e8e5212e411631e288151 AS app
+FROM dhi.io/python:3.14.10-debian13@sha256:814e5be216d2488f8df21303580f18d05273068841f0de5e1676e215c074ac5d AS app
 WORKDIR /app/
 COPY --from=builder /build/.venv /app/.venv
 ENV PATH="/app/.venv/bin:$PATH"
