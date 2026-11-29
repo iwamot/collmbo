@@ -58,6 +58,7 @@ from app.slack_image_service import build_image_url_items_from_slack_files
 from app.slack_pdf_service import build_pdf_file_items_from_slack_files
 from app.slack_reaction_service import WaitingReaction
 from app.slack_reply_service import render_reply_to_slack
+from app.slack_stream_logic import note_after_reply
 from app.slack_stream_service import RotatingChatStream
 from app.translation_service import translate
 
@@ -68,6 +69,11 @@ TIMEOUT_ERROR_MESSAGE = (
     f"{LLM_TIMEOUT_SECONDS}-second timeframe. Please try your request again later. "
     "If you wish to extend the timeout limit, you may consider deploying this app with "
     "customized settings on your infrastructure. :bow:"
+)
+# Appended to a reply that a shutdown cut off, so it says the answer is
+# unfinished as well as why.
+SHUTDOWN_TEXT = (
+    ":warning: The app is shutting down. This reply is incomplete — please try again."
 )
 CONTEXT_WINDOW_EXCEEDED_ERROR_MESSAGE = (
     ":warning: The conversation has grown too long for the AI to process. "
@@ -115,6 +121,7 @@ async def respond_to_new_post(
 
     reply_thread_ts = determine_thread_ts_to_reply(payload)
     waiting = None
+    streamer = None
     try:
         if not (
             is_post_mentioned(context.bot_user_id, payload)
@@ -133,15 +140,16 @@ async def respond_to_new_post(
             channel_id=context.channel_id,
             user_id=user_id,
         )
+        streamer = RotatingChatStream(
+            client,
+            channel=context.channel_id,
+            thread_ts=reply_thread_ts,
+            recipient_team_id=context.team_id,
+            recipient_user_id=user_id,
+            buffer_size=SLACK_STREAM_BUFFER_SIZE,
+        )
         await render_reply_to_slack(
-            streamer=RotatingChatStream(
-                client,
-                channel=context.channel_id,
-                thread_ts=reply_thread_ts,
-                recipient_team_id=context.team_id,
-                recipient_user_id=user_id,
-                buffer_size=SLACK_STREAM_BUFFER_SIZE,
-            ),
+            streamer=streamer,
             events=stream_reply_events(
                 channel=context.channel_id,
                 user_id=user_id,
@@ -154,6 +162,7 @@ async def respond_to_new_post(
             channel_id=context.channel_id,
             locale=context.get("locale"),
             thread_ts=reply_thread_ts,
+            streamer=streamer,
         )
     except ContextWindowExceededError as e:
         await handle_context_window_exceeded_error(
@@ -161,6 +170,7 @@ async def respond_to_new_post(
             channel_id=context.channel_id,
             e=e,
             thread_ts=reply_thread_ts,
+            streamer=streamer,
         )
     except Exception as e:
         logger.exception("Failed to reply")
@@ -169,10 +179,20 @@ async def respond_to_new_post(
             channel_id=context.channel_id,
             e=e,
             thread_ts=reply_thread_ts,
+            streamer=streamer,
         )
     finally:
         if waiting is not None:
             await waiting.clear()
+
+
+# Parent-mention decisions, keyed by (channel, thread_ts): without this,
+# every reply in every thread the bot can see would cost a
+# conversations_history call. A parent edited after the first check can leave
+# a stale entry; accepted, since edits to thread parents are rare and the
+# cache only spans this process. Oldest entries fall out first.
+_PARENT_MENTION_CACHE_MAX_SIZE = 1000
+_parent_mention_cache: dict[tuple[str, str], bool] = {}
 
 
 async def has_parent_post_mentioned(
@@ -181,40 +201,52 @@ async def has_parent_post_mentioned(
     client: AsyncWebClient,
 ) -> bool:
     """
-    Checks whether the Slack post should be ignored based on certain conditions.
+    Check whether the parent post of the thread mentions the bot.
 
     Args:
         context (AsyncBoltContext): The Bolt context object.
         payload (dict): The payload of the incoming Slack post.
-        client (AsyncWebClient): The Slack AsyncWebClient instance.
+        client (AsyncWebClient): The Slack Web API client.
 
     Returns:
-        bool: True if the post should be ignored, False otherwise.
+        bool: True if the parent post mentions the bot, False otherwise.
     """
+    thread_ts = payload.get("thread_ts")
+    if context.channel_id is None or not isinstance(thread_ts, str):
+        return False
+    key = (context.channel_id, thread_ts)
+    cached = _parent_mention_cache.get(key)
+    if cached is not None:
+        return cached
     parent_post = await find_parent_post(
         client=client,
         channel_id=context.channel_id,
-        thread_ts=payload.get("thread_ts"),
+        thread_ts=thread_ts,
     )
-    return is_post_mentioned(context.bot_user_id, parent_post)
+    mentioned = is_post_mentioned(context.bot_user_id, parent_post)
+    if len(_parent_mention_cache) >= _PARENT_MENTION_CACHE_MAX_SIZE:
+        del _parent_mention_cache[next(iter(_parent_mention_cache))]
+    _parent_mention_cache[key] = mentioned
+    return mentioned
 
 
 async def find_parent_post(
-    client: AsyncWebClient, channel_id: str | None, thread_ts: str | None
+    *,
+    client: AsyncWebClient,
+    channel_id: str,
+    thread_ts: str,
 ) -> dict | None:
     """
-    Finds the parent post of a thread in Slack.
+    Find the parent post of a thread in Slack.
 
     Args:
-        client (AsyncWebClient): The Slack AsyncWebClient instance.
-        channel_id (Optional[str]): The ID of the channel containing the thread.
-        thread_ts (Optional[str]): The timestamp of the thread.
+        client (AsyncWebClient): The Slack Web API client.
+        channel_id (str): The ID of the channel with the thread.
+        thread_ts (str): The timestamp of the thread.
 
     Returns:
-        Optional[dict]: The parent post if found, None otherwise.
+        dict | None: The parent post if found, None otherwise.
     """
-    if channel_id is None or thread_ts is None:
-        return None
     response = await client.conversations_history(
         channel=channel_id,
         latest=thread_ts,
@@ -400,29 +432,71 @@ async def convert_replies_to_messages(
     return messages
 
 
+async def report_reply_failure(
+    *,
+    client: AsyncWebClient,
+    channel_id: str,
+    thread_ts: str,
+    streamer: RotatingChatStream | None,
+    text: str,
+) -> None:
+    """
+    Report a failed reply in its thread.
+
+    If the streaming reply is already visible, the note finalizes that message
+    so no half-open reply is left behind; otherwise it is posted as a new
+    reply.
+
+    Args:
+        client (AsyncWebClient): The Slack AsyncWebClient instance.
+        channel_id (str): The ID of the channel where the post was made.
+        thread_ts (str): The thread timestamp to reply to.
+        streamer (RotatingChatStream | None): The reply's stream, if created.
+        text (str): The note to leave.
+
+    Returns:
+        None
+    """
+    if streamer is not None and streamer.ts is not None:
+        try:
+            await streamer.stop(markdown_text=note_after_reply(text))
+            return
+        except Exception:
+            logger.debug("Failed to stop the stream", exc_info=True)
+    await client.chat_postMessage(
+        channel=channel_id,
+        thread_ts=thread_ts,
+        text=text,
+    )
+
+
 async def handle_timeout_error(
     *,
     client: AsyncWebClient,
     channel_id: str,
     locale: str | None,
-    thread_ts: str | None = None,
-):
+    thread_ts: str,
+    streamer: RotatingChatStream | None,
+) -> None:
     """
-    Handles timeout errors by posting an error message as a separate reply.
+    Handles timeout errors by reporting them in the reply's thread.
 
     Args:
         client (AsyncWebClient): The Slack AsyncWebClient instance.
         channel_id (str): The ID of the channel where the post was made.
         locale (Optional[str]): The locale for translation.
-        thread_ts (Optional[str]): The thread timestamp to reply to.
+        thread_ts (str): The thread timestamp to reply to.
+        streamer (RotatingChatStream | None): The reply's stream, if created.
 
     Returns:
         None
     """
     text = await translate(locale, TIMEOUT_ERROR_MESSAGE)
-    await client.chat_postMessage(
-        channel=channel_id,
+    await report_reply_failure(
+        client=client,
+        channel_id=channel_id,
         thread_ts=thread_ts,
+        streamer=streamer,
         text=text,
     )
 
@@ -432,24 +506,28 @@ async def handle_context_window_exceeded_error(
     client: AsyncWebClient,
     channel_id: str,
     e: ContextWindowExceededError,
-    thread_ts: str | None = None,
-):
+    thread_ts: str,
+    streamer: RotatingChatStream | None,
+) -> None:
     """
-    Handles context window exceeded errors by posting an error message as a separate reply.
+    Handles context window exceeded errors by reporting them in the reply's thread.
 
     Args:
         client (AsyncWebClient): The Slack AsyncWebClient instance.
         channel_id (str): The ID of the channel where the post was made.
         e (ContextWindowExceededError): The exception that occurred.
-        thread_ts (Optional[str]): The thread timestamp to reply to.
+        thread_ts (str): The thread timestamp to reply to.
+        streamer (RotatingChatStream | None): The reply's stream, if created.
 
     Returns:
         None
     """
     text = CONTEXT_WINDOW_EXCEEDED_ERROR_MESSAGE + "\n\n" + f"Error: {e}"
-    await client.chat_postMessage(
-        channel=channel_id,
+    await report_reply_failure(
+        client=client,
+        channel_id=channel_id,
         thread_ts=thread_ts,
+        streamer=streamer,
         text=text,
     )
 
@@ -459,24 +537,28 @@ async def handle_exception(
     client: AsyncWebClient,
     channel_id: str,
     e: Exception,
-    thread_ts: str | None = None,
-):
+    thread_ts: str,
+    streamer: RotatingChatStream | None,
+) -> None:
     """
-    Handles exceptions by posting an error message as a separate reply.
+    Handles exceptions by reporting them in the reply's thread.
 
     Args:
         client (AsyncWebClient): The Slack AsyncWebClient instance.
         channel_id (str): The ID of the channel where the post was made.
         e (Exception): The exception that occurred.
-        thread_ts (Optional[str]): The thread timestamp to reply to.
+        thread_ts (str): The thread timestamp to reply to.
+        streamer (RotatingChatStream | None): The reply's stream, if created.
 
     Returns:
         None
     """
     text = f":warning: Failed to reply: {e}"
-    await client.chat_postMessage(
-        channel=channel_id,
+    await report_reply_failure(
+        client=client,
+        channel_id=channel_id,
         thread_ts=thread_ts,
+        streamer=streamer,
         text=text,
     )
 

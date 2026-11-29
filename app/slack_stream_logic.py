@@ -1,4 +1,4 @@
-"""Pure logic for the streaming reply: its undelivered tail, its breaks, and its tool chunks.
+"""Pure logic for the streaming reply: its undelivered tail, and its notes.
 
 The SDK helper buffers markdown until its buffer size and only then calls
 the API, so an append that raised — and the buffered appends before it —
@@ -6,9 +6,6 @@ never reached Slack. `PendingAppends` is that tail: appends accumulate
 until a call reports having reached the API, and a rollover drains them to
 replay into the fresh message with nothing lost. The stream I/O itself
 lives in `slack_stream_service`.
-
-The tool calls of a reply show in its timeline as task_update chunks under
-one plan, each opened when its call starts and closed when it ends.
 """
 
 from __future__ import annotations
@@ -17,8 +14,6 @@ from dataclasses import dataclass
 
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
-
-from app.litellm_logic import ToolUse
 
 
 def is_message_too_long(error: SlackApiError) -> bool:
@@ -36,6 +31,23 @@ def is_message_too_long(error: SlackApiError) -> bool:
         return False
     reason = error.response.get("error")
     return isinstance(reason, str) and reason == "msg_too_long"
+
+
+def note_after_reply(text: str) -> str:
+    """
+    Set a note off from the reply it is appended to.
+
+    Welt's own notes — a failure, a shutdown — are appended to whatever
+    the reply had streamed so far, which is a sentence stopped wherever it
+    was. Without a break the note reads as the next few words of it.
+
+    Args:
+        text (str): The note.
+
+    Returns:
+        str: The note, opening on a line of its own.
+    """
+    return f"\n\n{text}"
 
 
 @dataclass(frozen=True)
@@ -168,38 +180,3 @@ def split_point(
         if fence is not None or text[end - 2 : end] == "\n\n":
             return end - start, fence
     return None
-
-
-# task_update chunks cap title/details at 256 characters.
-TASK_CHUNK_TITLE_MAX_LENGTH = 256
-
-# The heading over the tool calls. Left unset, Slack writes its own, in a
-# language that follows neither the asking user's locale nor the
-# workspace's.
-PLAN_TITLE = "Tool calls"
-
-
-def tool_chunks(tool: ToolUse, status: str) -> list[dict]:
-    """
-    Build the chunks that show a tool call's status in the reply timeline.
-
-    Every change carries the plan's title with it, so a message a rollover
-    opens mid-reply gets the title on its first task too.
-
-    Args:
-        tool (ToolUse): The tool call.
-        status (str): The task status (in_progress / complete / error).
-
-    Returns:
-        list[dict]: The plan's title, then the call's task_update chunk,
-            keyed by the call's ID so a later status updates the same task.
-    """
-    return [
-        {"type": "plan_update", "title": PLAN_TITLE},
-        {
-            "type": "task_update",
-            "id": tool.tool_use_id,
-            "title": f"Using {tool.name}"[:TASK_CHUNK_TITLE_MAX_LENGTH],
-            "status": status,
-        },
-    ]
