@@ -623,6 +623,10 @@ def test_build_slack_user_prefixed_text(reply, text, expected):
         ("\n\n```bash\n#!/bin/bash\n```", "```\n#!/bin/bash\n```"),
         ("\n\n```zsh\n#!/bin/zsh\n```", "```\n#!/bin/zsh\n```"),
         ("\n\n```sh\n#!/bin/sh\n```", "```\n#!/bin/sh\n```"),
+        ("\n\n```TypeScript\nlet x = 1;\n```", "```\nlet x = 1;\n```"),
+        ("\n\n```typescript\nlet x = 1;\n```", "```\nlet x = 1;\n```"),
+        ("\n\n```ObjectiveC\n@interface Foo\n```", "```\n@interface Foo\n```"),
+        ("\n\n```objectivec\n@interface Foo\n```", "```\n@interface Foo\n```"),
     ],
 )
 def test_format_assistant_reply_for_slack(content, expected):

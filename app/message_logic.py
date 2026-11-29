@@ -364,7 +364,7 @@ def format_assistant_reply_for_slack(content: str) -> str:
         ("```\\s*[Jj]ava\n", "```\n"),
         ("```\\s*[Gg]o\n", "```\n"),
         ("```\\s*[Ss]wift\n", "```\n"),
-        ("```\\s*[Oo]objective[Cc]\n", "```\n"),
+        ("```\\s*[Oo]bjective[Cc]\n", "```\n"),
         ("```\\s*[Cc]\n", "```\n"),
         ("```\\s*[Cc][+][+]\n", "```\n"),
         ("```\\s*[Cc][Pp][Pp]\n", "```\n"),
@@ -381,7 +381,7 @@ def format_assistant_reply_for_slack(content: str) -> str:
         ("```\\s*[Pp][Hh][Pp]\n", "```\n"),
         ("```\\s*[Pp][Ee][Rr][Ll]\n", "```\n"),
         ("```\\s*[Jj]ava[Ss]cript\n", "```\n"),
-        ("```\\s*[Ty]ype[Ss]cript\n", "```\n"),
+        ("```\\s*[Tt]ype[Ss]cript\n", "```\n"),
         ("```\\s*[Pp]ython\n", "```\n"),
     ]:
         content = re.sub(o, n, content)
