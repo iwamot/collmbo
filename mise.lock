@@ -926,10 +926,10 @@ url_api = "https://api.github.com/repos/jdx/jactionlint/releases/assets/74051606
 provenance = "github-attestations"
 
 [[tools."pipx:uv-override-prune"]]
-version = "1.0.3"
+version = "1.0.4"
 backend = "pipx:uv-override-prune"
-specifiers = ["1.0.3"]
-uv = { path = ".mise/locks/pipx-uv-override-prune/1.0.3", digest = "sha256:d3df55ca9e4677b07de32bf0ae54d35fd2b3d24b7f277c766c256bf91cfe54ff" }
+specifiers = ["1.0.4"]
+uv = { path = ".mise/locks/pipx-uv-override-prune/1.0.4", digest = "sha256:7a7c533dddce420572f4250e0cf4afc899c6afe439655221e910d58870755c45" }
 
 [[tools.python]]
 version = "3.14.10"
