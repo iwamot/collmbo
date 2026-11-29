@@ -17,6 +17,7 @@ from slack_bolt.app.async_app import AsyncApp
 from slack_bolt.context.ack.async_ack import AsyncAck
 
 from app.bolt_listeners import (
+    SHUTDOWN_TEXT,
     handle_app_home_opened,
     handle_cancel_mcp_oauth_action,
     handle_disable_mcp_oauth_action,
@@ -28,6 +29,7 @@ from app.bolt_middlewares import before_authorize, set_locale
 from app.env import SLACK_APP_LOG_LEVEL, USE_SLACK_LOCALE
 from app.mcp.agentcore_service import shutdown_all_oauth_pollers
 from app.mcp.shared_tools_service import start_shared_mcp_tools_refresh_loop
+from app.slack_stream_service import close_open_streams
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +65,10 @@ async def main() -> None:
         await slack_handler.close_async()
     except Exception:
         logger.debug("Failed to close slack handler", exc_info=True)
+    # Bolt runs the listeners as untracked tasks, so the replies in flight are
+    # cancelled when the loop closes and never reach their own cleanup. Their
+    # messages are closed here instead, while there is still a loop.
+    await close_open_streams(markdown_text=SHUTDOWN_TEXT)
 
 
 def create_bolt_app(slack_bot_token: str, use_slack_locale: bool) -> AsyncApp:

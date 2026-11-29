@@ -8,14 +8,11 @@ in the reply's timeline as a task, in progress while it runs and complete
 message continues in the next (see `RotatingChatStream`).
 """
 
-import logging
 from collections.abc import AsyncIterator
 
 from app.litellm_logic import ReplyEvent, TextDelta, ToolResult, ToolUse
-from app.slack_stream_logic import tool_chunks
+from app.message_logic import tool_chunks
 from app.slack_stream_service import RotatingChatStream
-
-logger = logging.getLogger(__name__)
 
 
 async def render_reply_to_slack(
@@ -26,10 +23,8 @@ async def render_reply_to_slack(
     """
     Streams the reply events into Slack and finalizes the reply.
 
-    The reply is finalized even when the events stop with an exception (e.g.
-    a timeout), so what had streamed stays as a finished message. While an
-    exception is propagating, a failure to finalize is only logged so that
-    the original cause reaches the user instead of being replaced.
+    When the events stop with an exception (e.g. a timeout), the reply is left
+    open for the caller to finalize with a note saying what went wrong.
 
     Args:
         streamer (RotatingChatStream): The stream for this reply.
@@ -38,25 +33,24 @@ async def render_reply_to_slack(
     Returns:
         None
     """
-    tools: dict[str, ToolUse] = {}
-    try:
-        async for event in events:
-            match event:
-                case TextDelta(text=text):
-                    await streamer.append(markdown_text=text)
-                case ToolUse(tool_use_id=tool_use_id):
-                    tools[tool_use_id] = event
-                    await streamer.append(chunks=tool_chunks(event, "in_progress"))
-                case ToolResult(tool_use_id=tool_use_id, error=error):
+    active_tool: ToolUse | None = None
+    async for event in events:
+        match event:
+            case ToolUse():
+                chunks = tool_chunks(completed=active_tool, started=event)
+                active_tool = event
+                await streamer.append(chunks=chunks)
+            case ToolResult(tool_use_id=tool_use_id, error=error):
+                if active_tool is not None and tool_use_id == active_tool.tool_use_id:
                     await streamer.append(
-                        chunks=tool_chunks(
-                            tools.pop(tool_use_id), "error" if error else "complete"
-                        )
+                        chunks=tool_chunks(completed=active_tool, error=error)
                     )
-    except Exception:
-        try:
-            await streamer.stop()
-        except Exception:
-            logger.warning("Failed to finalize the reply", exc_info=True)
-        raise
-    await streamer.stop()
+                    active_tool = None
+            case TextDelta(text=text):
+                if active_tool is not None:
+                    await streamer.append(chunks=tool_chunks(completed=active_tool))
+                    active_tool = None
+                await streamer.append(markdown_text=text)
+    await streamer.stop(
+        chunks=tool_chunks(completed=active_tool) if active_tool else None
+    )

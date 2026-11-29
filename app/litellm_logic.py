@@ -45,17 +45,17 @@ class TextDelta:
 
 @dataclass(frozen=True)
 class ToolUse:
-    """A tool call the model made, about to run."""
+    """A tool the model is calling, for a "using tool" indicator."""
 
-    tool_use_id: str
-    name: str
+    name: str | None
+    tool_use_id: str | None
 
 
 @dataclass(frozen=True)
 class ToolResult:
-    """A tool call that ran, or was rejected (`error`)."""
+    """A tool call that finished, or was rejected (`error`), for closing its indicator."""
 
-    tool_use_id: str
+    tool_use_id: str | None
     error: bool
 
 

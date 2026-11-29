@@ -4,13 +4,25 @@ from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
-from app.litellm_logic import ToolUse
 from app.slack_stream_logic import (
     PendingAppend,
     PendingAppends,
     is_message_too_long,
-    tool_chunks,
+    note_after_reply,
 )
+
+# --- note_after_reply -------------------------------------------------------
+
+
+def test_a_note_opens_on_a_line_of_its_own():
+    assert note_after_reply(":warning: Stopped.") == "\n\n:warning: Stopped."
+
+
+def test_a_note_is_set_off_from_a_sentence_stopped_mid_word():
+    reply = "the congestion window is halved when the sender dete"
+
+    assert (reply + note_after_reply("!")).splitlines()[-1] == "!"
+
 
 # --- record ------------------------------------------------------------------
 
@@ -120,27 +132,3 @@ def test_another_api_error_is_not_a_full_message():
 
 def test_an_error_without_a_response_is_not_a_full_message():
     assert not is_message_too_long(SlackApiError("connection dropped", None))
-
-
-# --- tool_chunks --------------------------------------------------------------
-
-
-def test_a_tool_call_shows_under_the_plan_title_keyed_by_its_id():
-    for status in ["in_progress", "complete", "error"]:
-        assert tool_chunks(ToolUse(tool_use_id="call_1", name="search"), status) == [
-            {"type": "plan_update", "title": "Tool calls"},
-            {
-                "type": "task_update",
-                "id": "call_1",
-                "title": "Using search",
-                "status": status,
-            },
-        ]
-
-
-def test_a_long_tool_name_is_cut_to_the_title_limit():
-    for length in [249, 250, 251, 400]:
-        chunks = tool_chunks(ToolUse(tool_use_id="c", name="n" * length), "complete")
-        title = chunks[1]["title"]
-        assert title == ("Using " + "n" * length)[:256]
-        assert len(title) == min(256, 6 + length)
