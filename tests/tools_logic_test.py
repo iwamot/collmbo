@@ -6,9 +6,12 @@ import pytest
 
 from app.mcp.tools_logic import build_mcp_tool_name
 from app.tools_logic import (
+    AbandonReply,
+    ContinueReply,
     DecodedToolCall,
     RejectedToolCall,
     collect_tool_names,
+    decide_after_tool_calls,
     decode_tool_call,
     format_rejected_tool_calls,
     is_mcp_tool_name,
@@ -206,3 +209,35 @@ def test_mcp_tool_names_carry_a_known_auth_and_a_server_index():
         assert is_mcp_tool_name(build_mcp_tool_name(spec, auth_type, index))
     for name in ("search", "get_weather", "", "n_0"):
         assert not is_mcp_tool_name(name), name
+
+
+@pytest.mark.parametrize(
+    "rejections, rejected_tool_rounds, expected",
+    [
+        ([], 0, ContinueReply(rejected_tool_rounds=0)),
+        # A clean round after a rejected one keeps the count, so a later
+        # rejection still ends the reply.
+        ([], 1, ContinueReply(rejected_tool_rounds=1)),
+        (["no tool x"], 0, ContinueReply(rejected_tool_rounds=1)),
+        (
+            ["no tool x"],
+            1,
+            AbandonReply(
+                message="The model kept calling tools it cannot use. no tool x"
+            ),
+        ),
+        (
+            ["no tool x", "bad arguments for y"],
+            2,
+            AbandonReply(
+                message="The model kept calling tools it cannot use. "
+                "no tool x; bad arguments for y"
+            ),
+        ),
+    ],
+)
+def test_decide_after_tool_calls(rejections, rejected_tool_rounds, expected):
+    original = deepcopy(rejections)
+
+    assert decide_after_tool_calls(rejections, rejected_tool_rounds) == expected
+    assert rejections == original

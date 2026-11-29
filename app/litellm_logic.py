@@ -2,6 +2,8 @@
 This module contains logic related to LiteLLM.
 """
 
+from dataclasses import dataclass
+
 from litellm.types.utils import ModelResponse
 
 
@@ -50,3 +52,20 @@ def has_visible_text(content: str) -> bool:
         bool: True if the content has non-whitespace text.
     """
     return bool(content and content.strip())
+
+
+@dataclass(frozen=True)
+class TextDelta:
+    """A piece of reply text the model streamed."""
+
+    text: str
+
+
+@dataclass(frozen=True)
+class ToolRoundStart:
+    """The model ended a turn with tool calls, which run before the next turn."""
+
+
+# What the reply loop hands to whatever shows the reply: text as it streams,
+# and the point where a tool-calling turn ends.
+ReplyEvent = TextDelta | ToolRoundStart
