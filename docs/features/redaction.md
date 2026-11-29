@@ -32,8 +32,8 @@ Sensitive strings in the message will be masked before being sent to the model.
 | Environment Variable | Description | Default |
 | --- | --- | --- |
 | `REDACTION_ENABLED` | Enable (`"true"`) or disable (`"false"`) redaction. | `"false"` |
-| `REDACT_EMAIL_PATTERN` | Regex pattern for detecting email addresses. | `r"\b[A-Za-z0-9.*%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"` |
-| `REDACT_PHONE_PATTERN` | Regex pattern for detecting phone numbers. | `r"\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b"` |
+| `REDACT_EMAIL_PATTERN` | Regex pattern for detecting email addresses. | `r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"` |
+| `REDACT_PHONE_PATTERN` | Regex pattern for detecting phone numbers. | `r"(?<!\d)\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b"` |
 | `REDACT_CREDIT_CARD_PATTERN` | Regex pattern for detecting credit card numbers. | `r"\b\d{4}[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}\b"` |
 | `REDACT_SSN_PATTERN` | Regex pattern for detecting social security numbers (SSN). | `r"\b\d{3}[- ]?\d{2}[- ]?\d{4}\b"` |
 | `REDACT_USER_DEFINED_PATTERN` | Custom regex pattern for additional sensitive data. The default will never match anything. | `r"(?!)"` |
