@@ -486,3 +486,36 @@ def convert_markdown_to_mrkdwn(content: str) -> str:
                 part = _add_space_around_matches(part, ptn)
             result += part
     return result
+
+
+# A reply message moves on to a fresh one once its text passes this many
+# bytes, well under the length at which Slack rejects chat.update.
+SLACK_REPLY_TEXT_MAX_BYTES = 3500
+
+
+def build_slack_reply_text(content: str, *, formatting_enabled: bool) -> str:
+    """
+    Build the text that shows the assistant's reply in a Slack message.
+
+    Args:
+        content (str): The assistant content streamed into this message.
+        formatting_enabled (bool): Whether to convert Markdown to mrkdwn.
+
+    Returns:
+        str: The message text, without the loading character.
+    """
+    text = format_assistant_reply_for_slack(content)
+    return convert_markdown_to_mrkdwn(text) if formatting_enabled else text
+
+
+def exceeds_slack_reply_text_limit(text: str) -> bool:
+    """
+    Check whether a reply message's text is long enough to move on.
+
+    Args:
+        text (str): The message text.
+
+    Returns:
+        bool: True if the UTF-8 encoded text is longer than the limit.
+    """
+    return len(text.encode("utf-8")) > SLACK_REPLY_TEXT_MAX_BYTES

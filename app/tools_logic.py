@@ -178,3 +178,42 @@ def format_rejected_tool_calls(reasons: list[str]) -> str:
         str: The message shown to the user.
     """
     return "The model kept calling tools it cannot use. " + "; ".join(reasons)
+
+
+@dataclass(frozen=True)
+class ContinueReply:
+    """The reply goes on to the next turn after its tool calls ran."""
+
+    rejected_tool_rounds: int
+
+
+@dataclass(frozen=True)
+class AbandonReply:
+    """The reply ends because the model keeps issuing rejected tool calls."""
+
+    message: str
+
+
+def decide_after_tool_calls(
+    rejections: list[str], rejected_tool_rounds: int
+) -> ContinueReply | AbandonReply:
+    """
+    Decide whether a reply goes on after a round of tool calls.
+
+    A rejected call is answered with a tool message so the model can correct
+    itself once. A model that gets it wrong again is not going to recover, so
+    the reply ends instead of looping.
+
+    Args:
+        rejections (list[str]): The rejection reasons of this round.
+        rejected_tool_rounds (int): How many earlier rounds of this reply had
+            a tool call rejected.
+
+    Returns:
+        ContinueReply | AbandonReply: What the reply does next.
+    """
+    if not rejections:
+        return ContinueReply(rejected_tool_rounds=rejected_tool_rounds)
+    if rejected_tool_rounds > 0:
+        return AbandonReply(message=format_rejected_tool_calls(rejections))
+    return ContinueReply(rejected_tool_rounds=rejected_tool_rounds + 1)

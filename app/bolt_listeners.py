@@ -38,7 +38,7 @@ from app.home_tab_logic import (
     extract_enable_server_index,
 )
 from app.home_tab_service import update_home_tab
-from app.litellm_service import reply_to_slack_with_litellm
+from app.litellm_service import stream_reply_events
 from app.mcp.oauth_control_service import (
     cancel_user_oauth_polling,
     disable_user_oauth_session,
@@ -57,6 +57,7 @@ from app.message_logic import (
 )
 from app.slack_image_service import build_image_url_items_from_slack_files
 from app.slack_pdf_service import build_pdf_file_items_from_slack_files
+from app.slack_reply_service import render_reply_to_slack
 from app.translation_service import translate
 
 logger = logging.getLogger(__name__)
@@ -134,13 +135,16 @@ def respond_to_new_post(
             channel_id=context.channel_id,
             user_id=user_id,
         )
-        reply_to_slack_with_litellm(
+        render_reply_to_slack(
             client=client,
             channel=context.channel_id,
-            user_id=user_id,
             thread_ts=reply_thread_ts,
-            messages=messages,
             wip_reply=wip_reply,
+            events=stream_reply_events(
+                channel=context.channel_id,
+                user_id=user_id,
+                messages=messages,
+            ),
         )
     except Timeout, TimeoutError:
         handle_timeout_error(

@@ -11,11 +11,13 @@ from app.message_logic import (
     build_pdf_file_item,
     build_reply_from_post,
     build_reply_text,
+    build_slack_reply_text,
     build_slack_user_prefixed_text,
     build_system_message,
     build_tool_message,
     build_user_message,
     convert_markdown_to_mrkdwn,
+    exceeds_slack_reply_text_limit,
     filter_replies_after_last_marker,
     format_assistant_reply_for_slack,
     is_reply_from_bot,
@@ -745,3 +747,41 @@ def test_mrkdwn_spaces_formatting_and_code_only_next_to_wide_characters():
             token,
             after,
         )
+
+
+@pytest.mark.parametrize(
+    "content, formatting_enabled, expected",
+    [
+        (
+            "\n\n<@U123>: **bold** and ```python\nx\n```",
+            True,
+            "*bold* and ```\nx\n```",
+        ),
+        (
+            "\n\n<@U123>: **bold** and ```python\nx\n```",
+            False,
+            "**bold** and ```\nx\n```",
+        ),
+        ("", True, ""),
+    ],
+)
+def test_build_slack_reply_text(content, formatting_enabled, expected):
+    assert (
+        build_slack_reply_text(content, formatting_enabled=formatting_enabled)
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("", False),
+        ("a" * 3500, False),
+        ("a" * 3501, True),
+        # The limit counts UTF-8 bytes: each of these characters takes three.
+        ("あ" * 1166, False),
+        ("あ" * 1167, True),
+    ],
+)
+def test_exceeds_slack_reply_text_limit(text, expected):
+    assert exceeds_slack_reply_text_limit(text) is expected
