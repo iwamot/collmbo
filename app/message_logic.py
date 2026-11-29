@@ -331,22 +331,14 @@ def maybe_set_cache_points(
     Returns:
         None
     """
-    if not (
-        prompt_caching_enabled
-        and len([m for m in messages if m.get("role") == "user"]) >= 2
-    ):
+    user_messages = [m for m in messages if m.get("role") == "user"]
+    if not (prompt_caching_enabled and len(user_messages) >= 2):
         return
     cache_control: dict[str, str] = {"type": "ephemeral"}
     if prompt_caching_ttl:
         cache_control["ttl"] = prompt_caching_ttl
-    user_messages_found = 0
-    for message in reversed(messages):  # pragma: no branch
-        if message.get("role") != "user":
-            continue
+    for message in user_messages[-2:]:
         message["content"][-1]["cache_control"] = cache_control
-        user_messages_found += 1
-        if user_messages_found >= 2:
-            break
 
 
 def format_assistant_reply_for_slack(content: str) -> str:
