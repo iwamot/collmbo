@@ -1,104 +1,238 @@
 """
-This module loads and exposes environment variables used by the app.
+Environment configuration for Collmbo.
+
+All environment variables are read and validated in one place, at startup:
+`load_env` turns the process environment into a validated `Env`, so a
+mistyped or inconsistent setting stops the app at boot instead of misleading
+it later. An empty value counts as unset. The module-level names below are
+that `Env`'s fields, read once when the module is imported.
 """
 
+import logging
 import os
-from typing import overload
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
 
-from app.slack_file_logic import parse_file_input_modalities
+from app.slack_file_logic import Modality, parse_file_input_modalities
 
-
-@overload
-def get_env(name: str, default: str) -> str: ...
-
-
-@overload
-def get_env(name: str, default: int) -> int: ...
-
-
-@overload
-def get_env(name: str, default: float) -> float: ...
-
-
-@overload
-def get_env(name: str, default: None = None) -> str | None: ...
-
-
-def get_env(name: str, default: str | float | None = None) -> str | int | float | None:
-    """
-    Get an environment variable.
-
-    Returns the value converted to the same type as the default parameter.
-    """
-
-    def convert(value: str) -> str | int | float:
-        if isinstance(default, int):
-            return int(value)
-        if isinstance(default, float):
-            return float(value)
-        return value
-
-    value = os.environ.get(name)
-    return default if value is None else convert(value)
-
-
-# LLM
 DEFAULT_SYSTEM_PROMPT_TEMPLATE = """
 You are a bot in a slack chat room. You might receive messages from multiple people.
 Format bold text *like this*, italic text _like this_ and strikethrough text ~like this~.
 Each message from a person has the author's name prepended, like `@name: ` followed by the message text.
 """
-SYSTEM_PROMPT_TEMPLATE = get_env(
-    "SYSTEM_PROMPT_TEMPLATE", DEFAULT_SYSTEM_PROMPT_TEMPLATE
-)
-LLM_MODEL = get_env("LLM_MODEL", "gpt-5.5")
-LLM_TIMEOUT_SECONDS = get_env("LLM_TIMEOUT_SECONDS", 30)
-LLM_TEMPERATURE = get_env("LLM_TEMPERATURE", 1.0)
-LLM_MAX_TOKENS = get_env("LLM_MAX_TOKENS", 2048)
 
-# LiteLLM
-LITELLM_CALLBACK_MODULE_NAME = get_env("LITELLM_CALLBACK_MODULE_NAME")
-LITELLM_DROP_PARAMS = get_env("LITELLM_DROP_PARAMS")
-
-# Slack
-SLACK_APP_LOG_LEVEL = get_env("SLACK_APP_LOG_LEVEL", "DEBUG")
-SLACK_STREAM_BUFFER_SIZE = get_env("SLACK_STREAM_BUFFER_SIZE", 256)
-
-# Input. Parsed here so that a value naming an unknown modality stops the
-# app at startup rather than at the first file.
-FILE_INPUT_MODALITIES = parse_file_input_modalities(
-    get_env("FILE_INPUT_MODALITIES", "")
-)
-
-# Tools
-TOOLS_MODULE_NAME = get_env("TOOLS_MODULE_NAME")
-
-# Vector store
-VECTOR_STORE_IDS = get_env("VECTOR_STORE_IDS")
-VECTOR_STORE_PROVIDER = get_env("VECTOR_STORE_PROVIDER")
 DEFAULT_VECTOR_STORE_TOOL_DESCRIPTION = (
     "Search the knowledge base for information relevant to the user's "
     "question. Call this whenever the answer may depend on the user's own "
     "documents, then answer using the results."
 )
-VECTOR_STORE_TOOL_DESCRIPTION = get_env(
-    "VECTOR_STORE_TOOL_DESCRIPTION", DEFAULT_VECTOR_STORE_TOOL_DESCRIPTION
-)
 
-# Prompt caching
-PROMPT_CACHING_ENABLED = get_env("PROMPT_CACHING_ENABLED", "false") == "true"
-PROMPT_CACHING_TTL = get_env("PROMPT_CACHING_TTL")
+DEFAULT_REDACT_PATTERNS: dict[str, str] = {
+    "REDACT_EMAIL_PATTERN": r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
+    "REDACT_PHONE_PATTERN": r"(?<!\d)\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b",
+    "REDACT_CREDIT_CARD_PATTERN": r"\b\d{4}[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}\b",
+    "REDACT_SSN_PATTERN": r"\b\d{3}[- ]?\d{2}[- ]?\d{4}\b",
+    # Matches nothing, so redaction is a no-op until a pattern is given.
+    "REDACT_USER_DEFINED_PATTERN": r"(?!)",
+}
 
-# Redaction
-REDACTION_ENABLED = get_env("REDACTION_ENABLED", "false") == "true"
-REDACT_EMAIL_PATTERN = get_env(
-    "REDACT_EMAIL_PATTERN", r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"
-)
-REDACT_PHONE_PATTERN = get_env(
-    "REDACT_PHONE_PATTERN", r"(?<!\d)\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b"
-)
-REDACT_CREDIT_CARD_PATTERN = get_env(
-    "REDACT_CREDIT_CARD_PATTERN", r"\b\d{4}[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}\b"
-)
-REDACT_SSN_PATTERN = get_env("REDACT_SSN_PATTERN", r"\b\d{3}[- ]?\d{2}[- ]?\d{4}\b")
-REDACT_USER_DEFINED_PATTERN = get_env("REDACT_USER_DEFINED_PATTERN", r"(?!)")
+
+@dataclass(frozen=True)
+class Env:
+    """Validated configuration read from environment variables."""
+
+    system_prompt_template: str
+    llm_model: str
+    # How long to wait for the model's next streamed chunk.
+    llm_timeout_seconds: float
+    llm_temperature: float
+    llm_max_tokens: int
+    litellm_callback_module_name: str | None
+    litellm_drop_params: str | None
+    # Logging level for Collmbo's own loggers: the `app` package and the
+    # entry point. Dependencies follow `deps_log_level` instead.
+    log_level: str
+    # Logging level for everything else — the root logger, which dependency
+    # libraries (litellm, slack_bolt, botocore, ...) inherit. Separate from
+    # `log_level` because botocore's DEBUG output includes credential
+    # material, so raising Collmbo's verbosity must not drag the
+    # dependencies along.
+    deps_log_level: str
+    # Markdown characters buffered before each chat.appendStream call.
+    slack_stream_buffer_size: int
+    # Modalities ("image", "document", "video") to accept from Slack; empty
+    # disables file input.
+    file_input_modalities: tuple[Modality, ...]
+    tools_module_name: str | None
+    vector_store_ids: str | None
+    vector_store_provider: str | None
+    vector_store_tool_description: str
+    prompt_caching_enabled: bool
+    prompt_caching_ttl: str | None
+    redaction_enabled: bool
+    # The redaction patterns by their environment variable names, each one
+    # checked to compile.
+    redact_patterns: dict[str, str]
+
+
+def load_env(environ: Mapping[str, str]) -> Env:
+    """
+    Read and validate Collmbo's configuration from environment variables.
+
+    Args:
+        environ (Mapping[str, str]): The process environment (`os.environ`).
+
+    Returns:
+        Env: The validated configuration.
+
+    Raises:
+        ValueError: If a setting has a value it cannot take.
+    """
+    return Env(
+        system_prompt_template=_get_str(
+            environ, "SYSTEM_PROMPT_TEMPLATE", DEFAULT_SYSTEM_PROMPT_TEMPLATE
+        ),
+        llm_model=_get_str(environ, "LLM_MODEL", "gpt-5.5"),
+        llm_timeout_seconds=_get_positive_float(environ, "LLM_TIMEOUT_SECONDS", 30.0),
+        llm_temperature=_get_float(environ, "LLM_TEMPERATURE", 1.0),
+        llm_max_tokens=_get_positive_int(environ, "LLM_MAX_TOKENS", 2048),
+        litellm_callback_module_name=environ.get("LITELLM_CALLBACK_MODULE_NAME")
+        or None,
+        litellm_drop_params=environ.get("LITELLM_DROP_PARAMS") or None,
+        log_level=_get_log_level(environ, "LOG_LEVEL"),
+        deps_log_level=_get_log_level(environ, "DEPS_LOG_LEVEL"),
+        slack_stream_buffer_size=_get_positive_int(
+            environ, "SLACK_STREAM_BUFFER_SIZE", 256
+        ),
+        file_input_modalities=parse_file_input_modalities(
+            environ.get("FILE_INPUT_MODALITIES", "")
+        ),
+        tools_module_name=environ.get("TOOLS_MODULE_NAME") or None,
+        vector_store_ids=environ.get("VECTOR_STORE_IDS") or None,
+        vector_store_provider=environ.get("VECTOR_STORE_PROVIDER") or None,
+        vector_store_tool_description=_get_str(
+            environ,
+            "VECTOR_STORE_TOOL_DESCRIPTION",
+            DEFAULT_VECTOR_STORE_TOOL_DESCRIPTION,
+        ),
+        prompt_caching_enabled=_get_bool(environ, "PROMPT_CACHING_ENABLED", False),
+        prompt_caching_ttl=environ.get("PROMPT_CACHING_TTL") or None,
+        redaction_enabled=_get_bool(environ, "REDACTION_ENABLED", False),
+        redact_patterns={
+            name: _get_pattern(environ, name, default)
+            for name, default in DEFAULT_REDACT_PATTERNS.items()
+        },
+    )
+
+
+def require_env(environ: Mapping[str, str], name: str) -> str:
+    """
+    Read a required environment variable, rejecting missing or empty values.
+
+    The Slack tokens are read with this at startup rather than kept in `Env`,
+    so that importing the app (as the tests do) does not need them.
+
+    Args:
+        environ (Mapping[str, str]): The process environment (`os.environ`).
+        name (str): The name of the environment variable.
+
+    Returns:
+        str: The non-empty value.
+
+    Raises:
+        ValueError: If the variable is missing or empty.
+    """
+    value = environ.get(name)
+    if not value:
+        raise ValueError(f"{name} must be set")
+    return value
+
+
+def _get_str(environ: Mapping[str, str], name: str, default: str) -> str:
+    return environ.get(name) or default
+
+
+def _get_positive_int(environ: Mapping[str, str], name: str, default: int) -> int:
+    value = environ.get(name)
+    if not value:
+        return default
+    try:
+        number = int(value)
+    except ValueError:
+        raise ValueError(f"{name} must be an integer, got {value!r}") from None
+    if number < 1:
+        raise ValueError(f"{name} must be at least 1, got {number}")
+    return number
+
+
+def _get_float(environ: Mapping[str, str], name: str, default: float) -> float:
+    value = environ.get(name)
+    if not value:
+        return default
+    try:
+        return float(value)
+    except ValueError:
+        raise ValueError(f"{name} must be a number, got {value!r}") from None
+
+
+def _get_positive_float(environ: Mapping[str, str], name: str, default: float) -> float:
+    number = _get_float(environ, name, default)
+    if not number > 0:
+        raise ValueError(f"{name} must be greater than 0, got {number}")
+    return number
+
+
+def _get_bool(environ: Mapping[str, str], name: str, default: bool) -> bool:
+    value = environ.get(name)
+    if not value:
+        return default
+    lowered = value.lower()
+    if lowered == "true":
+        return True
+    if lowered == "false":
+        return False
+    raise ValueError(f"{name} must be 'true' or 'false', got {value!r}")
+
+
+def _get_log_level(environ: Mapping[str, str], name: str) -> str:
+    # The names `logging` itself accepts, so a typo fails here rather than
+    # in logging.basicConfig after load_env has returned.
+    value = environ.get(name) or "INFO"
+    if value not in logging.getLevelNamesMapping():
+        raise ValueError(f"{name} must be a logging level name, got {value!r}")
+    return value
+
+
+def _get_pattern(environ: Mapping[str, str], name: str, default: str) -> str:
+    pattern = environ.get(name) or default
+    try:
+        re.compile(pattern)
+    except re.error as error:
+        raise ValueError(f"{name} is not a valid regular expression: {error}") from None
+    return pattern
+
+
+ENV = load_env(os.environ)
+
+SYSTEM_PROMPT_TEMPLATE = ENV.system_prompt_template
+LLM_MODEL = ENV.llm_model
+LLM_TIMEOUT_SECONDS = ENV.llm_timeout_seconds
+LLM_TEMPERATURE = ENV.llm_temperature
+LLM_MAX_TOKENS = ENV.llm_max_tokens
+LITELLM_CALLBACK_MODULE_NAME = ENV.litellm_callback_module_name
+LITELLM_DROP_PARAMS = ENV.litellm_drop_params
+SLACK_STREAM_BUFFER_SIZE = ENV.slack_stream_buffer_size
+FILE_INPUT_MODALITIES = ENV.file_input_modalities
+TOOLS_MODULE_NAME = ENV.tools_module_name
+VECTOR_STORE_IDS = ENV.vector_store_ids
+VECTOR_STORE_PROVIDER = ENV.vector_store_provider
+VECTOR_STORE_TOOL_DESCRIPTION = ENV.vector_store_tool_description
+PROMPT_CACHING_ENABLED = ENV.prompt_caching_enabled
+PROMPT_CACHING_TTL = ENV.prompt_caching_ttl
+REDACTION_ENABLED = ENV.redaction_enabled
+REDACT_EMAIL_PATTERN = ENV.redact_patterns["REDACT_EMAIL_PATTERN"]
+REDACT_PHONE_PATTERN = ENV.redact_patterns["REDACT_PHONE_PATTERN"]
+REDACT_CREDIT_CARD_PATTERN = ENV.redact_patterns["REDACT_CREDIT_CARD_PATTERN"]
+REDACT_SSN_PATTERN = ENV.redact_patterns["REDACT_SSN_PATTERN"]
+REDACT_USER_DEFINED_PATTERN = ENV.redact_patterns["REDACT_USER_DEFINED_PATTERN"]
