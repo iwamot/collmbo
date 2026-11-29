@@ -92,20 +92,21 @@ def is_post_mentioned(bot_user_id: str | None, post: dict | None) -> bool:
     return post is not None and f"<@{bot_user_id}>" in post.get("text", "")
 
 
-def determine_thread_ts_to_reply(payload: dict) -> str | None:
+def determine_thread_ts_to_reply(payload: dict) -> str:
     """
     Determine the thread timestamp (thread_ts) to reply to.
+
+    Collmbo always replies in a thread, in channels and DMs alike: a reply
+    is streamed, and Slack streams only into threads. A post outside a
+    thread starts a new conversation under its own timestamp.
 
     Args:
         payload (dict): The Slack post payload.
 
     Returns:
-        Optional[str]: The thread timestamp to reply to, or None if not applicable.
+        str: The thread timestamp to reply to.
     """
-    thread_ts = payload.get("thread_ts")
-    if thread_ts is None and not is_post_in_dm(payload):
-        thread_ts = payload["ts"]
-    return thread_ts
+    return payload.get("thread_ts") or payload["ts"]
 
 
 def has_read_files_scope(authorize_result: AuthorizeResult | None) -> bool:

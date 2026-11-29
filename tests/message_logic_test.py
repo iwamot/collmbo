@@ -11,15 +11,11 @@ from app.message_logic import (
     build_pdf_file_item,
     build_reply_from_post,
     build_reply_text,
-    build_slack_reply_text,
     build_slack_user_prefixed_text,
     build_system_message,
     build_tool_message,
     build_user_message,
-    convert_markdown_to_mrkdwn,
-    exceeds_slack_reply_text_limit,
     filter_replies_after_last_marker,
-    format_assistant_reply_for_slack,
     is_reply_from_bot,
     maybe_redact_string,
     maybe_set_cache_points,
@@ -112,12 +108,11 @@ def test_cache_points_change_only_the_last_blocks_of_the_last_two_user_turns():
 
 
 @pytest.mark.parametrize(
-    "template, bot_user_id, slack_formatting_enabled, prompt_caching_enabled, prompt_caching_ttl, expected",
+    "template, bot_user_id, prompt_caching_enabled, prompt_caching_ttl, expected",
     [
         (
             "Hello, {bot_user_id}",
             "U12345",
-            False,
             False,
             None,
             {"role": "system", "content": [{"type": "text", "text": "Hello, U12345"}]},
@@ -125,7 +120,6 @@ def test_cache_points_change_only_the_last_blocks_of_the_last_two_user_turns():
         (
             "*Hello*, {bot_user_id}!",
             "U12345",
-            True,
             False,
             None,
             {
@@ -136,7 +130,6 @@ def test_cache_points_change_only_the_last_blocks_of_the_last_two_user_turns():
         (
             "_Welcome_ <@{bot_user_id}> to the channel.",
             "U67890",
-            True,
             True,
             None,
             {
@@ -153,7 +146,6 @@ def test_cache_points_change_only_the_last_blocks_of_the_last_two_user_turns():
         (
             "Your ID is {bot_user_id}",
             None,
-            False,
             True,
             None,
             {
@@ -170,7 +162,6 @@ def test_cache_points_change_only_the_last_blocks_of_the_last_two_user_turns():
         (
             "~bye~ {bot_user_id}",
             "U00000",
-            True,
             False,
             None,
             {
@@ -186,7 +177,6 @@ def test_cache_points_change_only_the_last_blocks_of_the_last_two_user_turns():
         (
             "Hello, {bot_user_id}",
             "U12345",
-            False,
             True,
             "1h",
             {
@@ -205,7 +195,6 @@ def test_cache_points_change_only_the_last_blocks_of_the_last_two_user_turns():
 def test_build_system_message(
     template,
     bot_user_id,
-    slack_formatting_enabled,
     prompt_caching_enabled,
     prompt_caching_ttl,
     expected,
@@ -213,7 +202,6 @@ def test_build_system_message(
     result = build_system_message(
         template,
         bot_user_id,
-        slack_formatting_enabled,
         prompt_caching_enabled,
         prompt_caching_ttl,
     )
@@ -582,206 +570,3 @@ def test_build_slack_user_prefixed_text(reply, text, expected):
     result = build_slack_user_prefixed_text(reply, text)
 
     assert result == expected
-
-
-@pytest.mark.parametrize(
-    "content, expected",
-    [
-        (
-            "\n\nSorry, I cannot answer the question.",
-            "Sorry, I cannot answer the question.",
-        ),
-        ("\n\n```python\necho 'foo'\n```", "```\necho 'foo'\n```"),
-        ("\n\n```ruby\nputs 'foo'\n```", "```\nputs 'foo'\n```"),
-        (
-            "\n\n```java\nSystem.out.println(123);\n```",
-            "```\nSystem.out.println(123);\n```",
-        ),
-        ("\n\n```C\n#include <stdio.h>\n```", "```\n#include <stdio.h>\n```"),
-        ("\n\n```c\n#include <stdio.h>\n```", "```\n#include <stdio.h>\n```"),
-        ("\n\n```C++\n#include <iostream>\n```", "```\n#include <iostream>\n```"),
-        ("\n\n```c++\n#include <iostream>\n```", "```\n#include <iostream>\n```"),
-        ("\n\n```Cpp\n#include <iostream>\n```", "```\n#include <iostream>\n```"),
-        ("\n\n```cpp\n#include <iostream>\n```", "```\n#include <iostream>\n```"),
-        ("\n\n```Csharp\nusing System;\n```", "```\nusing System;\n```"),
-        ("\n\n```csharp\nusing System;\n```", "```\nusing System;\n```"),
-        ("\n\n```Matlab\ndisp('foo');\n```", "```\ndisp('foo');\n```"),
-        ("\n\n```matlab\ndisp('foo');\n```", "```\ndisp('foo');\n```"),
-        ("\n\n```JSON\n{\n```", "```\n{\n```"),
-        ("\n\n```json\n{\n```", "```\n{\n```"),
-        (
-            "\n\n```LaTeX\n\\documentclass{article}\n```",
-            "```\n\\documentclass{article}\n```",
-        ),
-        (
-            "\n\n```latex\n\\documentclass{article}\n```",
-            "```\n\\documentclass{article}\n```",
-        ),
-        ("\n\n```lua\nx = 1\n```", "```\nx = 1\n```"),
-        (
-            "\n\n```cmake\ncmake_minimum_required(VERSION 3.24)\n```",
-            "```\ncmake_minimum_required(VERSION 3.24)\n```",
-        ),
-        ("\n\n```bash\n#!/bin/bash\n```", "```\n#!/bin/bash\n```"),
-        ("\n\n```zsh\n#!/bin/zsh\n```", "```\n#!/bin/zsh\n```"),
-        ("\n\n```sh\n#!/bin/sh\n```", "```\n#!/bin/sh\n```"),
-        ("\n\n```TypeScript\nlet x = 1;\n```", "```\nlet x = 1;\n```"),
-        ("\n\n```typescript\nlet x = 1;\n```", "```\nlet x = 1;\n```"),
-        ("\n\n```ObjectiveC\n@interface Foo\n```", "```\n@interface Foo\n```"),
-        ("\n\n```objectivec\n@interface Foo\n```", "```\n@interface Foo\n```"),
-    ],
-)
-def test_format_assistant_reply_for_slack(content, expected):
-    result = format_assistant_reply_for_slack(content)
-
-    assert result == expected
-
-
-@pytest.mark.parametrize(
-    "content, expected",
-    [
-        (
-            "Sentence with **bold text**, __bold text__, *italic text*, _italic text_ and ~~strikethrough text~~.",
-            "Sentence with *bold text*, *bold text*, _italic text_, _italic text_ and ~strikethrough text~.",
-        ),
-        (
-            "Sentence with ***bold and italic text***, **_bold and italic text_**, and _**bold and italic text**_.",
-            "Sentence with _*bold and italic text*_, *_bold and italic text_*, and _*bold and italic text*_.",
-        ),
-        (
-            "Code block ```**text**, __text__, *text*, _text_ and ~~text~~``` shouldn't be changed.",
-            "Code block ```**text**, __text__, *text*, _text_ and ~~text~~``` shouldn't be changed.",
-        ),
-        (
-            "```Some `**bold text** inside inline code` inside a code block``` shouldn't be changed.",
-            "```Some `**bold text** inside inline code` inside a code block``` shouldn't be changed.",
-        ),
-        (
-            "Inline code `**text**, __text__, *text*, _text_ and ~~text~~` shouldn't be changed.",
-            "Inline code `**text**, __text__, *text*, _text_ and ~~text~~` shouldn't be changed.",
-        ),
-        ("* bullets shouldn't\n* be changed", "* bullets shouldn't\n* be changed"),
-        (
-            "** not bold**, **not bold **, ** not bold **, ****, ** **, **  **, **   **",
-            "** not bold**, **not bold **, ** not bold **, ****, ** **, **  **, **   **",
-        ),
-        (
-            "__ not bold__, __not bold __, __ not bold __, ____, __ __, __  __, __   __",
-            "__ not bold__, __not bold __, __ not bold __, ____, __ __, __  __, __   __",
-        ),
-        (
-            "* not italic*, *not italic *, * not italic *, **, * *, *  *, *   *",
-            "* not italic*, *not italic *, * not italic *, **, * *, *  *, *   *",
-        ),
-        (
-            "_ not italic_, _not italic _, _ not italic _, __, _ _, _  _, _   _",
-            "_ not italic_, _not italic _, _ not italic _, __, _ _, _  _, _   _",
-        ),
-        (
-            "~~ not strikethrough~~, ~~not strikethrough ~~, ~~ not strikethrough ~~, ~~~~, ~~ ~~, ~~  ~~, ~~   ~~",
-            "~~ not strikethrough~~, ~~not strikethrough ~~, ~~ not strikethrough ~~, ~~~~, ~~ ~~, ~~  ~~, ~~   ~~",
-        ),
-        (
-            """The following multiline code block shouldn't be translated:
-```
-if 4*q + r - t < n*t:
-    q, r, t, k, n, l = 10*q, 10*(r-n*t), t, k, (10*(3*q+r))//t - 10*n, l
-else:
-    q, r, t, k, n, l = q*l, (2*q+r)*l, t*l, k+1, (q*(7*k+2)+r*l)//(t*l), l+2
-```""",
-            """The following multiline code block shouldn't be translated:
-```
-if 4*q + r - t < n*t:
-    q, r, t, k, n, l = 10*q, 10*(r-n*t), t, k, (10*(3*q+r))//t - 10*n, l
-else:
-    q, r, t, k, n, l = q*l, (2*q+r)*l, t*l, k+1, (q*(7*k+2)+r*l)//(t*l), l+2
-```""",
-        ),
-        ("這是**粗體**文字。", "這是 *粗體* 文字。"),
-        ("中文_斜體_中文", "中文 _斜體_ 中文"),
-        ("中文~~刪除~~中文，標點", "中文 ~刪除~ 中文，標點"),
-        ("括號：「**強調**」", "括號：「 *強調* 」"),
-        ("ひらがな**強調**ひらがな", "ひらがな *強調* ひらがな"),
-        ("한글**강조**한글", "한글 *강조* 한글"),
-        ("ㄅㄆㄇ**強調**ㄈㄉㄊ", "ㄅㄆㄇ *強調* ㄈㄉㄊ"),
-        ("ｶﾀｶﾅ**強調**ｶﾀｶﾅ", "ｶﾀｶﾅ*強調*ｶﾀｶﾅ"),
-        ("Inline code `**粗體**` test", "Inline code `**粗體**` test"),
-        ("中文`程式`中文", "中文 `程式` 中文"),
-        ("中文```程式```中文", "中文 ```程式``` 中文"),
-        ("括號：「`程式`」", "括號：「 `程式` 」"),
-        ("```", "```"),
-        ("**文字**", "*文字*"),
-        ("文字**強調**", "文字 *強調*"),
-    ],
-)
-def test_convert_markdown_to_mrkdwn(content, expected):
-    result = convert_markdown_to_mrkdwn(content)
-
-    assert result == expected
-
-
-def test_mrkdwn_spaces_formatting_and_code_only_next_to_wide_characters():
-    # Slack does not render formatting that touches a wide or fullwidth
-    # character, so a space goes between them, and nowhere else.
-    wide = {"日", "Ａ", "，", "「"}
-    neighbors = ("", " ", "a", "1", ".", "ｶ", *sorted(wide))
-    tokens = {
-        "`code`": "`code`",
-        "```block```": "```block```",
-        "**b**": "*b*",
-        "_i_": "_i_",
-        "~~s~~": "~s~",
-    }
-    for before, (token, converted), after in product(
-        neighbors, tokens.items(), neighbors
-    ):
-        expected = (
-            before
-            + (" " if before in wide else "")
-            + converted
-            + (" " if after in wide else "")
-            + after
-        )
-        assert convert_markdown_to_mrkdwn(before + token + after) == expected, (
-            before,
-            token,
-            after,
-        )
-
-
-@pytest.mark.parametrize(
-    "content, formatting_enabled, expected",
-    [
-        (
-            "\n\n<@U123>: **bold** and ```python\nx\n```",
-            True,
-            "*bold* and ```\nx\n```",
-        ),
-        (
-            "\n\n<@U123>: **bold** and ```python\nx\n```",
-            False,
-            "**bold** and ```\nx\n```",
-        ),
-        ("", True, ""),
-    ],
-)
-def test_build_slack_reply_text(content, formatting_enabled, expected):
-    assert (
-        build_slack_reply_text(content, formatting_enabled=formatting_enabled)
-        == expected
-    )
-
-
-@pytest.mark.parametrize(
-    "text, expected",
-    [
-        ("", False),
-        ("a" * 3500, False),
-        ("a" * 3501, True),
-        # The limit counts UTF-8 bytes: each of these characters takes three.
-        ("あ" * 1166, False),
-        ("あ" * 1167, True),
-    ],
-)
-def test_exceeds_slack_reply_text_limit(text, expected):
-    assert exceeds_slack_reply_text_limit(text) is expected

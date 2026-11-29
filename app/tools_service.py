@@ -4,12 +4,14 @@ This module provides service functions for tools.
 
 import logging
 import os
+from collections.abc import Generator
 from importlib import import_module
 from types import ModuleType
 
 from litellm.types.utils import ChatCompletionMessageToolCall, Message
 
 from app.env import TOOLS_MODULE_NAME
+from app.litellm_logic import ToolResult, ToolUse
 from app.mcp.config_logic import build_bearer_headers
 from app.mcp.config_service import get_bearer_servers, get_no_auth_servers
 from app.mcp.oauth_tools_logic import parse_mcp_tool_name
@@ -30,6 +32,7 @@ from app.tools_logic import (
     load_classic_tools,
     split_classic_tools_by_mcp_collision,
     split_classic_tools_by_reserved_name,
+    tool_display_name,
 )
 from app.vector_store_logic import VECTOR_STORE_TOOL_NAME
 from app.vector_store_service import get_vector_store_tools, run_vector_store_search
@@ -105,9 +108,11 @@ def process_tool_calls(
     messages: list[dict],
     tool_names: frozenset[str],
     user_id: str | None = None,
-) -> list[str]:
+) -> Generator[ToolUse | ToolResult, None, list[str]]:
     """
-    Processes the tool calls in the response message.
+    Processes the tool calls in the response message, one at a time.
+
+    Yields each call as it starts (`ToolUse`) and as it ends (`ToolResult`).
 
     Args:
         response_message (Message): The response message containing tool calls.
@@ -115,6 +120,9 @@ def process_tool_calls(
         messages (list[dict]): The list of messages to include in the reply.
         tool_names (frozenset[str]): The names of the tools offered to the model.
         user_id (Optional[str]): User ID for authenticated tool access.
+
+    Yields:
+        ToolUse | ToolResult: Each call as it starts and as it ends.
 
     Returns:
         list[str]: The reasons of the tool calls that were rejected instead of
@@ -136,6 +144,10 @@ def process_tool_calls(
             # ever arrive.
             logger.warning("Skipped non-function tool call: %s", tool_call)
             continue
+        yield ToolUse(
+            tool_use_id=tool_call.id,
+            name=tool_display_name(tool_call.function.name or ""),
+        )
         rejection = process_tool_call(
             tool_call=tool_call,
             messages=messages,
@@ -144,6 +156,7 @@ def process_tool_calls(
             bearer_servers=bearer_servers,
             user_id=user_id,
         )
+        yield ToolResult(tool_use_id=tool_call.id, error=rejection is not None)
         if rejection is not None:
             rejections.append(rejection)
     return rejections

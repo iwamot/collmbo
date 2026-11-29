@@ -154,7 +154,7 @@ def test_is_post_mentioned(bot_user_id, post, expected):
             {"thread_ts": "123.456", "ts": "999.999", "channel_type": "im"},
             "123.456",
         ),
-        ({"ts": "789.789", "channel_type": "im"}, None),
+        ({"ts": "789.789", "channel_type": "im"}, "789.789"),
     ],
 )
 def test_determine_thread_ts_to_reply(payload, expected):

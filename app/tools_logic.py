@@ -6,6 +6,7 @@ import json
 from dataclasses import dataclass
 from importlib import import_module
 
+from app.mcp.oauth_tools_logic import parse_mcp_tool_name
 from app.mcp.tools_logic import (
     AUTH_TYPE_ABBREVIATIONS,
     MCP_TOOL_NAME_SEPARATOR,
@@ -30,6 +31,22 @@ def is_mcp_tool_name(name: str) -> bool:
         return False
     auth_abbrev, server_index = parts[0], parts[1]
     return auth_abbrev in ABBREVIATION_TO_AUTH_TYPE and server_index.isdigit()
+
+
+def tool_display_name(name: str) -> str:
+    """
+    Name a tool the way its server or module named it.
+
+    An MCP tool is offered to the model under a name that also carries its
+    auth type and server index; the reader sees only the tool's own name.
+
+    Args:
+        name (str): The name the model called the tool by.
+
+    Returns:
+        str: The tool's own name.
+    """
+    return parse_mcp_tool_name(name)[0] if is_mcp_tool_name(name) else name
 
 
 def split_classic_tools_by_mcp_collision(
