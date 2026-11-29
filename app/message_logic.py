@@ -28,54 +28,6 @@ def is_reply_from_bot(reply: dict, bot_user_id: str | None) -> bool:
     return reply.get("user") == bot_user_id
 
 
-def is_last_marker_reply(
-    *,
-    reply: dict,
-    bot_user_id: str | None,
-    marker_text: str,
-) -> bool:
-    """
-    Check if the reply is the last marker reply.
-
-    Args:
-        - reply (dict): The reply dictionary.
-        - bot_user_id (Optional[str]): The bot's user ID.
-        - marker_text (str): The marker text to check.
-
-    Returns:
-        - bool: True if the reply is the last marker reply, False otherwise.
-    """
-    return reply.get("user") == bot_user_id and marker_text in reply.get("text", "")
-
-
-def filter_replies_after_last_marker(
-    *,
-    replies: list[dict],
-    bot_user_id: str | None,
-    marker_text: str,
-) -> list[dict]:
-    """
-    Filter replies to only include those after the last marker reply.
-
-    Args:
-        - replies (list[dict]): The list of replies.
-        - bot_user_id (Optional[str]): The bot's user ID.
-        - marker_text (str): The marker text to check.
-
-    Returns:
-        - list[dict]: The filtered list of replies.
-    """
-    for i, reply in enumerate(reversed(replies)):
-        if is_last_marker_reply(
-            reply=reply,
-            bot_user_id=bot_user_id,
-            marker_text=marker_text,
-        ):
-            new_start = len(replies) - i
-            return replies[new_start:]
-    return replies
-
-
 def build_system_message(
     system_prompt_template: str,
     bot_user_id: str | None,

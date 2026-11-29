@@ -19,6 +19,7 @@ async def render_reply_to_slack(
     *,
     streamer: RotatingChatStream,
     events: AsyncIterator[ReplyEvent],
+    metadata: dict | None = None,
 ) -> None:
     """
     Streams the reply events into Slack and finalizes the reply.
@@ -29,6 +30,7 @@ async def render_reply_to_slack(
     Args:
         streamer (RotatingChatStream): The stream for this reply.
         events (AsyncIterator[ReplyEvent]): The reply as it streams.
+        metadata (dict | None): Message metadata for the finished reply.
 
     Returns:
         None
@@ -52,5 +54,6 @@ async def render_reply_to_slack(
                     active_tool = None
                 await streamer.append(markdown_text=text)
     await streamer.stop(
-        chunks=tool_chunks(completed=active_tool) if active_tool else None
+        chunks=tool_chunks(completed=active_tool) if active_tool else None,
+        metadata=metadata,
     )

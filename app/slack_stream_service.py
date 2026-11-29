@@ -116,17 +116,20 @@ class RotatingChatStream:
         *,
         markdown_text: str | None = None,
         chunks: list[dict] | None = None,
+        metadata: dict | None = None,
     ) -> None:
         """
         Finalize the reply, rolling over first if the close would overflow.
 
         A reply that never opened and closes with no new content is a no-op:
         the SDK helper's stop would start a stream just to close it, leaving
-        an empty message in the thread.
+        an empty message in the thread. Metadata goes on the message the
+        reply ends in, the last one where it rolled over.
 
         Args:
             markdown_text (str | None): Markdown to append before closing.
             chunks (list[dict] | None): Streaming chunks to close with.
+            metadata (dict | None): Message metadata for the final message.
 
         Returns:
             None
@@ -142,12 +145,14 @@ class RotatingChatStream:
         if self._streamer is None:
             self._streamer = await self._new_streamer()
         try:
-            await self._streamer.stop(markdown_text=markdown_text, chunks=chunks)
+            await self._streamer.stop(
+                markdown_text=markdown_text, chunks=chunks, metadata=metadata
+            )
         except SlackApiError as error:
             if not is_message_too_long(error):
                 raise
             await self._rotate()
-            await self._require_streamer().stop()
+            await self._require_streamer().stop(metadata=metadata)
         else:
             self._pending.clear()
 

@@ -53,7 +53,7 @@ Mention the bot in Slack and start chatting:
 Collmbo should respond in channels, threads, and DMs. It puts :eyes: on your message while it works on it, and streams its reply into a thread, in channels and DMs alike. The conversation history it sees depends on where you talk to it:
 
 - **Outside a thread** (a mention in a channel, or a DM): only that message. To continue the conversation, reply in the thread Collmbo started.
-- **Thread**: all messages in the thread
+- **Thread**: all messages in the thread. When a conversation grows past what the model takes, Collmbo drops its oldest turns and carries on from there; nothing is announced in the thread.
 
 ## Want to Use a Different LLM?
 
