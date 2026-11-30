@@ -3,18 +3,18 @@ import json
 from copy import deepcopy
 from itertools import product
 
+from cobito import FileToFetch, Modality
 from litellm.litellm_core_utils.prompt_templates.factory import (
     BedrockImageProcessor,
 )
 
-from app.message_logic import build_reply_messages
+from app.message_logic import FileBlock, build_file_block, build_reply_messages
 from app.payload_logic import (
     MAX_PAYLOAD_BYTES,
     compact_to_payload_budget,
     file_payload_bytes,
     reply_payload_bytes,
 )
-from app.slack_file_logic import FileBlock, FileToFetch, Modality, build_file_block
 
 
 def _reply(

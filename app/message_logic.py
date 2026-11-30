@@ -4,10 +4,39 @@ This module contains functions to handle message logic.
 
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 
+from cobito import CONVERSE_FORMATS, FileToFetch, Modality
 from slack_as_markdown import message_as_markdown, mrkdwn_as_markdown
 
-from app.slack_file_logic import FileBlock
+# The MIME type a content item's data URL declares, where it is not the
+# format's own. LiteLLM's Bedrock conversion reads a base64 data URL's format
+# from the subtype after `video/`, and knows these five formats only by their
+# file extensions, so `video/quicktime` would be refused where `video/mov` is
+# sent as a `mov` video.
+_DATA_URL_MIME_TYPES: dict[str, str] = {
+    "mkv": "video/mkv",
+    "mov": "video/mov",
+    "flv": "video/flv",
+    "wmv": "video/wmv",
+    "three_gp": "video/3gp",
+}
+
+# The modality names FILE_INPUT_MODALITIES accepts; looking a token up here
+# narrows it from str to Modality.
+_MODALITY_BY_NAME: dict[str, Modality] = {
+    "image": "image",
+    "document": "document",
+    "video": "video",
+}
+
+
+@dataclass(frozen=True)
+class FileBlock:
+    """A downloaded file as a LiteLLM content item, with its modality."""
+
+    modality: Modality
+    item: dict
 
 
 def is_reply_from_bot(reply: dict, bot_user_id: str | None) -> bool:
@@ -527,3 +556,34 @@ def maybe_set_cache_points(
         cache_control["ttl"] = prompt_caching_ttl
     for message in user_messages[-2:]:
         message["content"][-1]["cache_control"] = cache_control
+
+
+def build_file_block(selection: FileToFetch, data_base64: str) -> FileBlock:
+    """
+    Shape a downloaded file into the content item its modality calls for.
+
+    An image goes as an `image_url` item; a document or a video as a `file`
+    item, which LiteLLM tells apart by the MIME type its data URL declares.
+
+    Args:
+        selection (FileToFetch): The file, as selected for download.
+        data_base64 (str): The downloaded content, base64-encoded.
+
+    Returns:
+        FileBlock: The content item, with the file's modality.
+    """
+    mime_type = _DATA_URL_MIME_TYPES.get(
+        selection.format, CONVERSE_FORMATS[selection.format][1][0]
+    )
+    data_url = f"data:{mime_type};base64,{data_base64}"
+    if selection.modality == "image":
+        item: dict = {"type": "image_url", "image_url": {"url": data_url}}
+    else:
+        item = {
+            "type": "file",
+            "file": {
+                "filename": selection.name or "unnamed",
+                "file_data": data_url,
+            },
+        }
+    return FileBlock(modality=selection.modality, item=item)

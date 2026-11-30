@@ -6,12 +6,15 @@ import logging
 from collections.abc import AsyncIterator, Collection, Mapping
 
 from cobito import (
+    FileToFetch,
     RotatingChatStream,
     WaitingReaction,
     apply_history_cut,
     drop_older_turns,
+    fetch_files,
     history_cut_metadata,
     note_after_reply,
+    select_files,
 )
 from litellm.exceptions import Timeout
 from slack_bolt.context.async_context import AsyncBoltContext
@@ -53,6 +56,8 @@ from app.mcp.oauth_control_service import (
 )
 from app.mcp.oauth_tools_service import expire_old_oauth_sessions
 from app.message_logic import (
+    FileBlock,
+    build_file_block,
     build_reply_from_post,
     build_reply_messages,
     build_system_message,
@@ -61,8 +66,6 @@ from app.message_logic import (
     pick_display_name,
 )
 from app.payload_logic import MAX_PAYLOAD_BYTES, compact_to_payload_budget
-from app.slack_file_logic import FileBlock, FileToFetch, select_files_for_replies
-from app.slack_file_service import fetch_file_blocks
 from app.slack_reply_service import render_reply_to_slack
 from app.tools_logic import UserFacingError
 
@@ -366,8 +369,15 @@ async def gather_conversation(
         bot_user_id=context.bot_user_id,
         event_type=HISTORY_EVENT_TYPE,
     )
-    selections = select_files_for_replies(
-        context, replies, allowed_modalities=FILE_INPUT_MODALITIES
+    selections = select_files(
+        replies,
+        bot_user_id=context.bot_user_id,
+        bot_scopes=(
+            context.authorize_result.bot_scopes
+            if context.authorize_result is not None
+            else None
+        ),
+        allowed_modalities=FILE_INPUT_MODALITIES,
     )
     # Names are read before the thread is trimmed, so what the budget counts
     # is the text the request will carry.
@@ -543,7 +553,9 @@ async def fetch_file_blocks_for_selections(
         return {}
     if context.bot_token is None:
         raise ValueError("context.bot_token cannot be None")
-    return await fetch_file_blocks(selections, bot_token=context.bot_token)
+    return await fetch_files(
+        selections, bot_token=context.bot_token, build=build_file_block
+    )
 
 
 async def report_reply_failure(
