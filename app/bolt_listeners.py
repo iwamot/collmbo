@@ -7,14 +7,15 @@ from collections.abc import Mapping
 
 from cobito import (
     Arrival,
+    DisplayNames,
     FileToFetch,
+    ParentMentions,
     RotatingChatStream,
     WaitingReaction,
     apply_history_cut,
     collect_user_ids,
     compact_to_payload_budget,
     determine_thread_ts_to_reply,
-    fetch_display_names,
     fetch_files,
     get_replies,
     is_addressed_to_bot,
@@ -69,6 +70,12 @@ from app.slack_reply_service import render_reply_to_slack
 from app.tools_logic import UserFacingError
 
 logger = logging.getLogger(__name__)
+
+# What the bot has looked up about its threads, kept for the life of the
+# process: the names of the people and apps they mention, and whether each
+# thread's parent post mentions the bot.
+_names = DisplayNames()
+_parent_mentions = ParentMentions()
 
 # The message metadata event Collmbo records where a conversation was cut.
 HISTORY_EVENT_TYPE = "collmbo_history"
@@ -133,6 +140,7 @@ async def respond_to_new_post(
             payload,
             channel_id=context.channel_id,
             bot_user_id=context.bot_user_id,
+            parent_mentions=_parent_mentions,
         ):
             return
         waiting = WaitingReaction(
@@ -262,7 +270,7 @@ async def gather_conversation(
     )
     # Names are read before the thread is trimmed, so what the budget counts
     # is the text the request will carry.
-    display_names = await fetch_display_names(
+    display_names = await _names.fetch(
         client, collect_user_ids(replies, bot_user_id=context.bot_user_id)
     )
     kept_replies, selections = compact_to_payload_budget(
