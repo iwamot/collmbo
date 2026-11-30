@@ -6,6 +6,8 @@ import logging
 from collections.abc import Mapping
 
 from cobito import (
+    REPLY_FAILURE_TEXT,
+    TIMEOUT_TEXT,
     Arrival,
     DisplayNames,
     FileToFetch,
@@ -79,19 +81,6 @@ _parent_mentions = ParentMentions()
 
 # The message metadata event Collmbo records where a conversation was cut.
 HISTORY_EVENT_TYPE = "collmbo_history"
-
-# The texts the thread gets when a reply fails. They are fixed rather than
-# the error itself, which can carry internals; the cause goes to the log.
-REPLY_FAILURE_TEXT = ":warning: Failed to reply. Please check the app logs."
-MODEL_TIMEOUT_TEXT = (
-    ":warning: The model went quiet for too long, so this reply was ended. "
-    "It may just be slow — please ask again."
-)
-# Appended to a reply that a shutdown cut off, so it says the answer is
-# unfinished as well as why.
-SHUTDOWN_TEXT = (
-    ":warning: The app is shutting down. This reply is incomplete — please try again."
-)
 
 REDACT_PATTERNS = [
     (REDACT_EMAIL_PATTERN, "[EMAIL]"),
@@ -203,7 +192,7 @@ async def respond_to_new_post(
             channel_id=context.channel_id,
             thread_ts=reply_thread_ts,
             streamer=streamer,
-            text=MODEL_TIMEOUT_TEXT,
+            text=TIMEOUT_TEXT,
         )
     except Exception as e:
         logger.exception("Failed to reply")
