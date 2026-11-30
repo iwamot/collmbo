@@ -3,9 +3,10 @@ This module contains the logic for responding to new Slack posts.
 """
 
 import logging
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import Mapping
 
 from cobito import (
+    Arrival,
     FileToFetch,
     RotatingChatStream,
     WaitingReaction,
@@ -13,15 +14,14 @@ from cobito import (
     collect_user_ids,
     compact_to_payload_budget,
     determine_thread_ts_to_reply,
-    drop_older_turns,
     fetch_display_names,
     fetch_files,
     get_replies,
-    history_cut_metadata,
     is_addressed_to_bot,
     is_post_from_bot,
-    note_after_reply,
+    report_reply_failure,
     select_files,
+    send_with_resend,
 )
 from litellm.exceptions import Timeout
 from slack_bolt.context.async_context import AsyncBoltContext
@@ -49,7 +49,6 @@ from app.home_tab_logic import (
     extract_enable_server_index,
 )
 from app.home_tab_service import update_home_tab
-from app.litellm_logic import ReplyEvent
 from app.litellm_service import stream_reply_events
 from app.mcp.oauth_control_service import (
     cancel_user_oauth_polling,
@@ -158,17 +157,17 @@ async def respond_to_new_post(
         # The agent part is treated as if it ran elsewhere, as Welt treats
         # its agent: a failure before anything of the reply streamed is
         # resent, once as it was, then without the oldest turns (see
-        # `cobito.drop_older_turns`). One after it started is not, since tools may
-        # already have run, and neither is the model going quiet past its
+        # `cobito.send_with_resend`). One after it started is not, since tools
+        # may already have run, and neither is the model going quiet past its
         # timeout, which no overflow causes.
-        sent = replies
-        resent_unchanged = False
-        dropping_tries = 0
-        while True:
-            arrival = _Arrival()
+        channel_id = context.channel_id
+
+        async def send(
+            sent: list[dict], metadata: dict | None, arrival: Arrival
+        ) -> None:
             events = arrival.watch(
                 stream_reply_events(
-                    channel=context.channel_id,
+                    channel=channel_id,
                     user_id=user_id,
                     messages=conversation_messages(
                         sent,
@@ -178,46 +177,21 @@ async def respond_to_new_post(
                     ),
                 )
             )
-            try:
-                await render_reply_to_slack(
-                    streamer=streamer,
-                    events=events,
-                    metadata=(
-                        history_cut_metadata(
-                            sent[0]["ts"], event_type=HISTORY_EVENT_TYPE
-                        )
-                        if dropping_tries
-                        else None
-                    ),
-                )
-                break
-            except Timeout, TimeoutError:
-                raise
-            except Exception:
-                if arrival.arrived:
-                    raise
-                if resent_unchanged:
-                    dropping_tries += 1
-                    shorter = drop_older_turns(
-                        replies, bot_user_id=context.bot_user_id, attempt=dropping_tries
-                    )
-                    if shorter is None:
-                        raise
-                else:
-                    shorter = sent
-                    resent_unchanged = True
-                logger.warning(
-                    "The reply failed before anything streamed; resending %d of %d "
-                    "replies",
-                    len(shorter),
-                    len(replies),
-                    exc_info=True,
-                )
-                sent = shorter
+            await render_reply_to_slack(
+                streamer=streamer, events=events, metadata=metadata
+            )
+
+        await send_with_resend(
+            replies,
+            send,
+            bot_user_id=context.bot_user_id,
+            event_type=HISTORY_EVENT_TYPE,
+            resendable=lambda error: not isinstance(error, (Timeout, TimeoutError)),
+        )
     except Timeout, TimeoutError:
         logger.warning("The model went quiet", exc_info=True)
         await report_reply_failure(
-            client=client,
+            client,
             channel_id=context.channel_id,
             thread_ts=reply_thread_ts,
             streamer=streamer,
@@ -226,7 +200,7 @@ async def respond_to_new_post(
     except Exception as e:
         logger.exception("Failed to reply")
         await report_reply_failure(
-            client=client,
+            client,
             channel_id=context.channel_id,
             thread_ts=reply_thread_ts,
             streamer=streamer,
@@ -237,29 +211,6 @@ async def respond_to_new_post(
     finally:
         if waiting is not None:
             await waiting.clear()
-
-
-class _Arrival:
-    """Notes whether the reply's event stream has delivered anything yet."""
-
-    def __init__(self) -> None:
-        self.arrived = False
-
-    async def watch(
-        self, events: AsyncIterator[ReplyEvent]
-    ) -> AsyncIterator[ReplyEvent]:
-        """
-        Pass the events through, noting the first one.
-
-        Args:
-            events (AsyncIterator[ReplyEvent]): The reply's event stream.
-
-        Yields:
-            ReplyEvent: The same events.
-        """
-        async for event in events:
-            self.arrived = True
-            yield event
 
 
 async def gather_conversation(
@@ -386,44 +337,6 @@ async def fetch_file_blocks_for_selections(
         raise ValueError("context.bot_token cannot be None")
     return await fetch_files(
         selections, bot_token=context.bot_token, build=build_file_block
-    )
-
-
-async def report_reply_failure(
-    *,
-    client: AsyncWebClient,
-    channel_id: str,
-    thread_ts: str,
-    streamer: RotatingChatStream | None,
-    text: str,
-) -> None:
-    """
-    Report a failed reply in its thread.
-
-    If the streaming reply is already visible, the note finalizes that message
-    so no half-open reply is left behind; otherwise it is posted as a new
-    reply.
-
-    Args:
-        client (AsyncWebClient): The Slack AsyncWebClient instance.
-        channel_id (str): The ID of the channel where the post was made.
-        thread_ts (str): The thread timestamp to reply to.
-        streamer (RotatingChatStream | None): The reply's stream, if created.
-        text (str): The note to leave.
-
-    Returns:
-        None
-    """
-    if streamer is not None and streamer.ts is not None:
-        try:
-            await streamer.stop(markdown_text=note_after_reply(text))
-            return
-        except Exception:
-            logger.debug("Failed to stop the stream", exc_info=True)
-    await client.chat_postMessage(
-        channel=channel_id,
-        thread_ts=thread_ts,
-        text=text,
     )
 
 

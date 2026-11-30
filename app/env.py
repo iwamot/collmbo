@@ -50,8 +50,9 @@ class Env:
     llm_max_tokens: int
     litellm_callback_module_name: str | None
     litellm_drop_params: str | None
-    # Logging level for Collmbo's own loggers: the `app` package and the
-    # entry point. Dependencies follow `deps_log_level` instead.
+    # Logging level for Collmbo's own loggers: the `app` package, the entry
+    # point, and `cobito`, which holds Collmbo's Slack side. Dependencies
+    # follow `deps_log_level` instead.
     log_level: str
     # Logging level for everything else — the root logger, which dependency
     # libraries (litellm, slack_bolt, botocore, ...) inherit. Separate from

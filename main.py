@@ -47,9 +47,11 @@ async def main() -> None:
         level=ENV.deps_log_level,
         format="%(asctime)s %(levelname)s:%(name)s:%(message)s",
     )
-    # LOG_LEVEL applies to Collmbo's own loggers only; the root level above
-    # (DEPS_LOG_LEVEL) covers the dependencies. See Env.deps_log_level.
+    # LOG_LEVEL applies to Collmbo's own loggers only, cobito's among them
+    # (it holds Collmbo's Slack side); the root level above (DEPS_LOG_LEVEL)
+    # covers the dependencies. See Env.deps_log_level.
     logging.getLogger("app").setLevel(ENV.log_level)
+    logging.getLogger("cobito").setLevel(ENV.log_level)
     logger.setLevel(ENV.log_level)
 
     # Suppress litellm's PydanticSerializationUnexpectedValue warnings
