@@ -12,10 +12,14 @@ from cobito import (
     apply_history_cut,
     collect_user_ids,
     compact_to_payload_budget,
+    determine_thread_ts_to_reply,
     drop_older_turns,
     fetch_display_names,
     fetch_files,
+    get_replies,
     history_cut_metadata,
+    is_addressed_to_bot,
+    is_post_from_bot,
     note_after_reply,
     select_files,
 )
@@ -24,11 +28,7 @@ from slack_bolt.context.async_context import AsyncBoltContext
 from slack_sdk.web.async_client import AsyncWebClient
 
 from app.bolt_logic import (
-    determine_thread_ts_to_reply,
     extract_user_id_from_context,
-    is_post_from_bot,
-    is_post_in_dm,
-    is_post_mentioned,
 )
 from app.env import (
     FILE_INPUT_MODALITIES,
@@ -61,7 +61,6 @@ from app.message_logic import (
     FILE_BLOCK_OVERHEAD_BYTES,
     FileBlock,
     build_file_block,
-    build_reply_from_post,
     build_reply_messages,
     build_system_message,
     maybe_set_cache_points,
@@ -130,10 +129,11 @@ async def respond_to_new_post(
     waiting = None
     streamer = None
     try:
-        if not (
-            is_post_mentioned(context.bot_user_id, payload)
-            or is_post_in_dm(payload)
-            or await has_parent_post_mentioned(context, payload, client)
+        if not await is_addressed_to_bot(
+            client,
+            payload,
+            channel_id=context.channel_id,
+            bot_user_id=context.bot_user_id,
         ):
             return
         waiting = WaitingReaction(
@@ -262,77 +262,6 @@ class _Arrival:
             yield event
 
 
-# Parent-mention decisions, keyed by (channel, thread_ts): without this,
-# every reply in every thread the bot can see would cost a
-# conversations_history call. A parent edited after the first check can leave
-# a stale entry; accepted, since edits to thread parents are rare and the
-# cache only spans this process. Oldest entries fall out first.
-_PARENT_MENTION_CACHE_MAX_SIZE = 1000
-_parent_mention_cache: dict[tuple[str, str], bool] = {}
-
-
-async def has_parent_post_mentioned(
-    context: AsyncBoltContext,
-    payload: dict,
-    client: AsyncWebClient,
-) -> bool:
-    """
-    Check whether the parent post of the thread mentions the bot.
-
-    Args:
-        context (AsyncBoltContext): The Bolt context object.
-        payload (dict): The payload of the incoming Slack post.
-        client (AsyncWebClient): The Slack Web API client.
-
-    Returns:
-        bool: True if the parent post mentions the bot, False otherwise.
-    """
-    thread_ts = payload.get("thread_ts")
-    if context.channel_id is None or not isinstance(thread_ts, str):
-        return False
-    key = (context.channel_id, thread_ts)
-    cached = _parent_mention_cache.get(key)
-    if cached is not None:
-        return cached
-    parent_post = await find_parent_post(
-        client=client,
-        channel_id=context.channel_id,
-        thread_ts=thread_ts,
-    )
-    mentioned = is_post_mentioned(context.bot_user_id, parent_post)
-    if len(_parent_mention_cache) >= _PARENT_MENTION_CACHE_MAX_SIZE:
-        del _parent_mention_cache[next(iter(_parent_mention_cache))]
-    _parent_mention_cache[key] = mentioned
-    return mentioned
-
-
-async def find_parent_post(
-    *,
-    client: AsyncWebClient,
-    channel_id: str,
-    thread_ts: str,
-) -> dict | None:
-    """
-    Find the parent post of a thread in Slack.
-
-    Args:
-        client (AsyncWebClient): The Slack Web API client.
-        channel_id (str): The ID of the channel with the thread.
-        thread_ts (str): The timestamp of the thread.
-
-    Returns:
-        dict | None: The parent post if found, None otherwise.
-    """
-    response = await client.conversations_history(
-        channel=channel_id,
-        latest=thread_ts,
-        limit=1,
-        inclusive=True,
-    )
-    posts: list[dict] = response.get("messages", [])
-    return posts[0] if posts else None
-
-
 async def gather_conversation(
     *,
     client: AsyncWebClient,
@@ -362,8 +291,8 @@ async def gather_conversation(
     """
     replies = apply_history_cut(
         await get_replies(
-            client=client,
-            payload=payload,
+            client,
+            payload,
             channel_id=channel_id,
             user_id=user_id,
         ),
@@ -436,58 +365,6 @@ def conversation_messages(
         prompt_caching_ttl=PROMPT_CACHING_TTL,
     )
     return messages
-
-
-async def get_replies(
-    *,
-    client: AsyncWebClient,
-    payload: dict,
-    channel_id: str,
-    user_id: str,
-) -> list[dict]:
-    """
-    Retrieves replies to be used as conversation history based on the context of the incoming Slack
-    post.
-
-    Args:
-        client (AsyncWebClient): The Slack AsyncWebClient instance.
-        payload (dict): The payload of the incoming Slack post.
-        channel_id (str): The ID of the channel where the post was made.
-        user_id (str): The ID of the user who made the post.
-
-    Returns:
-        list[dict]: A list of replies based on the post context.
-    """
-    thread_ts = payload.get("thread_ts")
-    if thread_ts is not None:
-        return await get_thread_replies(client, channel_id, thread_ts)
-    # A post outside a thread, in a channel or a DM, starts a new conversation
-    return [build_reply_from_post(payload, user_id)]
-
-
-async def get_thread_replies(
-    client: AsyncWebClient, channel_id: str, thread_ts: str
-) -> list[dict]:
-    """
-    Retrieves all replies to a Slack thread.
-
-    Args:
-        client (AsyncWebClient): The Slack AsyncWebClient instance.
-        channel_id (str): The ID of the channel containing the thread.
-        thread_ts (str): The timestamp of the parent post.
-
-    Returns:
-        list[dict]: A list of replies in the thread.
-    """
-    response = await client.conversations_replies(
-        channel=channel_id,
-        ts=thread_ts,
-        limit=1000,
-        # Where the conversation was last cut is recorded in the bot's
-        # replies' metadata (see `cobito.apply_history_cut`).
-        include_all_metadata=True,
-    )
-    return response.get("messages", [])
 
 
 async def fetch_file_blocks_for_selections(
