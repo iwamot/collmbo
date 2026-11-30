@@ -14,7 +14,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from app.slack_file_logic import Modality, parse_file_input_modalities
+from cobito import Modality, parse_file_input_modalities
 
 DEFAULT_SYSTEM_PROMPT_TEMPLATE = """
 You are a bot in a slack chat room. You might receive messages from multiple people.

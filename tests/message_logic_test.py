@@ -2,10 +2,16 @@ from copy import deepcopy
 from itertools import product
 
 import pytest
+from cobito import CONVERSE_FORMATS, FileToFetch, Modality, select_files
+from litellm.litellm_core_utils.prompt_templates.factory import (
+    BedrockImageProcessor,
+)
 
 from app.env import REDACT_EMAIL_PATTERN, REDACT_PHONE_PATTERN
 from app.message_logic import (
+    FileBlock,
     build_assistant_message,
+    build_file_block,
     build_reply_from_post,
     build_reply_messages,
     build_reply_text,
@@ -20,7 +26,6 @@ from app.message_logic import (
     pick_display_name,
     remove_bot_mention,
 )
-from app.slack_file_logic import FileBlock
 
 
 @pytest.mark.parametrize(
@@ -773,3 +778,99 @@ def test_a_file_several_replies_carry_goes_into_each_of_them():
     result = _messages(replies, {"F1": _IMAGE})
 
     assert [message["content"][-1] for message in result] == [_IMAGE.item] * 2
+
+
+def _file(
+    file_id: str, mimetype: str, name: str | None = None, size: int = 1024
+) -> dict:
+    return {
+        "id": file_id,
+        "mimetype": mimetype,
+        "url_private": f"https://files.slack.com/{file_id}",
+        "name": name if name is not None else f"{file_id}.bin",
+        "size": size,
+    }
+
+
+# --- build_file_block ---------------------------------------------------------
+
+
+def _selection(modality: Modality, fmt: str, name: str | None = None) -> FileToFetch:
+    return FileToFetch(
+        file_id="F1",
+        url="https://files.slack.com/F1",
+        modality=modality,
+        format=fmt,
+        name=name,
+    )
+
+
+def test_build_file_block_shapes_an_image():
+    assert build_file_block(
+        _selection("image", "png"), data_base64="AAAA"
+    ) == FileBlock(
+        modality="image",
+        item={"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+    )
+
+
+def test_build_file_block_shapes_a_video():
+    assert build_file_block(
+        _selection("video", "mp4", "clip.mp4"), data_base64="AAAA"
+    ) == FileBlock(
+        modality="video",
+        item={
+            "type": "file",
+            "file": {"filename": "clip.mp4", "file_data": "data:video/mp4;base64,AAAA"},
+        },
+    )
+
+
+def test_build_file_block_shapes_a_document_under_its_name():
+    assert build_file_block(
+        _selection("document", "pdf", "spec.pdf"), data_base64="AAAA"
+    ) == FileBlock(
+        modality="document",
+        item={
+            "type": "file",
+            "file": {
+                "filename": "spec.pdf",
+                "file_data": "data:application/pdf;base64,AAAA",
+            },
+        },
+    )
+
+
+def test_build_file_block_names_a_nameless_file():
+    block = build_file_block(_selection("document", "csv"), data_base64="AAAA")
+
+    assert block.item["file"]["filename"] == "unnamed"
+
+
+def test_every_selectable_format_reaches_bedrock_as_what_it_was_selected_as():
+    # LiteLLM turns each item into a Converse block; the block's kind and
+    # format must be the ones the file was selected as.
+    mime_types = {mime for _, mimes in CONVERSE_FORMATS.values() for mime in mimes}
+    selections = [
+        selection
+        for n, mime in enumerate(sorted(mime_types))
+        for selection in select_files(
+            [{"user": "U1", "files": [_file(f"F{n}", mime)]}],
+            bot_user_id=None,
+            bot_scopes=["files:read"],
+            allowed_modalities=("image", "document", "video"),
+        )
+    ]
+    assert len(selections) == len(mime_types)
+
+    for selection in selections:
+        item = build_file_block(selection, data_base64="AAAA").item
+        url = (
+            item["image_url"]["url"]
+            if item["type"] == "image_url"
+            else item["file"]["file_data"]
+        )
+
+        block = BedrockImageProcessor.process_image_sync(url)
+
+        assert block.get(selection.modality, {}).get("format") == selection.format

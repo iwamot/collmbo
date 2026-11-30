@@ -2,7 +2,6 @@
 This module contains logic for handling Slack events and interactions.
 """
 
-from slack_bolt.authorization.authorize_result import AuthorizeResult
 from slack_bolt.context.base_context import BaseContext
 from slack_bolt.request.payload_utils import is_event
 from slack_sdk.http_retry.builtin_async_handlers import AsyncRateLimitErrorRetryHandler
@@ -109,20 +108,3 @@ def determine_thread_ts_to_reply(payload: dict) -> str:
         str: The thread timestamp to reply to.
     """
     return payload.get("thread_ts") or payload["ts"]
-
-
-def has_read_files_scope(authorize_result: AuthorizeResult | None) -> bool:
-    """
-    Check if the bot has the "files:read" scope.
-
-    Args:
-        authorize_result (Optional[AuthorizeResult]): The authorization result.
-
-    Returns:
-        bool: True if the bot has the "files:read" scope, False otherwise.
-    """
-    return (
-        authorize_result is not None
-        and authorize_result.bot_scopes is not None
-        and "files:read" in authorize_result.bot_scopes
-    )
