@@ -18,7 +18,6 @@ from slack_bolt.app.async_app import AsyncApp
 from slack_bolt.context.ack.async_ack import AsyncAck
 
 from app.bolt_listeners import (
-    SHUTDOWN_TEXT,
     handle_app_home_opened,
     handle_cancel_mcp_oauth_action,
     handle_disable_mcp_oauth_action,
@@ -75,7 +74,7 @@ async def main() -> None:
     # Bolt runs the listeners as untracked tasks, so the replies in flight are
     # cancelled when the loop closes and never reach their own cleanup. Their
     # messages are closed here instead, while there is still a loop.
-    await close_open_streams(markdown_text=SHUTDOWN_TEXT)
+    await close_open_streams()
 
 
 def create_bolt_app(slack_bot_token: str) -> AsyncApp:
