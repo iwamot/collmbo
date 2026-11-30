@@ -3,17 +3,23 @@ import json
 from copy import deepcopy
 from itertools import product
 
-from cobito import FileToFetch, Modality
+from cobito import (
+    FileToFetch,
+    Modality,
+    compact_to_payload_budget,
+    file_payload_bytes,
+    reply_payload_bytes,
+)
 from litellm.litellm_core_utils.prompt_templates.factory import (
     BedrockImageProcessor,
 )
 
-from app.message_logic import FileBlock, build_file_block, build_reply_messages
-from app.payload_logic import (
-    MAX_PAYLOAD_BYTES,
-    compact_to_payload_budget,
-    file_payload_bytes,
-    reply_payload_bytes,
+from app.message_logic import (
+    FILE_BLOCK_OVERHEAD_BYTES,
+    FileBlock,
+    build_file_block,
+    build_reply_messages,
+    redaction,
 )
 
 
@@ -58,22 +64,14 @@ def _messages(
     )
 
 
+# The same, as cobito takes it.
+_REWRITE = redaction([("o", "[O]")], enabled=True)
+
+
 def _reply_bytes(reply: dict, display_names: dict[str, str] | None = None) -> int:
     return reply_payload_bytes(
-        reply, bot_user_id="UBOT", display_names=display_names or {}, **_TEXT_OPTIONS
+        reply, bot_user_id="UBOT", display_names=display_names or {}, rewrite=_REWRITE
     )
-
-
-def _compact(replies: list[dict], file_ids: list[str], budget: int):
-    kept_replies, kept_files = compact_to_payload_budget(
-        replies,
-        [_selection(f) for f in file_ids],
-        bot_user_id="UBOT",
-        display_names={},
-        max_payload_bytes=budget,
-        **_TEXT_OPTIONS,
-    )
-    return [r["text"] for r in kept_replies], [f.file_id for f in kept_files]
 
 
 # --- estimates ---------------------------------------------------------------
@@ -185,109 +183,12 @@ def test_a_file_is_estimated_at_what_its_block_adds_to_the_payload():
         for size in [*range(10), 3_000_000]:
             data = base64.b64encode(bytes(size)).decode("ascii")
             block = _converse_block(modality, file_format, data)
-            allowance.add(file_payload_bytes(size) - len(json.dumps(block)))
+            allowance.add(
+                file_payload_bytes(size, overhead_bytes=FILE_BLOCK_OVERHEAD_BYTES)
+                - len(json.dumps(block))
+            )
         assert len(allowance) == 1, (modality, allowance)
         assert min(allowance) >= len(", ")
-
-
-# --- compaction --------------------------------------------------------------
-
-
-def test_nothing_is_dropped_when_it_already_fits():
-    replies = [_reply("U0AAA", "old", [("F1", 10)]), _reply("U0AAA", "new")]
-
-    assert _compact(replies, ["F1"], MAX_PAYLOAD_BYTES) == (["old", "new"], ["F1"])
-
-
-def test_the_last_attachment_goes_before_any_message():
-    replies = [
-        _reply("U0AAA", "old", [("F1", 3_000_000), ("F2", 3_000_000)]),
-        _reply("U0AAA", "new"),
-    ]
-
-    # Room for one of the two files, and both texts. The one attached first
-    # is the one kept.
-    budget = file_payload_bytes(3_000_000) + 1_000
-
-    assert _compact(replies, ["F1", "F2"], budget) == (["old", "new"], ["F1"])
-
-
-def test_a_message_goes_only_once_its_own_attachments_are_gone():
-    replies = [
-        _reply("U0AAA", "old", [("F1", 3_000_000)]),
-        _reply("U0AAA", "mid", [("F2", 3_000_000)]),
-        _reply("U0AAA", "new"),
-    ]
-
-    # Room for one file and two texts: the oldest message gives up its file,
-    # and then, still one text too many, gives up itself.
-    budget = (
-        file_payload_bytes(3_000_000)
-        + _reply_bytes(replies[1])
-        + _reply_bytes(replies[2])
-    )
-
-    assert _compact(replies, ["F1", "F2"], budget) == (["mid", "new"], ["F2"])
-
-
-def test_an_older_message_is_emptied_before_a_newer_one_is_touched():
-    replies = [
-        _reply("U0AAA", "old", [("F1", 3_000_000)]),
-        _reply("U0AAA", "new", [("F2", 3_000_000)]),
-    ]
-
-    # Only the text fits, so both files go — the older one first.
-    budget = 1_000
-
-    kept_texts, kept_files = _compact(replies, ["F1", "F2"], budget)
-
-    assert kept_files == []
-    assert kept_texts == ["new"]
-
-
-def test_the_last_reply_survives_even_when_it_does_not_fit():
-    replies = [_reply("U0AAA", "the question", [("F1", 3_000_000)])]
-
-    kept_texts, kept_files = _compact(replies, ["F1"], 1)
-
-    assert kept_texts == ["the question"]
-    assert kept_files == []
-
-
-def test_both_files_of_the_oldest_message_go_before_the_message_does():
-    replies = [
-        _reply("U0AAA", "old", [("F1", 10), ("F2", 10)]),
-        _reply("U0AAA", "new"),
-    ]
-
-    # Only the newest text fits, so both of the older message's files go
-    # first, and the message itself follows.
-    budget = _reply_bytes(replies[1])
-
-    assert _compact(replies, ["F1", "F2"], budget) == (["new"], [])
-
-
-def test_a_reply_whose_files_key_is_not_a_list_has_nothing_to_give_up():
-    replies = [
-        {"user": "U0AAA", "text": "old", "files": "nonsense"},
-        _reply("U0AAA", "new"),
-    ]
-
-    # With no attachment to drop, the reply itself is what goes.
-    budget = _reply_bytes(replies[1])
-
-    assert _compact(replies, [], budget) == (["new"], [])
-
-
-def test_malformed_file_entries_do_not_break_the_walk():
-    replies = [
-        {"user": "U0AAA", "text": "old", "files": ["nope", {"size": 5}, {"id": "F1"}]},
-        _reply("U0AAA", "new"),
-    ]
-
-    budget = _reply_bytes(replies[1])
-
-    assert _compact(replies, ["F1"], budget) == (["new"], [])
 
 
 def _image_block(selection: FileToFetch, size: int) -> FileBlock:
@@ -332,8 +233,9 @@ def test_the_thread_that_survives_fits_and_is_cut_only_from_the_oldest_end():
                     selections,
                     bot_user_id="UBOT",
                     display_names={},
+                    file_overhead_bytes=FILE_BLOCK_OVERHEAD_BYTES,
+                    rewrite=_REWRITE,
                     max_payload_bytes=budget,
-                    **_TEXT_OPTIONS,
                 )
                 assert (replies, selections) == before
                 case = (shapes, budget)
@@ -377,11 +279,21 @@ def test_the_thread_that_survives_fits_and_is_cut_only_from_the_oldest_end():
                 # Nothing went that the budget had room for: putting back
                 # the last thing dropped would not have fitted.
                 estimate = sum(_reply_bytes(r) for r in kept_replies) + sum(
-                    file_payload_bytes(sizes_by_id[s.file_id]) for s in kept_files
+                    file_payload_bytes(
+                        sizes_by_id[s.file_id], overhead_bytes=FILE_BLOCK_OVERHEAD_BYTES
+                    )
+                    for s in kept_files
                 )
                 if len(selected_of_oldest) > len(kept_of_oldest):
                     restored = selected_of_oldest[len(kept_of_oldest)]
-                    assert estimate + file_payload_bytes(sizes_by_id[restored]) > budget
+                    assert (
+                        estimate
+                        + file_payload_bytes(
+                            sizes_by_id[restored],
+                            overhead_bytes=FILE_BLOCK_OVERHEAD_BYTES,
+                        )
+                        > budget
+                    )
                 elif len(kept_replies) < len(replies):
                     restored_reply = replies[len(replies) - len(kept_replies) - 1]
                     assert estimate + _reply_bytes(restored_reply) > budget, case
@@ -425,8 +337,9 @@ def test_a_file_several_replies_carry_is_counted_once_per_reply():
                     selections,
                     bot_user_id="UBOT",
                     display_names={},
+                    file_overhead_bytes=FILE_BLOCK_OVERHEAD_BYTES,
+                    rewrite=_REWRITE,
                     max_payload_bytes=budget,
-                    **_TEXT_OPTIONS,
                 )
                 assert (replies, selections) == before
                 case = (shapes, [s.file_id for s in selections], budget)
