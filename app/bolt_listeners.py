@@ -3,14 +3,16 @@ This module contains the logic for responding to new Slack posts.
 """
 
 import logging
-from collections.abc import AsyncIterator, Collection, Mapping
+from collections.abc import AsyncIterator, Mapping
 
 from cobito import (
     FileToFetch,
     RotatingChatStream,
     WaitingReaction,
     apply_history_cut,
+    collect_user_ids,
     drop_older_turns,
+    fetch_display_names,
     fetch_files,
     history_cut_metadata,
     note_after_reply,
@@ -18,7 +20,6 @@ from cobito import (
 )
 from litellm.exceptions import Timeout
 from slack_bolt.context.async_context import AsyncBoltContext
-from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 
 from app.bolt_logic import (
@@ -61,9 +62,7 @@ from app.message_logic import (
     build_reply_from_post,
     build_reply_messages,
     build_system_message,
-    collect_user_ids,
     maybe_set_cache_points,
-    pick_display_name,
 )
 from app.payload_logic import MAX_PAYLOAD_BYTES, compact_to_payload_budget
 from app.slack_reply_service import render_reply_to_slack
@@ -382,7 +381,7 @@ async def gather_conversation(
     # Names are read before the thread is trimmed, so what the budget counts
     # is the text the request will carry.
     display_names = await fetch_display_names(
-        client, collect_user_ids(replies, context.bot_user_id)
+        client, collect_user_ids(replies, bot_user_id=context.bot_user_id)
     )
     kept_replies, selections = compact_to_payload_budget(
         replies,
@@ -488,52 +487,6 @@ async def get_thread_replies(
         include_all_metadata=True,
     )
     return response.get("messages", [])
-
-
-# Display names by Slack ID, kept for the life of the process: a name changed
-# later is picked up on restart. Whether users.info can be read at all is
-# remembered too, so an install without users:read does not pay a failed
-# call per speaker on every reply.
-_display_names: dict[str, str] = {}
-_names_readable = True
-
-
-async def fetch_display_names(
-    client: AsyncWebClient, user_ids: Collection[str]
-) -> dict[str, str]:
-    """
-    Look up what a thread's people and apps are called.
-
-    A thread shows names, not IDs, so the conversation the model is given
-    says the same. Whoever cannot be looked up is left out, and their ID
-    travels as it was: a name is worth a call, never a failed reply.
-
-    Args:
-        client (AsyncWebClient): The Slack AsyncWebClient instance.
-        user_ids (Collection[str]): The Slack IDs the conversation mentions.
-
-    Returns:
-        dict[str, str]: Names by Slack ID, for those that have one.
-    """
-    global _names_readable
-    for user_id in [uid for uid in user_ids if uid not in _display_names]:
-        if not _names_readable:
-            break
-        try:
-            user = (await client.users_info(user=user_id))["user"]
-        except SlackApiError as error:
-            # Without users:read there is nothing to come back for; asking
-            # again every turn would only spend a round trip per speaker.
-            _names_readable = error.response.get("error") != "missing_scope"
-            logger.debug("Failed to look up %s", user_id, exc_info=True)
-            continue
-        except Exception:
-            logger.debug("Failed to look up %s", user_id, exc_info=True)
-            continue
-        name = pick_display_name(user)
-        if name is not None:
-            _display_names[user_id] = name
-    return {uid: _display_names[uid] for uid in user_ids if uid in _display_names}
 
 
 async def fetch_file_blocks_for_selections(
