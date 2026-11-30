@@ -6,8 +6,9 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from cobito import CONVERSE_FORMATS, FileToFetch, Modality
-from slack_as_markdown import message_as_markdown, mrkdwn_as_markdown
+import cobito
+from cobito import CONVERSE_FORMATS, FileToFetch, Modality, is_bot_reply
+from slack_as_markdown import mrkdwn_as_markdown
 
 # The MIME type a content item's data URL declares, where it is not the
 # format's own. LiteLLM's Bedrock conversion reads a base64 data URL's format
@@ -37,23 +38,6 @@ class FileBlock:
 
     modality: Modality
     item: dict
-
-
-def is_reply_from_bot(reply: dict, bot_user_id: str | None) -> bool:
-    """
-    Check if a reply was posted by this bot.
-
-    Replies with the `bot_message` subtype (incoming webhooks, classic bots) carry no `user` key,
-    only `username` and `bot_id`, so the key is read with `.get()`.
-
-    Args:
-        - reply (dict): The Slack reply.
-        - bot_user_id (Optional[str]): The bot's user ID.
-
-    Returns:
-        - bool: True if the reply is from this bot, False otherwise.
-    """
-    return reply.get("user") == bot_user_id
 
 
 def build_system_message(
@@ -142,20 +126,6 @@ def build_tool_message(*, tool_call_id: str, name: str, content: str) -> dict:
     }
 
 
-def remove_bot_mention(text: str, bot_user_id: str | None) -> str:
-    """
-    Remove the bot mention from the text.
-
-    Args:
-        - text (str): The input text containing the bot mention.
-        - bot_user_id (Optional[str]): The bot's user ID.
-
-    Returns:
-        - str: The text with the bot mention removed.
-    """
-    return re.sub(rf"<@{bot_user_id}>\s*", "", text) if bot_user_id else text
-
-
 def maybe_redact_string(
     *,
     input_string: str,
@@ -206,10 +176,6 @@ def build_reply_from_post(payload: dict, user_id: str) -> dict:
     }
 
 
-# A mention as Slack writes it, of a person or an app.
-_MENTION = re.compile(r"<@([UW][A-Z0-9]{2,})>")
-
-
 def build_reply_text(
     reply: dict,
     bot_user_id: str | None,
@@ -221,10 +187,10 @@ def build_reply_text(
     """
     Read a reply in the thread as the text the model receives.
 
-    The reply is read as the Markdown it shows, blocks and attachments
-    included, before the bot's own mention is removed and the redaction
-    patterns are applied, so that both reach everything the model reads.
-    Everyone in it is then named rather than mentioned (see `_named`).
+    The reply is read as cobito reads it (`cobito.build_reply_text`), with
+    the redaction patterns applied to its words and file names before its
+    speaker and names are put in, so that they reach everything the model
+    reads.
 
     Args:
         reply (dict): A message from the thread.
@@ -237,112 +203,20 @@ def build_reply_text(
         str: The reply's text, behind its sender's name unless the bot sent
             it.
     """
-    return _named(
-        _said(
-            reply,
-            bot_user_id,
-            redact_patterns=redact_patterns,
+
+    def redact(text: str) -> str:
+        return maybe_redact_string(
+            input_string=text,
+            patterns=redact_patterns,
             redaction_enabled=redaction_enabled,
-        ),
-        display_names,
+        )
+
+    return cobito.build_reply_text(
+        reply,
+        bot_user_id=bot_user_id,
+        display_names=display_names,
+        rewrite=redact,
     )
-
-
-def _said(
-    reply: dict,
-    bot_user_id: str | None,
-    *,
-    redact_patterns: list[tuple[str, str]],
-    redaction_enabled: bool,
-) -> str:
-    """
-    Say what a reply contributes, with its mentions still in Slack's form.
-
-    What `build_reply_text` reads before it names anyone, and what
-    `collect_user_ids` reads to know who there is to name. The bot's own
-    replies carry no speaker: they become the assistant's turns, and a
-    speaker there is something the model would copy into its next reply.
-    Everyone else's replies name the files they show, which the bot's own
-    never carry.
-
-    Args:
-        reply (dict): A message from the thread.
-        bot_user_id (str | None): The bot's user ID.
-        redact_patterns (list[tuple[str, str]]): (regex, replacement) pairs.
-        redaction_enabled (bool): Whether to apply the patterns.
-
-    Returns:
-        str: The reply's words, behind its speaker's mention unless the bot
-            sent it.
-    """
-    from_bot = is_reply_from_bot(reply, bot_user_id)
-    shown = message_as_markdown(reply)
-    if not from_bot:
-        shown = _with_file_names(reply, shown)
-    text = remove_bot_mention(shown, bot_user_id)
-    text = maybe_redact_string(
-        input_string=text,
-        patterns=redact_patterns,
-        redaction_enabled=redaction_enabled,
-    )
-    if from_bot:
-        return text
-    return build_slack_user_prefixed_text(reply, text)
-
-
-def _with_file_names(reply: dict, spoken: str) -> str:
-    """
-    Name the files a reply shows, under what it said.
-
-    A thread shows a file by name whether or not its bytes are anywhere
-    the model can read them, so the name travels either way: an image a
-    person sent reaches the model as the picture and nothing else, and a
-    file nobody downloaded — one an app uploaded, one of a kind Collmbo does
-    not take, one too large for the payload — would otherwise not reach it
-    at all.
-
-    Args:
-        reply (dict): A Slack reply.
-        spoken (str): What the reply says.
-
-    Returns:
-        str: The reply's words and the files it shows.
-    """
-    shown = "\n".join(_file_lines(reply))
-    return "\n\n".join(part for part in (spoken, shown) if part)
-
-
-def _file_lines(reply: dict) -> list[str]:
-    """
-    Name the files a reply shows, in the order it shows them.
-
-    A file is shown under its title, which is its file name unless someone
-    gave it one of its own; where the two differ, the thread shows the
-    title and the name is what the file downloads as, so both travel.
-
-    Args:
-        reply (dict): A Slack reply.
-
-    Returns:
-        list[str]: One line per file; a file Slack names in neither field
-            is left out.
-    """
-    files = reply.get("files")
-    if not isinstance(files, list):
-        return []
-    lines = []
-    for file in files:
-        if not isinstance(file, dict):
-            continue
-        name = file.get("name")
-        title = file.get("title")
-        name = name if isinstance(name, str) and name else ""
-        title = title if isinstance(title, str) and title else ""
-        if title and name and title != name:
-            lines.append(f"[file: {title} ({name})]")
-        elif title or name:
-            lines.append(f"[file: {title or name}]")
-    return lines
 
 
 def build_reply_messages(
@@ -380,9 +254,9 @@ def build_reply_messages(
         list[dict]: The messages, in chronological order.
     """
     start, end = 0, len(replies)
-    while end and is_reply_from_bot(replies[end - 1], bot_user_id):
+    while end and is_bot_reply(replies[end - 1], bot_user_id):
         end -= 1
-    while start < end and is_reply_from_bot(replies[start], bot_user_id):
+    while start < end and is_bot_reply(replies[start], bot_user_id):
         start += 1
     messages: list[dict] = []
     for reply in replies[start:end]:
@@ -393,7 +267,7 @@ def build_reply_messages(
             redaction_enabled=redaction_enabled,
             display_names=display_names,
         )
-        if is_reply_from_bot(reply, bot_user_id):
+        if is_bot_reply(reply, bot_user_id):
             messages.append(build_assistant_message(text))
             continue
         documents, media = _file_items_of(reply, file_blocks_by_id)
@@ -437,99 +311,6 @@ def _file_items_of(
         else:
             media.append(block.item)
     return documents, media
-
-
-def collect_user_ids(replies: list[dict], bot_user_id: str | None) -> set[str]:
-    """
-    Find the people and apps a thread mentions.
-
-    Args:
-        replies (list[dict]): Slack replies in chronological order.
-        bot_user_id (str | None): The bot's user ID.
-
-    Returns:
-        set[str]: The Slack IDs mentioned anywhere in them — every reply's
-            sender among them, since a reply is prefixed with its own.
-    """
-    found: set[str] = set()
-    for reply in replies:
-        said = _said(reply, bot_user_id, redact_patterns=[], redaction_enabled=False)
-        found.update(_MENTION.findall(said))
-    return found
-
-
-def _named(said: str, display_names: Mapping[str, str]) -> str:
-    """
-    Say who a reply names, in words rather than in Slack's mentions.
-
-    A Slack ID means nothing to a model, and a thread shows nobody by one:
-    it shows the names, and so should the conversation the model is given.
-    An ID that resolves to no name is still written as a name — the ID
-    itself — because of the second thing this does.
-
-    It takes the mention syntax off: `<@U0123>` copied out of the history
-    into a reply posts as a real mention and notifies somebody, where
-    `@iwamot` is only ever text.
-
-    Args:
-        said (str): What a reply says.
-        display_names (Mapping[str, str]): Names by Slack ID.
-
-    Returns:
-        str: The same, everyone in it named.
-    """
-    return _MENTION.sub(lambda match: f"@{display_names.get(match[1], match[1])}", said)
-
-
-def pick_display_name(user: object) -> str | None:
-    """
-    Pick a human-readable name from a users.info user object.
-
-    Args:
-        user (object): The `user` value of a users.info response.
-
-    Returns:
-        str | None: The profile display name, falling back to the profile
-            real name, then the top-level real name and username; None when
-            nothing usable is present.
-    """
-    if not isinstance(user, dict):
-        return None
-    profile = user.get("profile")
-    if isinstance(profile, dict):
-        for key in ("display_name", "real_name"):
-            name = profile.get(key)
-            if isinstance(name, str) and name:
-                return name
-    for key in ("real_name", "name"):
-        name = user.get(key)
-        if isinstance(name, str) and name:
-            return name
-    return None
-
-
-# What Slack calls a person or an app. Anything else standing where one
-# does is a name already — an incoming webhook posts under one.
-_SLACK_ID = re.compile(r"[UW][A-Z0-9]{2,}")
-
-
-def build_slack_user_prefixed_text(reply: dict, text: str) -> str:
-    """
-    Build a Slack user-prefixed text message.
-
-    Args:
-        reply (dict): The reply dictionary containing user information.
-        text (str): The text message to be prefixed.
-
-    Returns:
-        str: The text behind whoever sent it — an ID as the mention that
-            `_named` goes on to name, and anything else as the name it
-            already is.
-    """
-    speaker = reply.get("user", reply.get("username"))
-    if isinstance(speaker, str) and _SLACK_ID.fullmatch(speaker):
-        return f"<@{speaker}>: {text}"
-    return f"@{speaker}: {text}"
 
 
 def maybe_set_cache_points(

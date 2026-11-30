@@ -15,41 +15,12 @@ from app.message_logic import (
     build_reply_from_post,
     build_reply_messages,
     build_reply_text,
-    build_slack_user_prefixed_text,
     build_system_message,
     build_tool_message,
     build_user_message,
-    collect_user_ids,
-    is_reply_from_bot,
     maybe_redact_string,
     maybe_set_cache_points,
-    pick_display_name,
-    remove_bot_mention,
 )
-
-
-@pytest.mark.parametrize(
-    "reply,bot_user_id,expected",
-    [
-        ({"user": "U123", "text": "Hello"}, "U123", True),
-        ({"user": "U456", "text": "Hello"}, "U123", False),
-        # bot_message subtype (incoming webhook / classic bot): no "user" key
-        (
-            {
-                "subtype": "bot_message",
-                "username": "Deploy Bot",
-                "bot_id": "B123",
-                "text": "Hello",
-            },
-            "U123",
-            False,
-        ),
-    ],
-)
-def test_is_reply_from_bot(reply, bot_user_id, expected):
-    result = is_reply_from_bot(reply, bot_user_id)
-
-    assert result == expected
 
 
 def test_cache_points_change_only_the_last_blocks_of_the_last_two_user_turns():
@@ -247,21 +218,6 @@ def test_build_tool_message(tool_call_id, name, content, expected):
 
 
 @pytest.mark.parametrize(
-    "text, bot_user_id, expected",
-    [
-        ("<@U12345> hello", "U12345", "hello"),
-        ("<@U12345>hello", "U12345", "hello"),
-        ("<@U12345>    hello", "U12345", "hello"),
-        ("hello", "U12345", "hello"),
-        ("<@U67890> hello", "U12345", "<@U67890> hello"),
-        ("<@None> hello", None, "<@None> hello"),
-    ],
-)
-def test_remove_bot_mention(text, bot_user_id, expected):
-    assert remove_bot_mention(text, bot_user_id) == expected
-
-
-@pytest.mark.parametrize(
     "input_string, patterns, redaction_enabled, expected_output",
     [
         (
@@ -407,14 +363,15 @@ def test_a_post_forwarding_a_message_is_read_with_what_it_forwards():
         redaction_enabled=False,
         display_names={},
     ) == (
-        "@U123: list the headings\n\n## Plan\n\n"
+        "@U123: @UBOT list the headings\n\n## Plan\n\n"
         "https://example.slack.com/archives/C1/p1"
     )
 
 
-def test_build_reply_text_reads_the_blocks_then_removes_and_redacts():
+def test_build_reply_text_reads_the_blocks_then_redacts():
     # A representative message: the bot's mention, a heading and a list in
-    # the blocks, and an address that only the blocks hold in full.
+    # the blocks, and an address that only the blocks hold in full. The
+    # mention stays, named like anyone else's.
     reply = {
         "user": "U123",
         "text": "<@UBOT> Plan ...",
@@ -466,7 +423,7 @@ def test_build_reply_text_reads_the_blocks_then_removes_and_redacts():
             redaction_enabled=True,
             display_names={},
         )
-        == "@U123: see the plan\n## Plan\n- mail **[EMAIL]**"
+        == "@U123: @UBOT see the plan\n## Plan\n- mail **[EMAIL]**"
     )
     assert (
         build_reply_text(
@@ -476,184 +433,15 @@ def test_build_reply_text_reads_the_blocks_then_removes_and_redacts():
             redaction_enabled=False,
             display_names={},
         )
-        == "@U123: see the plan\n## Plan\n- mail **a@example.com**"
+        == "@U123: @UBOT see the plan\n## Plan\n- mail **a@example.com**"
     )
-
-
-@pytest.mark.parametrize(
-    "reply, text, expected",
-    [
-        ({"user": "U0123456"}, "hello", "<@U0123456>: hello"),
-        # Whoever is not an ID is a name already: an incoming webhook posts
-        # under one, and a message from nobody at all has none.
-        ({"username": "some-webhook"}, "hi", "@some-webhook: hi"),
-        ({}, "yo", "@None: yo"),
-    ],
-)
-def test_build_slack_user_prefixed_text(reply, text, expected):
-    result = build_slack_user_prefixed_text(reply, text)
-
-    assert result == expected
-
-
-# --- naming people ---------------------------------------------------------------
-# --- naming people ---------------------------------------------------------------
 
 
 def _reply(user: str, text: str) -> dict:
     return {"user": user, "text": text}
 
 
-def _text(reply: dict, display_names: dict[str, str]) -> str:
-    return build_reply_text(
-        reply,
-        "UBOT0",
-        redact_patterns=[],
-        redaction_enabled=False,
-        display_names=display_names,
-    )
-
-
-def test_a_person_and_whoever_they_mention_are_named():
-    reply = _reply("U0AAA1", "ask <@U0BBB2> and <@W0CCC3> about it")
-    names = {"U0AAA1": "iwamot", "U0BBB2": "alice", "W0CCC3": "bob"}
-
-    assert _text(reply, names) == "@iwamot: ask @alice and @bob about it"
-
-
-def test_an_id_without_a_name_is_written_as_a_name_not_a_mention():
-    assert _text(_reply("U0AAA1", "ping <@U0BBB2>"), {}) == "@U0AAA1: ping @U0BBB2"
-
-
-def test_the_bots_own_reply_carries_no_speaker():
-    # The model would copy a speaker on its own turns into its next reply.
-    assert _text(_reply("UBOT0", "Here you go, <@U0AAA1>."), {"U0AAA1": "iwamot"}) == (
-        "Here you go, @iwamot."
-    )
-
-
-def test_the_bots_mention_is_removed_rather_than_named():
-    assert (
-        _text(_reply("U0AAA1", "<@UBOT0> hello"), {"UBOT0": "Collmbo"})
-        == "@U0AAA1: hello"
-    )
-
-
-def test_text_that_only_looks_like_a_mention_is_left_alone():
-    for text in ("<@channel>", "<@u123>", "<@U0AAA1", "@U0AAA1", "<@U1>", "<#C123>"):
-        assert _text(_reply("U0FFF9", text), {}) == f"@U0FFF9: {text}", text
-
-
-def test_the_ids_to_look_up_are_every_speaker_and_mention_but_the_bot():
-    replies = [
-        _reply("U0AAA1", "<@UBOT0> hi, also <@U0BBB2>"),
-        _reply("UBOT0", "hello <@U0DDD3>"),
-        {"username": "deploy-webhook", "text": "deployed by <@W0EEE4>"},
-    ]
-
-    assert collect_user_ids(replies, "UBOT0") == {
-        "U0AAA1",
-        "U0BBB2",
-        "U0DDD3",
-        "W0EEE4",
-    }
-
-
-def test_display_name_prefers_the_profile():
-    user = {
-        "name": "iwamot",
-        "real_name": "Takashi Iwamoto",
-        "profile": {"display_name": "iwamot-display", "real_name": "Takashi Iwamoto"},
-    }
-
-    assert pick_display_name(user) == "iwamot-display"
-
-
-def test_display_name_falls_back_through_real_names():
-    assert (
-        pick_display_name({"profile": {"display_name": "", "real_name": "Takashi"}})
-        == "Takashi"
-    )
-    assert (
-        pick_display_name({"real_name": "Takashi", "profile": {"display_name": ""}})
-        == "Takashi"
-    )
-    assert pick_display_name({"name": "iwamot", "profile": "x"}) == "iwamot"
-
-
-def test_display_name_of_an_unreadable_user_is_none():
-    assert pick_display_name("not a dict") is None
-    assert pick_display_name({"name": "", "real_name": 42}) is None
-
-
-# --- naming files ----------------------------------------------------------------
-
-
-def test_a_file_another_app_uploaded_is_named():
-    # Bot attachments are never downloaded, so naming it is all the model
-    # can be told about it.
-    reply = {
-        "user": "U0CI",
-        "bot_id": "B_CI",
-        "files": [{"id": "F1", "name": "build.log"}],
-    }
-
-    assert _text(reply, {}) == "@U0CI: [file: build.log]"
-
-
-def test_a_file_a_person_attached_is_named_under_what_they_said():
-    reply = {"user": "U0AAA", "text": "look", "files": [{"id": "F1", "name": "a.png"}]}
-
-    assert _text(reply, {}) == "@U0AAA: look\n\n[file: a.png]"
-
-
-def test_a_file_given_a_title_of_its_own_shows_both():
-    # The thread shows the title; the name is what it downloads as.
-    reply = {
-        "user": "U0AAA",
-        "text": "look",
-        "files": [
-            {"id": "F1", "name": "sample.csv", "title": "Weekly report"},
-            {"id": "F2", "name": "plain.csv", "title": "plain.csv"},
-            {"id": "F3", "title": "Named by nothing else"},
-        ],
-    }
-
-    assert _text(reply, {}) == (
-        "@U0AAA: look\n\n"
-        "[file: Weekly report (sample.csv)]\n"
-        "[file: plain.csv]\n"
-        "[file: Named by nothing else]"
-    )
-
-
-def test_an_attachment_slack_names_in_neither_field_is_left_out():
-    reply = {
-        "user": "U0AAA",
-        "files": [{"id": "F1"}, "not a file", {"id": "F2", "name": "kept.png"}],
-    }
-
-    assert _text(reply, {}) == "@U0AAA: [file: kept.png]"
-
-
-def test_a_reply_whose_files_key_is_not_a_list_is_read_for_its_words_alone():
-    reply = {"user": "U0AAA", "text": "said something", "files": "no"}
-
-    assert _text(reply, {}) == "@U0AAA: said something"
-
-
-def test_a_mention_only_post_with_a_file_still_names_the_file():
-    reply = {"user": "U0AAA", "text": "<@UBOT0>", "files": [{"name": "a.png"}]}
-
-    assert _text(reply, {}) == "@U0AAA: [file: a.png]"
-
-
-def test_the_files_in_a_reply_mention_nobody():
-    replies = [
-        {"user": "U0AAA", "text": "look", "files": [{"id": "F1", "name": "a.png"}]}
-    ]
-
-    assert collect_user_ids(replies, "UBOT0") == {"U0AAA"}
+# --- redaction --------------------------------------------------------------------
 
 
 def test_file_names_are_redacted_with_the_rest():
