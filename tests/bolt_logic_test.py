@@ -6,11 +6,7 @@ from slack_sdk.http_retry.builtin_async_handlers import (
 
 from app.bolt_logic import (
     append_rate_limit_retry_handler,
-    determine_thread_ts_to_reply,
     extract_user_id_from_context,
-    is_post_from_bot,
-    is_post_in_dm,
-    is_post_mentioned,
     should_skip_event,
 )
 
@@ -91,73 +87,5 @@ def test_extract_user_id_from_context(actor_user_id, user_id, expected):
     context = BoltContext(actor_user_id=actor_user_id, user_id=user_id)
 
     result = extract_user_id_from_context(context)
-
-    assert result == expected
-
-
-@pytest.mark.parametrize(
-    "payload, expected",
-    [
-        ({"bot_id": "B123456"}, True),
-        ({"bot_id": ""}, True),
-        ({"bot_id": None}, False),
-        ({}, False),
-    ],
-)
-def test_is_post_from_bot(payload, expected):
-    result = is_post_from_bot(payload)
-
-    assert result == expected
-
-
-@pytest.mark.parametrize(
-    "payload, expected",
-    [
-        ({"channel_type": "im"}, True),
-        ({"channel_type": "channel"}, False),
-        ({"channel_type": None}, False),
-        ({}, False),
-    ],
-)
-def test_is_post_in_dm(payload, expected):
-    result = is_post_in_dm(payload)
-
-    assert result == expected
-
-
-@pytest.mark.parametrize(
-    "bot_user_id, post, expected",
-    [
-        ("U12345", {"text": "Hello <@U12345>"}, True),
-        ("U12345", {"text": "No mention here"}, False),
-        ("U12345", {"text": ""}, False),
-        ("U12345", {}, False),
-        ("U12345", None, False),
-        (None, {"text": "Hello <@U12345>"}, False),
-    ],
-)
-def test_is_post_mentioned(bot_user_id, post, expected):
-    result = is_post_mentioned(bot_user_id, post)
-
-    assert result == expected
-
-
-@pytest.mark.parametrize(
-    "payload, expected",
-    [
-        (
-            {"thread_ts": "123.456", "ts": "999.999", "channel_type": "channel"},
-            "123.456",
-        ),
-        ({"ts": "789.789", "channel_type": "channel"}, "789.789"),
-        (
-            {"thread_ts": "123.456", "ts": "999.999", "channel_type": "im"},
-            "123.456",
-        ),
-        ({"ts": "789.789", "channel_type": "im"}, "789.789"),
-    ],
-)
-def test_determine_thread_ts_to_reply(payload, expected):
-    result = determine_thread_ts_to_reply(payload)
 
     assert result == expected

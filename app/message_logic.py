@@ -162,31 +162,6 @@ def maybe_redact_string(
     return output_string
 
 
-def build_reply_from_post(payload: dict, user_id: str) -> dict:
-    """
-    Take a post that mentioned the bot outside a thread as a reply to read.
-
-    The blocks and attachments travel with the text: they hold what the post
-    shows, a forwarded message included, where the text is only Slack's
-    summary of it.
-
-    Args:
-        payload (dict): The event payload of the post.
-        user_id (str): The ID of the user who made the post.
-
-    Returns:
-        dict: The post in the shape of a reply from the thread.
-    """
-    return {
-        "text": payload["text"],
-        "blocks": payload.get("blocks"),
-        "attachments": payload.get("attachments"),
-        "user": user_id,
-        "bot_id": payload.get("bot_id"),
-        "files": payload.get("files"),
-    }
-
-
 def build_reply_text(
     reply: dict,
     bot_user_id: str | None,

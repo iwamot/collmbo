@@ -2,7 +2,13 @@ from copy import deepcopy
 from itertools import product
 
 import pytest
-from cobito import CONVERSE_FORMATS, FileToFetch, Modality, select_files
+from cobito import (
+    CONVERSE_FORMATS,
+    FileToFetch,
+    Modality,
+    build_reply_from_post,
+    select_files,
+)
 from litellm.litellm_core_utils.prompt_templates.factory import (
     BedrockImageProcessor,
 )
@@ -12,7 +18,6 @@ from app.message_logic import (
     FileBlock,
     build_assistant_message,
     build_file_block,
-    build_reply_from_post,
     build_reply_messages,
     build_reply_text,
     build_system_message,
