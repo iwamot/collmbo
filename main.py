@@ -12,6 +12,7 @@ import re
 import signal
 import warnings
 
+from cobito import close_open_streams
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from slack_bolt.app.async_app import AsyncApp
 from slack_bolt.context.ack.async_ack import AsyncAck
@@ -29,7 +30,6 @@ from app.bolt_middlewares import before_authorize
 from app.env import ENV, require_env
 from app.mcp.agentcore_service import shutdown_all_oauth_pollers
 from app.mcp.shared_tools_service import start_shared_mcp_tools_refresh_loop
-from app.slack_stream_service import close_open_streams
 
 logger = logging.getLogger(__name__)
 

@@ -4,6 +4,7 @@ This module contains logic related to LiteLLM.
 
 from dataclasses import dataclass
 
+from cobito import ToolUse
 from litellm.types.utils import ModelResponse
 
 
@@ -41,14 +42,6 @@ class TextDelta:
     """A piece of reply text the model streamed."""
 
     text: str
-
-
-@dataclass(frozen=True)
-class ToolUse:
-    """A tool the model is calling, for a "using tool" indicator."""
-
-    name: str | None
-    tool_use_id: str | None
 
 
 @dataclass(frozen=True)

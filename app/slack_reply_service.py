@@ -10,9 +10,9 @@ message continues in the next (see `RotatingChatStream`).
 
 from collections.abc import AsyncIterator
 
-from app.litellm_logic import ReplyEvent, TextDelta, ToolResult, ToolUse
-from app.message_logic import tool_chunks
-from app.slack_stream_service import RotatingChatStream
+from cobito import RotatingChatStream, ToolUse, tool_chunks
+
+from app.litellm_logic import ReplyEvent, TextDelta, ToolResult
 
 
 async def render_reply_to_slack(

@@ -9,10 +9,11 @@ from collections.abc import AsyncIterator
 from importlib import import_module
 from types import ModuleType
 
+from cobito import ToolUse
 from litellm.types.utils import ChatCompletionMessageToolCall, Message
 
 from app.env import TOOLS_MODULE_NAME
-from app.litellm_logic import ToolResult, ToolUse
+from app.litellm_logic import ToolResult
 from app.mcp.config_logic import build_bearer_headers
 from app.mcp.config_service import get_bearer_servers, get_no_auth_servers
 from app.mcp.oauth_tools_logic import parse_mcp_tool_name
