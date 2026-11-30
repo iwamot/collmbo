@@ -5,6 +5,14 @@ This module contains the logic for responding to new Slack posts.
 import logging
 from collections.abc import AsyncIterator, Collection, Mapping
 
+from cobito import (
+    RotatingChatStream,
+    WaitingReaction,
+    apply_history_cut,
+    drop_older_turns,
+    history_cut_metadata,
+    note_after_reply,
+)
 from litellm.exceptions import Timeout
 from slack_bolt.context.async_context import AsyncBoltContext
 from slack_sdk.errors import SlackApiError
@@ -53,20 +61,15 @@ from app.message_logic import (
     pick_display_name,
 )
 from app.payload_logic import MAX_PAYLOAD_BYTES, compact_to_payload_budget
-from app.resend_logic import (
-    apply_history_cut,
-    drop_older_turns,
-    history_cut_metadata,
-)
 from app.slack_file_logic import FileBlock, FileToFetch, select_files_for_replies
 from app.slack_file_service import fetch_file_blocks
-from app.slack_reaction_service import WaitingReaction
 from app.slack_reply_service import render_reply_to_slack
-from app.slack_stream_logic import note_after_reply
-from app.slack_stream_service import RotatingChatStream
 from app.tools_logic import UserFacingError
 
 logger = logging.getLogger(__name__)
+
+# The message metadata event Collmbo records where a conversation was cut.
+HISTORY_EVENT_TYPE = "collmbo_history"
 
 # The texts the thread gets when a reply fails. They are fixed rather than
 # the error itself, which can carry internals; the cause goes to the log.
@@ -151,7 +154,7 @@ async def respond_to_new_post(
         # The agent part is treated as if it ran elsewhere, as Welt treats
         # its agent: a failure before anything of the reply streamed is
         # resent, once as it was, then without the oldest turns (see
-        # `resend_logic`). One after it started is not, since tools may
+        # `cobito.drop_older_turns`). One after it started is not, since tools may
         # already have run, and neither is the model going quiet past its
         # timeout, which no overflow causes.
         sent = replies
@@ -176,7 +179,11 @@ async def respond_to_new_post(
                     streamer=streamer,
                     events=events,
                     metadata=(
-                        history_cut_metadata(sent[0]["ts"]) if dropping_tries else None
+                        history_cut_metadata(
+                            sent[0]["ts"], event_type=HISTORY_EVENT_TYPE
+                        )
+                        if dropping_tries
+                        else None
                     ),
                 )
                 break
@@ -334,8 +341,8 @@ async def gather_conversation(
     Read what the conversation is made of: the replies, their files, the names.
 
     The thread is read from where the conversation was last cut (see
-    `resend_logic`), its eligible files are kept within the payload budget,
-    and only the files that survive it are downloaded.
+    `cobito.apply_history_cut`), its eligible files are kept within the
+    payload budget, and only the files that survive it are downloaded.
 
     Args:
         client (AsyncWebClient): The Slack AsyncWebClient instance.
@@ -357,6 +364,7 @@ async def gather_conversation(
             user_id=user_id,
         ),
         bot_user_id=context.bot_user_id,
+        event_type=HISTORY_EVENT_TYPE,
     )
     selections = select_files_for_replies(
         context, replies, allowed_modalities=FILE_INPUT_MODALITIES
@@ -466,7 +474,7 @@ async def get_thread_replies(
         ts=thread_ts,
         limit=1000,
         # Where the conversation was last cut is recorded in the bot's
-        # replies' metadata (see `resend_logic`).
+        # replies' metadata (see `cobito.apply_history_cut`).
         include_all_metadata=True,
     )
     return response.get("messages", [])
