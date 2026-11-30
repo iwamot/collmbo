@@ -3,7 +3,7 @@ This module contains functions to handle message logic.
 """
 
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 import cobito
@@ -30,6 +30,17 @@ _MODALITY_BY_NAME: dict[str, Modality] = {
     "document": "document",
     "video": "video",
 }
+
+
+# What the JSON around one file's content item adds to the request, at most,
+# for `cobito.compact_to_payload_budget`. LiteLLM sends
+# Bedrock a file as a Converse block rather than the item Collmbo builds, and
+# names a document after its content rather than its file name, so the
+# largest is an xlsx document block at 110 bytes; an image block is 54. The
+# item Collmbo builds is what other providers receive, and runs longer — a
+# docx item is 150 bytes before its file name — but their request ceilings
+# are not this budget's to keep.
+FILE_BLOCK_OVERHEAD_BYTES = 128
 
 
 @dataclass(frozen=True)
@@ -203,20 +214,35 @@ def build_reply_text(
         str: The reply's text, behind its sender's name unless the bot sent
             it.
     """
-
-    def redact(text: str) -> str:
-        return maybe_redact_string(
-            input_string=text,
-            patterns=redact_patterns,
-            redaction_enabled=redaction_enabled,
-        )
-
     return cobito.build_reply_text(
         reply,
         bot_user_id=bot_user_id,
         display_names=display_names,
-        rewrite=redact,
+        rewrite=redaction(redact_patterns, enabled=redaction_enabled),
     )
+
+
+def redaction(
+    patterns: list[tuple[str, str]], *, enabled: bool
+) -> Callable[[str], str]:
+    """
+    Make the function that masks a reply's words, for cobito's `rewrite`.
+
+    Args:
+        patterns (list[tuple[str, str]]): (regex, replacement) pairs.
+        enabled (bool): Whether to apply the patterns.
+
+    Returns:
+        Callable[[str], str]: The text with the patterns applied, or as it
+            came when redaction is off.
+    """
+
+    def redact(text: str) -> str:
+        return maybe_redact_string(
+            input_string=text, patterns=patterns, redaction_enabled=enabled
+        )
+
+    return redact
 
 
 def build_reply_messages(

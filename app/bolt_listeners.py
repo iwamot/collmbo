@@ -11,6 +11,7 @@ from cobito import (
     WaitingReaction,
     apply_history_cut,
     collect_user_ids,
+    compact_to_payload_budget,
     drop_older_turns,
     fetch_display_names,
     fetch_files,
@@ -57,14 +58,15 @@ from app.mcp.oauth_control_service import (
 )
 from app.mcp.oauth_tools_service import expire_old_oauth_sessions
 from app.message_logic import (
+    FILE_BLOCK_OVERHEAD_BYTES,
     FileBlock,
     build_file_block,
     build_reply_from_post,
     build_reply_messages,
     build_system_message,
     maybe_set_cache_points,
+    redaction,
 )
-from app.payload_logic import MAX_PAYLOAD_BYTES, compact_to_payload_budget
 from app.slack_reply_service import render_reply_to_slack
 from app.tools_logic import UserFacingError
 
@@ -387,10 +389,9 @@ async def gather_conversation(
         replies,
         selections,
         bot_user_id=context.bot_user_id,
-        redact_patterns=REDACT_PATTERNS,
-        redaction_enabled=REDACTION_ENABLED,
         display_names=display_names,
-        max_payload_bytes=MAX_PAYLOAD_BYTES,
+        file_overhead_bytes=FILE_BLOCK_OVERHEAD_BYTES,
+        rewrite=redaction(REDACT_PATTERNS, enabled=REDACTION_ENABLED),
     )
     file_blocks = await fetch_file_blocks_for_selections(context, selections)
     return kept_replies, file_blocks, display_names
