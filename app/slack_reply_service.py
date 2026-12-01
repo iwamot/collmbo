@@ -10,9 +10,7 @@ message continues in the next (see `RotatingChatStream`).
 
 from collections.abc import AsyncIterator
 
-from cobito import RotatingChatStream, ToolUse, tool_chunks
-
-from app.litellm_logic import ReplyEvent, TextDelta, ToolResult
+from cobito import ReplyEvent, ReplyRenderer, RotatingChatStream
 
 
 async def render_reply_to_slack(
@@ -35,25 +33,7 @@ async def render_reply_to_slack(
     Returns:
         None
     """
-    active_tool: ToolUse | None = None
+    renderer = ReplyRenderer(streamer)
     async for event in events:
-        match event:
-            case ToolUse():
-                chunks = tool_chunks(completed=active_tool, started=event)
-                active_tool = event
-                await streamer.append(chunks=chunks)
-            case ToolResult(tool_use_id=tool_use_id, error=error):
-                if active_tool is not None and tool_use_id == active_tool.tool_use_id:
-                    await streamer.append(
-                        chunks=tool_chunks(completed=active_tool, error=error)
-                    )
-                    active_tool = None
-            case TextDelta(text=text):
-                if active_tool is not None:
-                    await streamer.append(chunks=tool_chunks(completed=active_tool))
-                    active_tool = None
-                await streamer.append(markdown_text=text)
-    await streamer.stop(
-        chunks=tool_chunks(completed=active_tool) if active_tool else None,
-        metadata=metadata,
-    )
+        await renderer.handle(event)
+    await renderer.finish(metadata=metadata)

@@ -2,9 +2,6 @@
 This module contains logic related to LiteLLM.
 """
 
-from dataclasses import dataclass
-
-from cobito import ToolUse
 from litellm.types.utils import ModelResponse
 
 
@@ -35,23 +32,3 @@ def is_final_chunk(chunk: ModelResponse) -> bool:
         bool: True if the chunk is the final chunk, False otherwise.
     """
     return chunk.choices[0].get("finish_reason") is not None
-
-
-@dataclass(frozen=True)
-class TextDelta:
-    """A piece of reply text the model streamed."""
-
-    text: str
-
-
-@dataclass(frozen=True)
-class ToolResult:
-    """A tool call that finished, or was rejected (`error`), for closing its indicator."""
-
-    tool_use_id: str | None
-    error: bool
-
-
-# What the reply loop hands to whatever shows the reply: text as it streams,
-# and each tool call as it starts and ends.
-ReplyEvent = TextDelta | ToolUse | ToolResult

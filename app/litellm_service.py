@@ -9,6 +9,7 @@ from importlib import import_module
 from typing import cast
 
 import litellm
+from cobito import ReplyEvent, TextDelta
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.types.utils import Choices, Message, ModelResponse
 
@@ -20,12 +21,7 @@ from app.env import (
     LLM_TEMPERATURE,
     LLM_TIMEOUT_SECONDS,
 )
-from app.litellm_logic import (
-    ReplyEvent,
-    TextDelta,
-    extract_delta_content,
-    is_final_chunk,
-)
+from app.litellm_logic import extract_delta_content, is_final_chunk
 from app.message_logic import build_assistant_message
 from app.tools_logic import (
     AbandonReply,
