@@ -18,7 +18,7 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-${{ github.job }}-${{ github.ref }}
       cancel-in-progress: false
-    uses: iwamot/workflows/.github/workflows/release-ghcr.yml@94936224de317d79b78fbbc8730581177decaa46 # v8.24.0
+    uses: iwamot/workflows/.github/workflows/release-ghcr.yml@6f0af0940eb5b4935f4a867eeece8286fbd02ac5 # v8.24.1
     with:
       tag: ${{ inputs.tag || '' }}
       allowed_endpoints: 'pypi.org:443'
