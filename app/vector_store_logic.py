@@ -42,7 +42,7 @@ def build_vector_store_tool(description: str) -> dict:
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "The search query.",
+                        "description": "What to look up, as a short question or phrase.",
                     },
                 },
                 "required": ["query"],

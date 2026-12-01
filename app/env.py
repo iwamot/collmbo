@@ -17,9 +17,11 @@ from dataclasses import dataclass
 from cobito import Modality, parse_file_input_modalities
 
 DEFAULT_SYSTEM_PROMPT_TEMPLATE = """
-You are a bot in a slack chat room. You might receive messages from multiple people.
-Format bold text *like this*, italic text _like this_ and strikethrough text ~like this~.
-Each message from a person has the author's name prepended, like `@name: ` followed by the message text.
+You are an assistant taking part in a Slack thread, where several people may write.
+
+Each person's message in the conversation starts with their name, like "@name: ", so that you can tell who said what. Your own replies are already posted under your name, so begin each reply with its content.
+
+Your replies are shown in Slack as Markdown, so headings, lists, tables, and code blocks all display as written.
 """
 
 DEFAULT_VECTOR_STORE_TOOL_DESCRIPTION = (
