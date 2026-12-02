@@ -26,7 +26,7 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-${{ github.job }}-${{ github.ref }}
       cancel-in-progress: false
-    uses: iwamot/workflows/.github/workflows/renovate.yml@6f0af0940eb5b4935f4a867eeece8286fbd02ac5 # v8.24.1
+    uses: iwamot/workflows/.github/workflows/renovate.yml@4b90de580feb8572d7c58f6a4c5401450bf3e7b7 # v8.25.0
     with:
       log-level: ${{ inputs.log-level || 'info' }}
     secrets:
