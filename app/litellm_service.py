@@ -44,7 +44,7 @@ if LITELLM_CALLBACK_MODULE_NAME is not None:
 async def call_litellm_completion(
     *,
     messages: list[dict],
-    user: str,
+    user: str | None,
     max_tokens: int = 1024,
     temperature: float = 0,
     stream: bool = False,
@@ -55,7 +55,8 @@ async def call_litellm_completion(
 
     Args:
         messages (list[dict]): The list of messages to send to the API.
-        user (str): The user ID of the person making the request.
+        user (str | None): The user ID of the person making the request;
+            None for a request from outside Slack.
         max_tokens (int): The maximum number of tokens to generate.
         temperature (float): The temperature for sampling.
         stream (bool): Whether to stream the response.
@@ -98,7 +99,7 @@ async def start_litellm_stream(
     *,
     temperature: float,
     messages: list[dict],
-    user: str,
+    user: str | None,
     tools: list[dict],
 ) -> CustomStreamWrapper:
     """
@@ -107,7 +108,8 @@ async def start_litellm_stream(
     Args:
         temperature (float): The temperature for sampling.
         messages (list[dict]): The list of messages to send to the API.
-        user (str): The user ID of the person making the request.
+        user (str | None): The user ID of the person making the request;
+            None for a request from outside Slack.
         tools (list[dict]): The tools to offer to the model.
 
     Returns:
@@ -129,7 +131,7 @@ async def start_litellm_stream(
 async def stream_reply_events(
     *,
     channel: str,
-    user_id: str,
+    user_id: str | None,
     messages: list[dict],
 ) -> AsyncIterator[ReplyEvent]:
     """
@@ -142,7 +144,8 @@ async def stream_reply_events(
 
     Args:
         channel (str): The Slack channel ID.
-        user_id (str): The user ID of the person who initiated the conversation.
+        user_id (str | None): The user ID of the person who initiated the
+            conversation; None for a request from outside Slack.
         messages (list[dict]): The conversation so far.
 
     Yields:

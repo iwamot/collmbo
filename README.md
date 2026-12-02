@@ -103,6 +103,7 @@ Collmbo does not serve endpoints and can run in any environment with internet ac
 - **[Redaction](docs/features/redaction.md)** - Masks sensitive information before sending requests.
 - **[File Input](docs/features/file-input.md)** - Enables AI models to analyze uploaded images, documents, and videos.
 - **[Prompt Caching](docs/features/prompt-caching.md)** - May help reduce costs by reusing context (Anthropic Claude, Amazon Bedrock).
+- **[Requests from Outside Slack](docs/features/requests-from-outside-slack.md)** - Answers requests sent through an Amazon SQS queue, such as from a scheduled job.
 
 ## Configuration
 

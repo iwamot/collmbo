@@ -6,18 +6,22 @@ and runs the Socket Mode handler on an asyncio event loop.
 """
 
 import asyncio
+import contextlib
 import logging
 import os
 import re
 import signal
 import warnings
 
-from cobito import close_open_streams
+import boto3
+from cobito import QueuedRequest, close_open_streams, poll_queue
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from slack_bolt.app.async_app import AsyncApp
 from slack_bolt.context.ack.async_ack import AsyncAck
+from slack_sdk.web.async_client import AsyncWebClient
 
 from app.bolt_listeners import (
+    answer_queued_request,
     handle_app_home_opened,
     handle_cancel_mcp_oauth_action,
     handle_disable_mcp_oauth_action,
@@ -29,6 +33,7 @@ from app.bolt_middlewares import before_authorize
 from app.env import ENV, require_env
 from app.mcp.agentcore_service import shutdown_all_oauth_pollers
 from app.mcp.shared_tools_service import start_shared_mcp_tools_refresh_loop
+from app.queue_logic import queue_region, scopes_from_header
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +69,12 @@ async def main() -> None:
 
     slack_handler = AsyncSocketModeHandler(app, slack_app_token)
     await slack_handler.connect_async()
+    polling = await start_polling(app.client, slack_bot_token, ENV.sqs_queue_url)
     await wait_for_shutdown_signal()
+    if polling is not None:
+        polling.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await polling
     shutdown_all_oauth_pollers()
     refresh.cancel()
     try:
@@ -75,6 +85,48 @@ async def main() -> None:
     # cancelled when the loop closes and never reach their own cleanup. Their
     # messages are closed here instead, while there is still a loop.
     await close_open_streams()
+
+
+async def start_polling(
+    client: AsyncWebClient, slack_bot_token: str, queue_url: str | None
+) -> asyncio.Task[None] | None:
+    """
+    Start answering the requests that arrive on SQS_QUEUE_URL's queue.
+
+    Nothing starts when the queue is not set. The workspace, Collmbo's own
+    user ID and the bot token's scopes are read once here: a queued request
+    comes with none of the context a Slack event carries.
+
+    Args:
+        client (AsyncWebClient): The Slack AsyncWebClient instance.
+        slack_bot_token (str): The bot token, for downloading files.
+        queue_url (str | None): The queue's URL, if one is set.
+
+    Returns:
+        asyncio.Task[None] | None: The polling, to cancel on shutdown; None
+            when there is no queue.
+    """
+    if not queue_url:
+        return None
+    sqs = boto3.client("sqs", region_name=queue_region(queue_url))
+    identity = await client.auth_test()
+    team_id = identity["team_id"]
+    bot_user_id = identity["user_id"]
+    bot_scopes = scopes_from_header(identity.headers.get("x-oauth-scopes", ""))
+
+    async def answer(request: QueuedRequest, thread_ts: str) -> None:
+        await answer_queued_request(
+            client=client,
+            request=request,
+            thread_ts=thread_ts,
+            team_id=team_id,
+            bot_user_id=bot_user_id,
+            bot_token=slack_bot_token,
+            bot_scopes=bot_scopes,
+        )
+
+    logger.info("Answering the requests on %s", queue_url)
+    return asyncio.create_task(poll_queue(sqs, queue_url, client, answer))
 
 
 def create_bolt_app(slack_bot_token: str) -> AsyncApp:
