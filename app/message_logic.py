@@ -232,10 +232,12 @@ def build_reply_messages(
     """
     Turn the thread's replies into the conversation the model is given.
 
-    The bot's replies at either end are dropped: trailing ones (a loading
-    reply among them) answer nothing yet, and leading ones, which a cut can
-    leave at the start, would open the conversation on an assistant message,
-    which some models (Nova) refuse. The bot's
+    The bot's trailing replies (a loading reply among them) are dropped: they
+    answer nothing yet, and a conversation that ends on an assistant message
+    is refused by models that take no assistant prefill, Claude Sonnet 4.6
+    among them. Leading ones are kept, since the replies after them answer
+    them; a model that refuses a conversation opening on an assistant
+    message (Nova) gets one when the resend drops the oldest reply. The bot's
     own replies become assistant messages, and everyone else's become user
     messages carrying the reply's text and the files downloaded for it:
     documents ahead of the text, because Bedrock Converse refuses a cache
@@ -254,13 +256,11 @@ def build_reply_messages(
     Returns:
         list[dict]: The messages, in chronological order.
     """
-    start, end = 0, len(replies)
+    end = len(replies)
     while end and is_bot_reply(replies[end - 1], bot_user_id):
         end -= 1
-    while start < end and is_bot_reply(replies[start], bot_user_id):
-        start += 1
     messages: list[dict] = []
-    for reply in replies[start:end]:
+    for reply in replies[:end]:
         text = build_reply_text(
             reply,
             bot_user_id,
