@@ -13,4 +13,4 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-${{ github.job }}-${{ github.event.pull_request.number }}
       cancel-in-progress: true
-    uses: iwamot/workflows/.github/workflows/auto-label.yml@6f0af0940eb5b4935f4a867eeece8286fbd02ac5 # v8.24.1
+    uses: iwamot/workflows/.github/workflows/auto-label.yml@4b90de580feb8572d7c58f6a4c5401450bf3e7b7 # v8.25.0
