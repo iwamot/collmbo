@@ -49,7 +49,7 @@ The message body is a JSON object:
 | `title` | no | A heading for the opening post. |
 | `thread_ts` | no | The thread to answer in. Without one, the answer starts a thread of its own at the top of the channel. |
 
-The opening post is the title in bold, or the text as it came when there is no title. It stays in the thread, so later turns read what Collmbo was asked. Slack takes about 12,000 characters in one post, so give a longer text a title. The text itself goes to the model whole, and only this once: it is not posted.
+The opening post is the title in bold, or the text as it came when there is no title, and it stays in the thread as one of Collmbo's own turns. Slack takes about 12,000 characters in one post, so give a longer text a title. The text itself goes to the model whole, and only this once: it is not posted, so later turns in the thread read the opening post alone, which is just the title when there is one.
 
 To send one with the AWS CLI:
 
