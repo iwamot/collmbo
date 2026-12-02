@@ -10,7 +10,7 @@ dependencies = [
     "slack-bolt==1.30.0",
     "slack-sdk==3.48.0",
     "litellm==1.111.1",
-    "bedrock-agentcore==1.28.0",
+    "bedrock-agentcore==1.29.0",
     "cobito==0.9.0",
     "slack-as-markdown==0.1.0",
     "mcp==2.3.0",
