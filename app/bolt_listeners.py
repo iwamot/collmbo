@@ -181,7 +181,6 @@ async def respond_to_new_post(
         await send_with_resend(
             replies,
             send,
-            bot_user_id=context.bot_user_id,
             event_type=HISTORY_EVENT_TYPE,
             resendable=lambda error: not isinstance(error, (Timeout, TimeoutError)),
         )

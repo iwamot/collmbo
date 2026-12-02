@@ -502,9 +502,9 @@ def test_the_bots_replies_are_the_assistants_and_trailing_ones_are_dropped():
     assert replies == before
 
 
-def test_the_bots_replies_at_the_start_are_dropped_too():
-    # A cut can leave the conversation opening on the bot's reply, and some
-    # models refuse a conversation that starts with the assistant.
+def test_the_bots_replies_at_the_start_are_kept():
+    # What is left after the oldest replies are dropped can open on the bot's
+    # own replies, which the replies after them answer.
     replies = [
         _reply("UBOT0", "earlier answer"),
         _reply("UBOT0", "and more"),
@@ -512,8 +512,11 @@ def test_the_bots_replies_at_the_start_are_dropped_too():
     ]
 
     assert _messages(replies) == [
+        {"role": "assistant", "content": "earlier answer"},
+        {"role": "assistant", "content": "and more"},
         {"role": "user", "content": [{"type": "text", "text": "@iwamot: next"}]},
     ]
+    # A thread of only the bot's replies still sends nothing: they are trailing.
     assert _messages([_reply("UBOT0", "only the bot")]) == []
 
 
