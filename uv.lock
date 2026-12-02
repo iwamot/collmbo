@@ -386,16 +386,16 @@ wheels = [
 
 [[package]]
 name = "cobito"
-version = "0.11.0"
+version = "0.14.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
     { name = "slack-as-markdown" },
     { name = "slack-sdk" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d4/a9/09c2028fd2f4492ec059f2cf836e766b54818fe81fa9cc462012eb03ef79/cobito-0.11.0.tar.gz", hash = "sha256:91d1f075c5153154929c501b696a55f00ee651b4eb308127da3375a7bf73074f", size = 52234, upload-time = "2026-12-02T10:45:26.264Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e6/90/0e8062ea5fcbfb801d74e947df565b75c2404a1b2b7e66c9aa0aa105dbf9/cobito-0.14.0.tar.gz", hash = "sha256:5a20cb1a24d788a5af33db89a53b90b2889d7aa212b19f972536cc817977e0ec", size = 58410, upload-time = "2026-12-02T12:11:27.725Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/5d/db/7341d9e9100c32c8d94072188fddd3b8eee36bed6cb52a9ae03e7dd0afda/cobito-0.11.0-py3-none-any.whl", hash = "sha256:0174b8b7ee6eb6b0d97d46607e73887d53cbd493d8494b4aea326ea0d36084bd", size = 43244, upload-time = "2026-12-02T10:45:25.029Z" },
+    { url = "https://files.pythonhosted.org/packages/e3/fc/7ae61e9d9085e692cc58ab80b91ac3b3d97c7d974f24a404d8b7bf53286f/cobito-0.14.0-py3-none-any.whl", hash = "sha256:d0f2a8ea8a089d6ddb77bd80652d3bf88c89fa2c27f9696ce327c4618df4a142", size = 50297, upload-time = "2026-12-02T12:11:26.737Z" },
 ]
 
 [[package]]
@@ -405,6 +405,7 @@ source = { virtual = "." }
 dependencies = [
     { name = "aiohttp" },
     { name = "bedrock-agentcore" },
+    { name = "boto3" },
     { name = "cobito" },
     { name = "litellm" },
     { name = "mcp" },
@@ -424,7 +425,8 @@ dev = [
 requires-dist = [
     { name = "aiohttp", specifier = "==3.14.5" },
     { name = "bedrock-agentcore", specifier = "==1.29.0" },
-    { name = "cobito", specifier = "==0.11.0" },
+    { name = "boto3", specifier = "==1.44.15" },
+    { name = "cobito", specifier = "==0.14.0" },
     { name = "litellm", specifier = "==1.111.1" },
     { name = "mcp", specifier = "==2.3.0" },
     { name = "slack-as-markdown", specifier = "==0.1.0" },
