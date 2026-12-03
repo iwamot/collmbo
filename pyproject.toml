@@ -12,7 +12,7 @@ dependencies = [
     "litellm==1.111.1",
     "bedrock-agentcore==1.29.0",
     # Requests from outside Slack are read off an SQS queue through boto3.
-    "boto3==1.44.16",
+    "boto3==1.44.17",
     "cobito==0.15.0",
     "slack-as-markdown==0.1.0",
     "mcp==2.3.0",
