@@ -436,7 +436,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "pip-licenses", specifier = "==5.5.5" },
+    { name = "pip-licenses", specifier = "==6.0.0" },
     { name = "pytest", specifier = "==9.2.0" },
     { name = "pytest-cov", specifier = "==7.1.0" },
 ]
@@ -1264,14 +1264,14 @@ wheels = [
 
 [[package]]
 name = "pip-licenses"
-version = "5.5.5"
+version = "6.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "prettytable" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/7d/18/ddd93af610a04f56a51a27095ddfe55238e1ec236f6758730a0d2c0b49f2/pip_licenses-5.5.5.tar.gz", hash = "sha256:60750c006adf7a0910347b726e8ee9fee3bc8d2e7c8307a5c4ec0776c8e2a276", size = 54955, upload-time = "2026-03-28T22:12:56.48Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b2/1e/ed97013f482b16395b975af64585282f13be5362b6c7e05c50a017908cb2/pip_licenses-6.0.0.tar.gz", hash = "sha256:b0598c91fb26f76a4c3258152f67104936a608636c80f67d1b1992724d293ba9", size = 165077, upload-time = "2026-12-02T04:30:25.94Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/2a/9a/6acfdb8d463eac7cdae7534d35d72237eca63f5fbafe797289d8a5fae447/pip_licenses-5.5.5-py3-none-any.whl", hash = "sha256:f4c4c6d9e6a03612cf59f29f19dc8ab54904d82e055b8e191498f2279a224e14", size = 23247, upload-time = "2026-03-28T22:12:54.89Z" },
+    { url = "https://files.pythonhosted.org/packages/e9/a1/bd9648b4897bf742f7e34eefda6c406164969521263f3600efb1c42f3975/pip_licenses-6.0.0-py3-none-any.whl", hash = "sha256:f47aec87e9d336d7f69f152afe85e0d14783ac99dcd62408ccb1d631b25b8b30", size = 106840, upload-time = "2026-12-02T04:30:24.743Z" },
 ]
 
 [[package]]
