@@ -295,8 +295,12 @@ def test_the_thread_that_survives_fits_and_is_cut_only_from_the_oldest_end():
                         > budget
                     )
                 elif len(kept_replies) < len(replies):
-                    restored_reply = replies[len(replies) - len(kept_replies) - 1]
-                    assert estimate + _reply_bytes(restored_reply) > budget, case
+                    # The bot's replies go along with the person's before them.
+                    dropped = replies[: len(replies) - len(kept_replies)]
+                    people = [i for i, r in enumerate(dropped) if r["user"] != "UBOT"]
+                    restored_replies = dropped[people[-1] if people else 0 :]
+                    restored_bytes = sum(_reply_bytes(r) for r in restored_replies)
+                    assert estimate + restored_bytes > budget, case
 
 
 def test_a_file_several_replies_carry_is_counted_once_per_reply():

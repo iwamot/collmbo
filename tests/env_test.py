@@ -2,6 +2,7 @@ import pytest
 
 from app.env import (
     DEFAULT_REDACT_PATTERNS,
+    DEFAULT_SYSTEM_PROMPT_TEMPLATE,
     DEFAULT_VECTOR_STORE_TOOL_DESCRIPTION,
     load_env,
     require_env,
@@ -11,7 +12,7 @@ from app.env import (
 def test_defaults_apply_when_nothing_is_set():
     result = load_env({})
 
-    assert "outside Slack" not in result.system_prompt_template
+    assert result.system_prompt_template == DEFAULT_SYSTEM_PROMPT_TEMPLATE
     assert result.llm_model == "gpt-5.5"
     assert result.llm_timeout_seconds == 30.0
     assert result.llm_temperature == 1.0
@@ -33,32 +34,6 @@ def test_defaults_apply_when_nothing_is_set():
 
 
 QUEUE_URL = "https://sqs.ap-northeast-1.amazonaws.com/123456789012/collmbo.fifo"
-
-
-def _paragraphs(text):
-    return [paragraph.strip() for paragraph in text.strip().split("\n\n")]
-
-
-def test_the_default_prompt_tells_of_outside_requests_only_with_a_queue():
-    without = _paragraphs(load_env({}).system_prompt_template)
-    with_queue = _paragraphs(
-        load_env({"SQS_QUEUE_URL": QUEUE_URL}).system_prompt_template
-    )
-
-    told = [paragraph for paragraph in with_queue if paragraph not in without]
-    assert len(told) == 2
-    assert all("outside Slack" not in paragraph for paragraph in without)
-    assert "outside Slack" in told[0]
-    # The rest of the prompt is the same, in the same order.
-    assert [paragraph for paragraph in with_queue if paragraph in without] == without
-
-
-def test_a_set_prompt_is_used_as_it_is_with_a_queue_too():
-    result = load_env(
-        {"SYSTEM_PROMPT_TEMPLATE": "You are {bot_user_id}.", "SQS_QUEUE_URL": QUEUE_URL}
-    )
-
-    assert result.system_prompt_template == "You are {bot_user_id}."
 
 
 def test_a_queue_url_is_kept():

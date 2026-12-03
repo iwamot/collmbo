@@ -36,8 +36,8 @@ The message body is a JSON object:
 ```json
 {
   "channel": "C0123ABCD",
-  "text": "Summarize yesterday's issues in #dev.",
-  "title": "Yesterday's issues",
+  "prompt": "Summarize yesterday's issues in #dev.",
+  "slack_message": "**Yesterday's issues**",
   "thread_ts": "1796208575.627849"
 }
 ```
@@ -45,23 +45,21 @@ The message body is a JSON object:
 | Field | Required | Meaning |
 |---|---|---|
 | `channel` | yes | The channel to answer in. Collmbo needs to be in it. |
-| `text` | yes | What Collmbo is asked. The model gets it as a message from nobody in particular, with no name in front. |
-| `title` | no | A heading for the opening post. |
+| `prompt` | yes | What Collmbo is asked. The model gets it as a message from nobody in particular, with no name in front. |
+| `slack_message` | no | What the opening post reads, as Markdown. Without one, the prompt is posted. |
 | `thread_ts` | no | The thread to answer in. Without one, the answer starts a thread of its own at the top of the channel. |
 
-The opening post is the title in bold, or the text as it came when there is no title, and it stays in the thread as one of Collmbo's own turns. Slack takes about 12,000 characters in one post, so give a longer text a title. The text itself goes to the model whole, and only this once: it is not posted, so later turns in the thread read the opening post alone, which is just the title when there is one.
+With a `slack_message`, the model gets that message and then the prompt; without one, the prompt alone. Later turns in the thread read what was posted, so the prompt reaches the model only once when there is a `slack_message`. Either way the model gets it as a user message with no name in front, since its words are the sender's and not Collmbo's. Slack takes about 12,000 characters in one post, so give a longer prompt a `slack_message`.
 
 To send one with the AWS CLI:
 
 ```sh
 aws sqs send-message --queue-url '<queue-url>' \
   --message-group-id "$(uuidgen)" \
-  --message-body '{"channel": "C0123ABCD", "title": "Open issues", "text": "Summarize the open issues in #dev."}'
+  --message-body '{"channel": "C0123ABCD", "slack_message": "**Open issues**", "prompt": "Summarize the open issues in #dev."}'
 ```
 
 A body that is not such an object is dropped and logged. A request whose opening could not be posted is left for the queue to deliver again; once the opening is posted, the request comes off the queue whether or not the reply succeeds, and a failed reply is reported in the thread as one to a mention is.
-
-With `SQS_QUEUE_URL` set, the default system prompt also tells the model how such a request arrives. A custom `SYSTEM_PROMPT_TEMPLATE` is used as it is, so it should say so too, or the model may take the nameless message for someone's and the opening post for something it wrote.
 
 ## Who Can Ask
 
