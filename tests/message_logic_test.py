@@ -502,22 +502,56 @@ def test_the_bots_replies_are_the_assistants_and_trailing_ones_are_dropped():
     assert replies == before
 
 
-def test_the_bots_replies_at_the_start_are_kept():
-    # What is left after the oldest replies are dropped can open on the bot's
-    # own replies, which the replies after them answer.
+def _opening(text: str) -> dict:
+    return {
+        **_reply("UBOT0", text),
+        "metadata": {"event_type": "cobito_opening", "event_payload": {}},
+    }
+
+
+def test_the_opening_of_a_request_from_outside_slack_is_a_user_message():
+    # It starts a thread, or comes partway through one, and the request
+    # itself is there only while it is answered.
     replies = [
-        _reply("UBOT0", "earlier answer"),
-        _reply("UBOT0", "and more"),
-        _reply("U0AAA", "next"),
+        _opening("**Open issues**"),
+        _reply("UBOT0", "Two are open."),
+        _reply("U0AAA", "thanks"),
+        _opening(" "),
+        {"text": "Summarize the open issues."},
     ]
 
     assert _messages(replies) == [
-        {"role": "assistant", "content": "earlier answer"},
-        {"role": "assistant", "content": "and more"},
-        {"role": "user", "content": [{"type": "text", "text": "@iwamot: next"}]},
+        {"role": "user", "content": [{"type": "text", "text": "**Open issues**"}]},
+        {"role": "assistant", "content": "Two are open."},
+        {"role": "user", "content": [{"type": "text", "text": "@iwamot: thanks"}]},
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": "Summarize the open issues."}],
+        },
     ]
-    # A thread of only the bot's replies still sends nothing: they are trailing.
+    # One that came in after the post being answered is another answer's.
+    assert _messages([_reply("U0AAA", "ask"), _opening("**Open issues**")]) == [
+        {"role": "user", "content": [{"type": "text", "text": "@iwamot: ask"}]}
+    ]
+    # A thread of only the bot's own replies sends nothing: they are trailing.
     assert _messages([_reply("UBOT0", "only the bot")]) == []
+
+
+def test_without_a_bot_id_nothing_is_taken_for_the_bots():
+    # A request from outside Slack has no user, and is not dropped for it.
+    assert build_reply_messages(
+        [{"text": "Summarize the open issues."}],
+        None,
+        file_blocks_by_id={},
+        redact_patterns=[],
+        redaction_enabled=False,
+        display_names={},
+    ) == [
+        {
+            "role": "user",
+            "content": [{"type": "text", "text": "Summarize the open issues."}],
+        }
+    ]
 
 
 def test_file_blocks_attached_documents_before_text_media_after():

@@ -386,16 +386,16 @@ wheels = [
 
 [[package]]
 name = "cobito"
-version = "0.14.0"
+version = "0.15.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
     { name = "slack-as-markdown" },
     { name = "slack-sdk" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/e6/90/0e8062ea5fcbfb801d74e947df565b75c2404a1b2b7e66c9aa0aa105dbf9/cobito-0.14.0.tar.gz", hash = "sha256:5a20cb1a24d788a5af33db89a53b90b2889d7aa212b19f972536cc817977e0ec", size = 58410, upload-time = "2026-12-02T12:11:27.725Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b2/ee/f98dddea22b01f64458e5764869a9749948ce276a998f59bb4cdef8c46b3/cobito-0.15.0.tar.gz", hash = "sha256:295cefd687fc6e38ad86733abc3e33daf8743b6851134a2a0716ee5e59396471", size = 60584, upload-time = "2026-12-03T08:48:20.123Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e3/fc/7ae61e9d9085e692cc58ab80b91ac3b3d97c7d974f24a404d8b7bf53286f/cobito-0.14.0-py3-none-any.whl", hash = "sha256:d0f2a8ea8a089d6ddb77bd80652d3bf88c89fa2c27f9696ce327c4618df4a142", size = 50297, upload-time = "2026-12-02T12:11:26.737Z" },
+    { url = "https://files.pythonhosted.org/packages/2b/4e/ff9b6da68b45684e93a01014c845349d1ad735efb771b6e60630113e96c7/cobito-0.15.0-py3-none-any.whl", hash = "sha256:06e12d5d7bb56a03bba18f94b2283b41225724b5fd13484a2041770c72c4892d", size = 51569, upload-time = "2026-12-03T08:48:18.821Z" },
 ]
 
 [[package]]
@@ -426,7 +426,7 @@ requires-dist = [
     { name = "aiohttp", specifier = "==3.14.5" },
     { name = "bedrock-agentcore", specifier = "==1.29.0" },
     { name = "boto3", specifier = "==1.44.16" },
-    { name = "cobito", specifier = "==0.14.0" },
+    { name = "cobito", specifier = "==0.15.0" },
     { name = "litellm", specifier = "==1.111.1" },
     { name = "mcp", specifier = "==2.3.0" },
     { name = "slack-as-markdown", specifier = "==0.1.0" },

@@ -18,43 +18,13 @@ from cobito import Modality, parse_file_input_modalities
 
 from app.queue_logic import queue_region
 
-# The default system prompt, in the parts it is put together from. The part
-# about requests from outside Slack goes in only when Collmbo reads a queue
-# (SQS_QUEUE_URL), so a deployment without one is not told about them.
-_PROMPT_THREAD = """
-You are a team assistant taking part in Slack conversations. Several people may write in a thread, and the whole thread is the conversation.
-
-Each message from a person in the thread starts with the writer's name, like "@name: ", so that you can tell who said what and whom you are answering. A mention inside a message names someone the same way, as "@name". Your own turns carry no name. Whatever you write is posted under your name, so your replies need no "@name: " prefix of their own.
-"""
-
-_PROMPT_QUEUED_REQUESTS = """
-Some requests come from outside Slack instead: a scheduled job, an alert, or another system sends you one. Such a request arrives as the last message, shaped like a person's message but with no name, because it came from outside Slack. Just before it is its opening post: the sender's title in bold, or the request text itself when there is no title. That post appears as your own turn because it was posted under your name, but you did not write it. Usually that post starts a new thread, but it can also come partway through an existing one.
-
-The sender is a system and never sees what you write, so there is no way to ask it anything; carry the request out as far as you can with what you have. The request message itself is never posted to Slack: people in the channel see only the opening post, and when you are called again later in this thread, the request message will be gone, while the opening post stays as your own turn. Whatever the request asks for, what you write goes to the thread: write it for the people who read it, and include what they need to understand your reply without the request message. If people reply in the thread afterwards, answer them as you would anyone else.
-"""
-
-_PROMPT_MARKDOWN = """
-Your replies are shown in Slack as Markdown, so the headings, lists, tables, and code blocks you write render as formatting.
-"""
-
-
-def default_system_prompt_template(*, reads_queue: bool) -> str:
-    """
-    Put together the system prompt used when SYSTEM_PROMPT_TEMPLATE is unset.
-
-    Args:
-        reads_queue (bool): Whether Collmbo answers requests from a queue.
-
-    Returns:
-        str: The prompt, telling about requests from outside Slack only when
-            they can come.
-    """
-    parts = [_PROMPT_THREAD]
-    if reads_queue:
-        parts.append(_PROMPT_QUEUED_REQUESTS)
-    parts.append(_PROMPT_MARKDOWN)
-    return "\n".join(parts)
-
+# The default system prompt. Each person's name goes in front of their message,
+# and a model told nothing about it may start its own reply with a name too.
+DEFAULT_SYSTEM_PROMPT_TEMPLATE = (
+    "You are a team assistant in Slack. "
+    'Messages from people start with their name, like "@alice: ". '
+    "Do not start your replies with a name."
+)
 
 DEFAULT_VECTOR_STORE_TOOL_DESCRIPTION = (
     "Search the knowledge base for information relevant to the user's "
@@ -127,12 +97,9 @@ def load_env(environ: Mapping[str, str]) -> Env:
     Raises:
         ValueError: If a setting has a value it cannot take.
     """
-    sqs_queue_url = _get_queue_url(environ, "SQS_QUEUE_URL")
     return Env(
         system_prompt_template=_get_str(
-            environ,
-            "SYSTEM_PROMPT_TEMPLATE",
-            default_system_prompt_template(reads_queue=sqs_queue_url is not None),
+            environ, "SYSTEM_PROMPT_TEMPLATE", DEFAULT_SYSTEM_PROMPT_TEMPLATE
         ),
         llm_model=_get_str(environ, "LLM_MODEL", "gpt-5.5"),
         llm_timeout_seconds=_get_positive_float(environ, "LLM_TIMEOUT_SECONDS", 30.0),
@@ -164,7 +131,7 @@ def load_env(environ: Mapping[str, str]) -> Env:
             name: _get_pattern(environ, name, default)
             for name, default in DEFAULT_REDACT_PATTERNS.items()
         },
-        sqs_queue_url=sqs_queue_url,
+        sqs_queue_url=_get_queue_url(environ, "SQS_QUEUE_URL"),
     )
 
 

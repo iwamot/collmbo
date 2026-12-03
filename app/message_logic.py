@@ -232,17 +232,19 @@ def build_reply_messages(
     """
     Turn the thread's replies into the conversation the model is given.
 
-    The bot's trailing replies (a loading reply among them) are dropped: they
-    answer nothing yet, and a conversation that ends on an assistant message
-    is refused by models that take no assistant prefill, Claude Sonnet 4.6
-    among them. Leading ones are kept, since the replies after them answer
-    them; a model that refuses a conversation opening on an assistant
-    message (Nova) gets one when the resend drops the oldest reply. The bot's
-    own replies become assistant messages, and everyone else's become user
+    The bot's trailing posts (a loading reply among them, or the opening of
+    another answer) are dropped: they are nothing to answer, and a
+    conversation that ends on an assistant message is refused by models that
+    take no assistant prefill, Claude Sonnet 4.6 among them. The bot's own
+    replies become assistant messages, and everyone else's become user
     messages carrying the reply's text and the files downloaded for it:
     documents ahead of the text, because Bedrock Converse refuses a cache
-    point right after a document and the cache point goes on a message's
-    last item, and images and videos behind it.
+    point right after a document and the cache point goes on a message's last
+    item, and images and videos behind it. What opens the answer to a request
+    from outside Slack is the bot's post but not its words
+    (`cobito.is_bot_reply`), so it becomes a user message with no name in
+    front, and is skipped when it says nothing, since a blank text item is
+    refused.
 
     Args:
         replies (list[dict]): Slack replies in chronological order.
@@ -257,8 +259,9 @@ def build_reply_messages(
         list[dict]: The messages, in chronological order.
     """
     end = len(replies)
-    while end and is_bot_reply(replies[end - 1], bot_user_id):
-        end -= 1
+    if bot_user_id is not None:
+        while end and replies[end - 1].get("user") == bot_user_id:
+            end -= 1
     messages: list[dict] = []
     for reply in replies[:end]:
         text = build_reply_text(
@@ -270,6 +273,8 @@ def build_reply_messages(
         )
         if is_bot_reply(reply, bot_user_id):
             messages.append(build_assistant_message(text))
+            continue
+        if not text.strip():
             continue
         documents, media = _file_items_of(reply, file_blocks_by_id)
         messages.append(
