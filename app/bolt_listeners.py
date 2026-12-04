@@ -3,7 +3,9 @@ This module contains the logic for responding to new Slack posts.
 """
 
 import logging
-from collections.abc import Awaitable, Callable, Collection, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
+from dataclasses import asdict
+from typing import cast
 
 from cobito import (
     REPLY_FAILURE_TEXT,
@@ -14,6 +16,7 @@ from cobito import (
     FileToFetch,
     ParentMentions,
     QueuedRequest,
+    ReplyEvent,
     RotatingChatStream,
     WaitingReaction,
     add_request,
@@ -35,6 +38,22 @@ from slack_sdk.web.async_client import AsyncWebClient
 
 from app.bolt_logic import (
     extract_user_id_from_context,
+)
+from app.elicitation_logic import (
+    BUTTON_ACTIONS,
+    Paused,
+    PausedCall,
+    Problems,
+    Question,
+    Resumed,
+    answered_blocks,
+    needs_time_zone,
+    question_text,
+    read_answers,
+    read_paused_metadata,
+    read_questions,
+    replies_until,
+    show_problems,
 )
 from app.env import (
     FILE_INPUT_MODALITIES,
@@ -72,6 +91,7 @@ from app.message_logic import (
     maybe_set_cache_points,
     redaction,
 )
+from app.paused_run_service import keep_paused_run, load_paused_run
 from app.slack_reply_service import render_reply_to_slack
 from app.tools_logic import UserFacingError
 
@@ -221,6 +241,7 @@ async def answer_queued_request(
         reply_thread_ts=thread_ts,
         waiting_ts=thread_ts,
         read_replies=read_replies,
+        request=request,
     )
 
 
@@ -237,13 +258,17 @@ async def answer_in_thread(
     reply_thread_ts: str,
     waiting_ts: str,
     read_replies: Callable[[], Awaitable[list[dict]]],
+    request: QueuedRequest | None = None,
+    turn: list[dict] | None = None,
+    resumed: Resumed | None = None,
 ) -> None:
     """
     Stream a language model's reply to a conversation into a Slack thread.
 
     Marks the post being worked on, reads the conversation, and streams the
     reply, resending a conversation the model failed on before it replied.
-    A failure is reported in the thread.
+    A failure is reported in the thread. A reply that stops for someone's
+    answer is kept in the message that asks, which the answer resumes.
 
     Args:
         client (AsyncWebClient): The Slack AsyncWebClient instance.
@@ -259,6 +284,12 @@ async def answer_in_thread(
         waiting_ts (str): The post to mark while the reply is worked on.
         read_replies (Callable[[], Awaitable[list[dict]]]): Reads the
             conversation, as Slack replies in chronological order.
+        request (QueuedRequest | None): The request from outside Slack the
+            reply answers, if any, kept with a paused reply to read the
+            conversation the same way again.
+        turn (list[dict] | None): The messages of a paused reply so far,
+            after the conversation.
+        resumed (Resumed | None): The answer a paused reply goes on with.
 
     Returns:
         None
@@ -269,10 +300,14 @@ async def answer_in_thread(
     try:
         waiting = WaitingReaction(client, channel_id=channel_id, message_ts=waiting_ts)
         await waiting.add()
+        read = await read_replies()
+        # Where a paused reply's conversation ends. A post outside a thread
+        # is read as a reply of its own without a ts; it is the waiting post.
+        until_ts = read[-1].get("ts", waiting_ts)
         replies, file_blocks, display_names = await gather_conversation(
             client=client,
             file_cache=file_cache,
-            replies=await read_replies(),
+            replies=read,
             bot_user_id=bot_user_id,
             bot_token=bot_token,
             bot_scopes=bot_scopes,
@@ -292,24 +327,64 @@ async def answer_in_thread(
         # may already have run, and neither is the model going quiet past its
         # timeout, which no overflow causes.
 
+        async def pause(call: PausedCall, turn_so_far: list[dict]) -> Paused | None:
+            metadata = await keep_paused_run(
+                {
+                    "channel": channel_id,
+                    "thread_ts": reply_thread_ts,
+                    "user_id": user_id,
+                    "until_ts": until_ts,
+                    "request": None if request is None else asdict(request),
+                    "turn": turn_so_far,
+                    "tool_calls": list(call.tool_calls),
+                    "server": call.server_name,
+                    "result": call.result,
+                }
+            )
+            if metadata is None:
+                return None
+            return Paused(
+                blocks=call.blocks,
+                text=question_text(call.server_name, call.questions),
+                metadata=metadata,
+            )
+
         async def send(
             sent: list[dict], metadata: dict | None, arrival: Arrival
         ) -> None:
+            messages = conversation_messages(
+                sent,
+                bot_user_id=bot_user_id,
+                file_blocks=file_blocks,
+                display_names=display_names,
+            )
+            turn_start = len(messages)
+            messages.extend(turn or [])
+            paused: list[Paused] = []
             events = arrival.watch(
-                stream_reply_events(
-                    channel=channel_id,
-                    user_id=user_id,
-                    messages=conversation_messages(
-                        sent,
-                        bot_user_id=bot_user_id,
-                        file_blocks=file_blocks,
-                        display_names=display_names,
+                _set_aside_pause(
+                    stream_reply_events(
+                        channel=channel_id,
+                        user_id=user_id,
+                        messages=messages,
+                        pause=pause,
+                        resumed=resumed,
+                        turn_start=turn_start,
                     ),
+                    paused,
                 )
             )
             await render_reply_to_slack(
                 streamer=streamer, events=events, metadata=metadata
             )
+            for question in paused:
+                await client.chat_postMessage(
+                    channel=channel_id,
+                    thread_ts=reply_thread_ts,
+                    text=question.text,
+                    blocks=question.blocks,
+                    metadata=question.metadata,
+                )
 
         await send_with_resend(
             replies,
@@ -343,6 +418,168 @@ async def answer_in_thread(
             await waiting.clear()
         if file_cache is not None:
             await file_cache.settle()
+
+
+async def _set_aside_pause(
+    events: AsyncIterator[ReplyEvent | Paused], paused: list[Paused]
+) -> AsyncIterator[ReplyEvent]:
+    # The pause is not part of the reply: its question is posted once the
+    # reply is done.
+    async for event in events:
+        if isinstance(event, Paused):
+            paused.append(event)
+        else:
+            yield event
+
+
+async def answer_elicitation(
+    context: AsyncBoltContext,
+    body: dict,
+    client: AsyncWebClient,
+) -> None:
+    """
+    Answer what an MCP server asked with the button someone pressed, and go
+    on with the reply that waited for it.
+
+    A form not filled in as asked shows what to fix and waits for the next
+    press. Otherwise the message records the answer and who gave it, and its
+    buttons go, so it is answered once. The message is marked while the
+    press is handled, and a failure is reported in the thread as a reply's
+    is.
+
+    Args:
+        context (AsyncBoltContext): The Bolt context object.
+        body (dict): The block_actions payload.
+        client (AsyncWebClient): The Slack AsyncWebClient instance.
+
+    Returns:
+        None
+    """
+    channel_id = body["container"]["channel_id"]
+    message_ts = body["container"]["message_ts"]
+    if message_ts in _answering:
+        return
+    _answering.add(message_ts)
+    # Marking the message right away shows the press was taken; the resumed
+    # reply finds it marked and leaves the mark to this.
+    waiting = WaitingReaction(client, channel_id=channel_id, message_ts=message_ts)
+    try:
+        await waiting.add()
+        await _answer_elicitation(
+            context=context,
+            body=body,
+            client=client,
+            channel_id=channel_id,
+            message_ts=message_ts,
+        )
+    except Exception:
+        logger.exception("Failed to answer a question")
+        await report_reply_failure(
+            client,
+            channel_id=channel_id,
+            thread_ts=body["message"]["thread_ts"],
+            streamer=None,
+        )
+    finally:
+        await waiting.clear()
+        _answering.discard(message_ts)
+
+
+# The asking messages whose press is being handled, so that two presses at
+# once do not both answer.
+_answering: set[str] = set()
+
+
+async def _answer_elicitation(
+    *,
+    context: AsyncBoltContext,
+    body: dict,
+    client: AsyncWebClient,
+    channel_id: str,
+    message_ts: str,
+) -> None:
+    presser = body["user"]["id"]
+    action = BUTTON_ACTIONS[body["actions"][0]["action_id"]]
+    response = await client.conversations_replies(
+        channel=channel_id,
+        ts=message_ts,
+        latest=message_ts,
+        inclusive=True,
+        limit=1,
+        include_all_metadata=True,
+    )
+    message = next(
+        (m for m in response.get("messages", []) if m.get("ts") == message_ts), None
+    )
+    payload = read_paused_metadata(message)
+    if message is None or payload is None:
+        logger.warning("Pressed a question that keeps no paused reply")
+        return
+    run = await load_paused_run(payload)
+    # Only questions that could be read were asked and kept.
+    questions = cast("list[Question]", read_questions(run["result"]["inputRequests"]))
+    time_zone = None
+    if action == "accept" and needs_time_zone(questions):
+        time_zone = (await client.users_info(user=presser))["user"].get("tz")
+    responses = read_answers(
+        questions, action, state=body.get("state"), time_zone=time_zone
+    )
+    if isinstance(responses, Problems):
+        await client.chat_update(
+            channel=channel_id,
+            ts=message_ts,
+            text=message.get("text", ""),
+            blocks=show_problems(message["blocks"], questions, responses),
+        )
+        return
+    await client.chat_update(
+        channel=channel_id,
+        ts=message_ts,
+        text=message.get("text", ""),
+        blocks=answered_blocks(
+            message["blocks"], questions, responses, action=action, user_id=presser
+        ),
+    )
+    request = None if run.get("request") is None else QueuedRequest(**run["request"])
+    bot_user_id = context.bot_user_id
+
+    async def read_replies() -> list[dict]:
+        replies = await get_replies(
+            client,
+            {"thread_ts": run["thread_ts"]},
+            channel_id=run["channel"],
+            user_id=presser,
+        )
+        kept = replies_until(replies, run["until_ts"])
+        if request is None:
+            return kept
+        return add_request(kept, request, bot_user_id=bot_user_id)
+
+    await answer_in_thread(
+        client=client,
+        channel_id=run["channel"],
+        team_id=context.team_id,
+        bot_user_id=bot_user_id,
+        bot_token=context.bot_token,
+        bot_scopes=(
+            context.authorize_result.bot_scopes
+            if context.authorize_result is not None
+            else None
+        ),
+        # The reply goes on as the one who asked: their own tools stay theirs.
+        user_id=run["user_id"],
+        recipient_user_id=presser,
+        reply_thread_ts=run["thread_ts"],
+        waiting_ts=message_ts,
+        read_replies=read_replies,
+        request=request,
+        turn=run["turn"],
+        resumed=Resumed(
+            tool_calls=tuple(run["tool_calls"]),
+            input_responses=responses,
+            request_state=run["result"].get("requestState"),
+        ),
+    )
 
 
 async def gather_conversation(

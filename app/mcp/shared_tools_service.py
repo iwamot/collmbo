@@ -7,6 +7,7 @@ import logging
 import os
 
 from cobito import FileOutput
+from mcp.types import InputRequiredResult, InputResponses
 
 from app.mcp.client_service import call_tool, list_all_tools
 from app.mcp.config_logic import build_bearer_headers
@@ -123,7 +124,9 @@ async def process_shared_mcp_tool_call(
     arguments: dict,
     upload_files: bool,
     headers: dict[str, str] | None = None,
-) -> tuple[str, list[FileOutput]]:
+    input_responses: InputResponses | None = None,
+    request_state: str | None = None,
+) -> tuple[str, list[FileOutput]] | InputRequiredResult:
     """
     Processes a shared MCP tool call.
 
@@ -134,12 +137,23 @@ async def process_shared_mcp_tool_call(
         upload_files (bool): Whether the server's files go to the thread.
         headers (Optional[dict[str, str]]): Headers to send (e.g. a bearer
             Authorization header), or None for no-auth servers.
+        input_responses (InputResponses | None): The answers to the input
+            the server asked for when the call was made before.
+        request_state (str | None): The state the server returned with it.
 
     Returns:
-        tuple[str, list[FileOutput]]: The response for the model, and the
-            files for the thread.
+        tuple[str, list[FileOutput]] | InputRequiredResult: The response for
+            the model and the files for the thread, or the server's request
+            for the user's input.
     """
     result = await call_tool(
-        url=server_url, headers=headers, name=tool_name, arguments=arguments
+        url=server_url,
+        headers=headers,
+        name=tool_name,
+        arguments=arguments,
+        input_responses=input_responses,
+        request_state=request_state,
     )
+    if isinstance(result, InputRequiredResult):
+        return result
     return render_tool_result(result, upload_files=upload_files)

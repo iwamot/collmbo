@@ -14,7 +14,7 @@ dependencies = [
     # Requests from outside Slack are read off an SQS queue, and copies of
     # Slack files kept in an S3 bucket, through boto3.
     "boto3==1.44.18",
-    "cobito==0.17.0",
+    "cobito==0.18.0",
     "slack-as-markdown==0.1.0",
     "mcp==2.3.0",
     "aiohttp==3.14.5",

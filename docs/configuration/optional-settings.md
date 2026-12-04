@@ -9,6 +9,7 @@ Collmbo works fine with defaults, but you can customize its behavior by setting 
 - `LLM_TEMPERATURE`
 - `LLM_TIMEOUT_SECONDS` (How long to wait for the model to send the next piece of a reply. A reply that keeps streaming is never cut off.)
 - `LOG_LEVEL` (Logging level for Collmbo's own logs, including those of cobito, the package that holds its Slack side. Default: `INFO`)
+- `PAUSED_RUN_BUCKET` (An Amazon S3 bucket to keep a reply in while it [waits for an answer to an MCP server's question](../features/mcp-tools.md#questions-from-tools), when the reply does not fit the asking message.)
 - `SLACK_STREAM_BUFFER_SIZE` (Markdown characters buffered before each streaming update; larger values mean fewer Slack API calls. Default: `256`)
 - `SQS_QUEUE_URL` (An Amazon SQS queue to answer [requests from outside Slack](../features/requests-from-outside-slack.md) from.)
 - `SYSTEM_PROMPT_TEMPLATE` (Use `{bot_user_id}` placeholder for the bot's Slack user ID.)

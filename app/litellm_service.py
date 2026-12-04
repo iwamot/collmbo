@@ -11,8 +11,14 @@ from typing import cast
 import litellm
 from cobito import ReplyEvent, TextDelta
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-from litellm.types.utils import Choices, Message, ModelResponse
+from litellm.types.utils import (
+    ChatCompletionMessageToolCall,
+    Choices,
+    Message,
+    ModelResponse,
+)
 
+from app.elicitation_logic import Paused, Resumed
 from app.env import (
     LLM_CALLBACK_MODULE_NAME,
     LLM_DROP_PARAMS,
@@ -30,7 +36,12 @@ from app.tools_logic import (
     collect_tool_names,
     decide_after_tool_calls,
 )
-from app.tools_service import get_all_tools, process_tool_calls
+from app.tools_service import (
+    PauseReply,
+    function_tool_calls,
+    get_all_tools,
+    process_tool_calls,
+)
 
 litellm.drop_params = True
 
@@ -133,63 +144,89 @@ async def stream_reply_events(
     channel: str,
     user_id: str | None,
     messages: list[dict],
-) -> AsyncIterator[ReplyEvent]:
+    pause: PauseReply,
+    resumed: Resumed | None = None,
+    turn_start: int | None = None,
+) -> AsyncIterator[ReplyEvent | Paused]:
     """
     Runs the reply with LiteLLM, turn by turn, and yields what it streams.
 
     Each turn streams the model's text. A turn that ends with tool calls runs
     them, yielding each as it starts and ends, and starts the next turn; a
     turn without them ends the reply. The turns' assistant and tool messages
-    are appended to `messages`.
+    are appended to `messages`. A tool call that stops for the user's input
+    pauses the reply, which ends on `Paused`.
 
     Args:
         channel (str): The Slack channel ID.
         user_id (str | None): The user ID of the person who initiated the
             conversation; None for a request from outside Slack.
         messages (list[dict]): The conversation so far.
+        pause (PauseReply): Keeps a paused reply.
+        resumed (Resumed | None): The answer a paused reply goes on with:
+            its tool calls run first, the paused one with the answer.
+        turn_start (int | None): Where the reply's own messages start in
+            `messages`; the end of them when None.
 
     Yields:
-        ReplyEvent: The reply as it streams.
+        ReplyEvent | Paused: The reply as it streams, and the pause.
 
     Raises:
         RejectedToolCallsError: When the model keeps calling tools it cannot use.
     """
+    start = len(messages) if turn_start is None else turn_start
     rejected_tool_rounds = 0
+    tool_calls = (
+        []
+        if resumed is None
+        else [ChatCompletionMessageToolCall(**call) for call in resumed.tool_calls]
+    )
     while True:
         tools = get_all_tools(channel=channel, user_id=user_id)
-        stream = await start_litellm_stream(
-            temperature=LLM_TEMPERATURE,
-            messages=messages,
-            user=user_id,
-            tools=tools,
-        )
-        assistant_message = build_assistant_message()
-        response_chunks: list = []
-        async for chunk in stream:
-            response_chunks.append(chunk)
-            delta_content = extract_delta_content(cast("ModelResponse", chunk))
-            if delta_content is None:
-                continue
-            assistant_message["content"] += delta_content
-            yield TextDelta(text=delta_content)
-            if is_final_chunk(cast("ModelResponse", chunk)):
-                break
-        messages.append(assistant_message)
+        if not tool_calls:
+            stream = await start_litellm_stream(
+                temperature=LLM_TEMPERATURE,
+                messages=messages,
+                user=user_id,
+                tools=tools,
+            )
+            assistant_message = build_assistant_message()
+            response_chunks: list = []
+            async for chunk in stream:
+                response_chunks.append(chunk)
+                delta_content = extract_delta_content(cast("ModelResponse", chunk))
+                if delta_content is None:
+                    continue
+                assistant_message["content"] += delta_content
+                yield TextDelta(text=delta_content)
+                if is_final_chunk(cast("ModelResponse", chunk)):
+                    break
+            messages.append(assistant_message)
 
-        response_message = extract_message_from_chunks(response_chunks)
-        if response_message is None or response_message.tool_calls is None:
-            return
+            response_message = extract_message_from_chunks(response_chunks)
+            if response_message is None or response_message.tool_calls is None:
+                return
+            assistant_message["tool_calls"] = response_message.model_dump()[
+                "tool_calls"
+            ]
+            tool_calls = function_tool_calls(response_message)
 
         rejections: list[str] = []
         async for event in process_tool_calls(
-            response_message=response_message,
-            assistant_message=assistant_message,
+            tool_calls=tool_calls,
             messages=messages,
+            turn_start=start,
             tool_names=collect_tool_names(tools),
             rejections=rejections,
+            pause=pause,
+            resumed=resumed,
             user_id=user_id,
         ):
             yield event
+            if isinstance(event, Paused):
+                return
+        tool_calls = []
+        resumed = None
         match decide_after_tool_calls(rejections, rejected_tool_rounds):
             case AbandonReply(message=message):
                 raise RejectedToolCallsError(message)
