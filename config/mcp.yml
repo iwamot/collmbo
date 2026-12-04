@@ -13,6 +13,8 @@ servers:
   - name: AWS Knowledge
     url: https://knowledge-mcp.global.api.aws
     auth_type: none
+    # Post the images, audio, and resources in tool results to the thread.
+    #upload_files: true
 
 # Bearer token example (shared by all users)
 # The token is read from the named environment variable, so it is never

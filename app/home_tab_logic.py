@@ -2,6 +2,7 @@
 Logic functions for building home tab blocks.
 """
 
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -16,6 +17,7 @@ from slack_sdk.models.blocks.basic_components import MarkdownTextObject, PlainTe
 from slack_sdk.models.views import View
 
 from app.mcp.config_logic import (
+    SharedServer,
     get_bearer_servers_from_config,
     get_no_auth_servers_from_config,
     get_oauth_servers_from_config,
@@ -204,7 +206,9 @@ def build_home_tab_blocks(
     return blocks
 
 
-def build_shared_servers_section(mcp_servers: list[dict[str, str]]) -> list[Block]:
+def build_shared_servers_section(
+    mcp_servers: Sequence[SharedServer],
+) -> list[Block]:
     """
     Build section for shared MCP servers (none and bearer).
 
@@ -212,7 +216,7 @@ def build_shared_servers_section(mcp_servers: list[dict[str, str]]) -> list[Bloc
     they are available to every user without a per-user sign-in.
 
     Args:
-        mcp_servers (list[dict[str, str]]): List of shared MCP server info.
+        mcp_servers (Sequence[SharedServer]): List of shared MCP server info.
 
     Returns:
         List[Block]: Block Kit blocks for shared servers.

@@ -3,10 +3,27 @@ This module provides pure logic functions for MCP configuration.
 """
 
 from collections.abc import Mapping
+from typing import TypedDict
 
 DEFAULT_AUTH_SESSION_DURATION_MINUTES = 30
 DEFAULT_WORKLOAD_NAME = "Collmbo"
 DEFAULT_AGENTCORE_REGION = "us-west-2"
+
+
+class SharedServer(TypedDict):
+    """An MCP server Collmbo calls on behalf of every user."""
+
+    name: str
+    url: str
+    # Whether the files in the server's tool results go to the thread.
+    upload_files: bool
+
+
+class BearerServer(SharedServer):
+    """A shared MCP server that takes a token Collmbo holds."""
+
+    # The environment variable that holds the token.
+    token_env: str
 
 
 def get_oauth_servers_from_config(mcp_config: dict) -> list[dict]:
@@ -64,7 +81,9 @@ def get_oauth_server_index_from_config(
     return None
 
 
-def get_no_auth_servers_from_config(mcp_config: dict) -> list[dict[str, str]]:
+def get_no_auth_servers_from_config(
+    mcp_config: dict,
+) -> list[SharedServer]:
     """
     Get servers with auth_type="none" from configuration.
 
@@ -72,16 +91,25 @@ def get_no_auth_servers_from_config(mcp_config: dict) -> list[dict[str, str]]:
         mcp_config (dict): MCP configuration dictionary.
 
     Returns:
-        list[dict[str, str]]: List of no-auth servers with 'name' and 'url' keys.
+        list[SharedServer]: List of no-auth servers with 'name',
+        'url' and 'upload_files' keys.
     """
-    servers = []
+    servers: list[SharedServer] = []
     for server in mcp_config.get("servers", []):
         if server.get("auth_type") == "none":
-            servers.append({"name": server["name"], "url": server["url"]})
+            servers.append(
+                {
+                    "name": server["name"],
+                    "url": server["url"],
+                    "upload_files": server.get("upload_files") is True,
+                }
+            )
     return servers
 
 
-def get_bearer_servers_from_config(mcp_config: dict) -> list[dict[str, str]]:
+def get_bearer_servers_from_config(
+    mcp_config: dict,
+) -> list[BearerServer]:
     """
     Get servers with auth_type="bearer" from configuration.
 
@@ -93,10 +121,10 @@ def get_bearer_servers_from_config(mcp_config: dict) -> list[dict[str, str]]:
         mcp_config (dict): MCP configuration dictionary.
 
     Returns:
-        list[dict[str, str]]: List of bearer servers with 'name', 'url' and
-        'token_env' keys.
+        list[BearerServer]: List of bearer servers with 'name',
+        'url', 'token_env' and 'upload_files' keys.
     """
-    servers = []
+    servers: list[BearerServer] = []
     for server in mcp_config.get("servers", []):
         if server.get("auth_type") == "bearer":
             servers.append(
@@ -104,19 +132,20 @@ def get_bearer_servers_from_config(mcp_config: dict) -> list[dict[str, str]]:
                     "name": server["name"],
                     "url": server["url"],
                     "token_env": server.get("token_env", ""),
+                    "upload_files": server.get("upload_files") is True,
                 }
             )
     return servers
 
 
 def build_bearer_headers(
-    server: dict[str, str], env: Mapping[str, str]
+    server: BearerServer, env: Mapping[str, str]
 ) -> dict[str, str] | None:
     """
     Build the Authorization header for a bearer MCP server.
 
     Args:
-        server (dict[str, str]): Bearer server with a 'token_env' key naming the
+        server (BearerServer): Bearer server with a 'token_env' key naming the
             environment variable that holds the token.
         env (Mapping[str, str]): Environment mapping to resolve the token from.
 

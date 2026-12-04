@@ -131,6 +131,7 @@ def test_normalize_mcp_config(config_data, expected):
                         "name": "Server 3",
                         "url": "https://server3.example.com",
                         "auth_type": "none",
+                        "upload_files": True,
                     },
                     {
                         "name": "Server 4",
@@ -141,8 +142,16 @@ def test_normalize_mcp_config(config_data, expected):
                 ]
             },
             [
-                {"name": "Server 1", "url": "https://server1.example.com"},
-                {"name": "Server 3", "url": "https://server3.example.com"},
+                {
+                    "name": "Server 1",
+                    "url": "https://server1.example.com",
+                    "upload_files": False,
+                },
+                {
+                    "name": "Server 3",
+                    "url": "https://server3.example.com",
+                    "upload_files": True,
+                },
             ],
         ),
         # Empty servers list
@@ -173,6 +182,7 @@ def test_get_no_auth_servers(config, expected):
                         "url": "https://server2.example.com",
                         "auth_type": "bearer",
                         "token_env": "SERVER2_TOKEN",
+                        "upload_files": True,
                     },
                     {
                         "name": "Server 3",
@@ -186,6 +196,7 @@ def test_get_no_auth_servers(config, expected):
                     "name": "Server 2",
                     "url": "https://server2.example.com",
                     "token_env": "SERVER2_TOKEN",
+                    "upload_files": True,
                 },
             ],
         ),
@@ -205,6 +216,7 @@ def test_get_no_auth_servers(config, expected):
                     "name": "Server 1",
                     "url": "https://server1.example.com",
                     "token_env": "",
+                    "upload_files": False,
                 },
             ],
         ),
