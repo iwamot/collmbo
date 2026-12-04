@@ -4,13 +4,18 @@ This module provides logical functions for MCP tools.
 
 import base64
 import binascii
+import mimetypes
 from copy import deepcopy
+from urllib.parse import unquote, urlparse
 
+from cobito import FileOutput
 from mcp.types import (
+    AudioContent,
     BlobResourceContents,
     CallToolResult,
     ContentBlock,
     EmbeddedResource,
+    ImageContent,
     TextContent,
     TextResourceContents,
     Tool,
@@ -109,16 +114,91 @@ def _blob_text(resource: BlobResourceContents) -> str | None:
     return data.decode("utf-8", errors="replace")
 
 
-def _block_text(block: ContentBlock) -> str:
+def _decode(data: str) -> bytes | None:
     """
-    Say what one content block of a tool result contributes as text.
+    Decode a tool result's base64 content.
+
+    Args:
+        data (str): The base64 content.
+
+    Returns:
+        bytes | None: The bytes, or None for content that is not base64 or
+            decodes to nothing, which Slack would refuse as a file.
+    """
+    try:
+        decoded = base64.b64decode(data, validate=True)
+    except binascii.Error:
+        return None
+    return decoded or None
+
+
+def _file_name(uri: str | None, mime_type: str | None, fallback: str) -> str:
+    """
+    Name a file from a tool result for the thread.
+
+    Args:
+        uri (str | None): The resource's URI, whose last path segment is the
+            name when it has one.
+        mime_type (str | None): The media type, for the extension of a name
+            made up.
+        fallback (str): The name to give a file whose URI names none.
+
+    Returns:
+        str: The file's name.
+    """
+    if uri is not None:
+        name = unquote(urlparse(uri).path.rsplit("/", 1)[-1])
+        if name:
+            return name
+    extension = mimetypes.guess_extension(mime_type or "") or ""
+    return f"{fallback}{extension}"
+
+
+def _block_file(block: ContentBlock) -> FileOutput | None:
+    """
+    Read one content block of a tool result as a file for the thread.
+
+    A resource is a file whether it is text or binary; an image or audio is
+    one too. Text and a link to a resource carry no file.
 
     Args:
         block (ContentBlock): The content block.
 
     Returns:
+        FileOutput | None: The file, or None for a block that carries none.
+    """
+    if isinstance(block, (ImageContent, AudioContent)):
+        data = _decode(block.data)
+        if data is None:
+            return None
+        return FileOutput(name=_file_name(None, block.mime_type, block.type), data=data)
+    if not isinstance(block, EmbeddedResource):
+        return None
+    resource = block.resource
+    uri = str(resource.uri)
+    if isinstance(resource, TextResourceContents):
+        if not resource.text:
+            return None
+        data = resource.text.encode("utf-8")
+    else:
+        data = _decode(resource.blob)
+        if data is None:
+            return None
+    return FileOutput(name=_file_name(uri, resource.mime_type, "resource"), data=data)
+
+
+def _block_text(block: ContentBlock, file: FileOutput | None) -> str:
+    """
+    Say what one content block of a tool result contributes as text.
+
+    Args:
+        block (ContentBlock): The content block.
+        file (FileOutput | None): The file the block went to the thread as,
+            if it did.
+
+    Returns:
         str: The block's text, or a note that a block the tool message
-            cannot carry was there.
+            cannot carry was there, and where it went.
     """
     if isinstance(block, TextContent):
         return block.text
@@ -129,26 +209,38 @@ def _block_text(block: ContentBlock) -> str:
         text = _blob_text(resource)
         if text is not None:
             return text
+    if file is not None:
+        return f"[{block.type} sent to the thread as {file.name}]"
     return f"[{block.type} omitted]"
 
 
-def render_tool_result(result: CallToolResult) -> str:
+def render_tool_result(
+    result: CallToolResult, *, upload_files: bool
+) -> tuple[str, list[FileOutput]]:
     """
-    Render an MCP tool result as the text of a tool message.
+    Render an MCP tool result as the text of a tool message, and its files.
 
     A tool message carries only text, so text blocks (and text resources) are
     kept in order and every other block is replaced by a note that it was
     there, so the model knows it received a result it cannot see rather than
     an empty one. An error result is marked as such, since the tool message has
-    no error flag.
+    no error flag. For a server whose files go to the thread, every image,
+    audio, and resource is also a file for the thread, and the note says so.
 
     Args:
         result (CallToolResult): The tool result from the MCP server.
+        upload_files (bool): Whether the server's files go to the thread.
 
     Returns:
-        str: The text for the tool message.
+        tuple[str, list[FileOutput]]: The text for the tool message, and the
+            files for the thread.
     """
-    body = "\n".join(_block_text(block) for block in result.content)
+    files = [_block_file(block) if upload_files else None for block in result.content]
+    body = "\n".join(
+        _block_text(block, file)
+        for block, file in zip(result.content, files, strict=True)
+    )
+    kept = [file for file in files if file is not None]
     if not result.is_error:
-        return body
-    return f"Tool error: {body}" if body else "Tool error"
+        return body, kept
+    return (f"Tool error: {body}" if body else "Tool error"), kept

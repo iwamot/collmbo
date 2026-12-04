@@ -4,6 +4,8 @@ Service functions for MCP OAuth session management.
 
 import time
 
+from cobito import FileOutput
+
 from app.mcp.client_service import MCPConnectionError, call_tool, list_all_tools
 from app.mcp.config_service import get_oauth_server, get_oauth_server_index
 from app.mcp.oauth_tools_logic import create_bearer_auth_headers, is_session_not_expired
@@ -223,7 +225,7 @@ async def process_oauth_mcp_tool_call(
     arguments: dict,
     user_id: str,
     server_index: int,
-) -> str:
+) -> tuple[str, list[FileOutput]]:
     """
     Processes an OAuth MCP tool call.
 
@@ -234,7 +236,8 @@ async def process_oauth_mcp_tool_call(
         server_index (int): The OAuth server index.
 
     Returns:
-        str: The response from the tool call.
+        tuple[str, list[FileOutput]]: The response for the model, and the
+            files for the thread.
     """
     server_config = get_oauth_server(server_index)
     server_name = server_config["name"]
@@ -258,7 +261,9 @@ async def process_oauth_mcp_tool_call(
         # token: clear the session and cached tools
         clear_user_oauth_session(user_id, server_name)
         raise reauthorization_required_error(server_name) from err
-    return render_tool_result(result)
+    return render_tool_result(
+        result, upload_files=server_config.get("upload_files") is True
+    )
 
 
 def reauthorization_required_error(server_name: str) -> UserFacingError:

@@ -6,6 +6,8 @@ import asyncio
 import logging
 import os
 
+from cobito import FileOutput
+
 from app.mcp.client_service import call_tool, list_all_tools
 from app.mcp.config_logic import build_bearer_headers
 from app.mcp.config_service import get_bearer_servers, get_no_auth_servers
@@ -119,8 +121,9 @@ async def process_shared_mcp_tool_call(
     server_url: str,
     tool_name: str,
     arguments: dict,
+    upload_files: bool,
     headers: dict[str, str] | None = None,
-) -> str:
+) -> tuple[str, list[FileOutput]]:
     """
     Processes a shared MCP tool call.
 
@@ -128,13 +131,15 @@ async def process_shared_mcp_tool_call(
         server_url (str): The URL of the MCP server.
         tool_name (str): The name of the tool to call.
         arguments (dict): The arguments to pass to the function.
+        upload_files (bool): Whether the server's files go to the thread.
         headers (Optional[dict[str, str]]): Headers to send (e.g. a bearer
             Authorization header), or None for no-auth servers.
 
     Returns:
-        str: The response from the tool call.
+        tuple[str, list[FileOutput]]: The response for the model, and the
+            files for the thread.
     """
     result = await call_tool(
         url=server_url, headers=headers, name=tool_name, arguments=arguments
     )
-    return render_tool_result(result)
+    return render_tool_result(result, upload_files=upload_files)

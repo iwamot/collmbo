@@ -9,11 +9,11 @@ from collections.abc import AsyncIterator
 from importlib import import_module
 from types import ModuleType
 
-from cobito import ToolResult, ToolUse
+from cobito import FileOutput, ToolResult, ToolUse
 from litellm.types.utils import ChatCompletionMessageToolCall, Message
 
 from app.env import TOOLS_MODULE_NAME
-from app.mcp.config_logic import build_bearer_headers
+from app.mcp.config_logic import BearerServer, SharedServer, build_bearer_headers
 from app.mcp.config_service import get_bearer_servers, get_no_auth_servers
 from app.mcp.oauth_tools_logic import parse_mcp_tool_name
 from app.mcp.oauth_tools_service import (
@@ -110,11 +110,12 @@ async def process_tool_calls(
     tool_names: frozenset[str],
     rejections: list[str],
     user_id: str | None = None,
-) -> AsyncIterator[ToolUse | ToolResult]:
+) -> AsyncIterator[ToolUse | ToolResult | FileOutput]:
     """
     Processes the tool calls in the response message, one at a time.
 
-    Yields each call as it starts (`ToolUse`) and as it ends (`ToolResult`).
+    Yields each call as it starts (`ToolUse`) and as it ends (`ToolResult`),
+    with the files the call sends to the thread (`FileOutput`) in between.
 
     Args:
         response_message (Message): The response message containing tool calls.
@@ -126,7 +127,8 @@ async def process_tool_calls(
         user_id (Optional[str]): User ID for authenticated tool access.
 
     Yields:
-        ToolUse | ToolResult: Each call as it starts and as it ends.
+        ToolUse | ToolResult | FileOutput: Each call as it starts and as it
+            ends, and its files.
     """
     if response_message.tool_calls is None:
         return
@@ -147,14 +149,18 @@ async def process_tool_calls(
             tool_use_id=tool_call.id,
             name=tool_display_name(tool_call.function.name or ""),
         )
+        files: list[FileOutput] = []
         rejection = await process_tool_call(
             tool_call=tool_call,
             messages=messages,
+            files=files,
             tool_names=tool_names,
             no_auth_servers=no_auth_servers,
             bearer_servers=bearer_servers,
             user_id=user_id,
         )
+        for file in files:
+            yield file
         yield ToolResult(tool_use_id=tool_call.id, error=rejection is not None)
         if rejection is not None:
             rejections.append(rejection)
@@ -164,9 +170,10 @@ async def process_tool_call(
     *,
     tool_call: ChatCompletionMessageToolCall,
     messages: list[dict],
+    files: list[FileOutput],
     tool_names: frozenset[str],
-    no_auth_servers: list[dict],
-    bearer_servers: list[dict],
+    no_auth_servers: list[SharedServer],
+    bearer_servers: list[BearerServer],
     user_id: str | None = None,
 ) -> str | None:
     """
@@ -175,9 +182,11 @@ async def process_tool_call(
     Args:
         tool_call (ChatCompletionMessageToolCall): The tool call to process.
         messages (list[dict]): The list of messages to include in the reply.
+        files (list[FileOutput]): Collects the files the call sends to the
+            thread.
         tool_names (frozenset[str]): The names of the tools offered to the model.
-        no_auth_servers (list[dict]): The list of no-auth MCP servers.
-        bearer_servers (list[dict]): The list of bearer MCP servers.
+        no_auth_servers (list[SharedServer]): The list of no-auth MCP servers.
+        bearer_servers (list[BearerServer]): The list of bearer MCP servers.
         user_id (Optional[str]): User ID for authenticated tool access.
 
     Returns:
@@ -233,12 +242,13 @@ async def process_tool_call(
     spec_name, auth_type, server_index = parse_mcp_tool_name(tool_name)
 
     if auth_type == "user_federation" and user_id:
-        tool_response = await process_oauth_mcp_tool_call(
+        tool_response, tool_files = await process_oauth_mcp_tool_call(
             tool_name=spec_name,
             arguments=arguments,
             user_id=user_id,
             server_index=server_index,
         )
+        files.extend(tool_files)
         tool_message = build_tool_message(
             tool_call_id=tool_call.id,
             name=tool_name,
@@ -250,12 +260,14 @@ async def process_tool_call(
     if auth_type == "bearer":
         server = bearer_servers[server_index]
         headers = build_bearer_headers(server, os.environ)
-        tool_response = await process_shared_mcp_tool_call(
+        tool_response, tool_files = await process_shared_mcp_tool_call(
             server_url=server["url"],
             tool_name=spec_name,
             arguments=arguments,
+            upload_files=server["upload_files"],
             headers=headers,
         )
+        files.extend(tool_files)
         tool_message = build_tool_message(
             tool_call_id=tool_call.id,
             name=tool_name,
@@ -264,11 +276,14 @@ async def process_tool_call(
         messages.append(tool_message)
         return None
 
-    tool_response = await process_shared_mcp_tool_call(
-        server_url=no_auth_servers[server_index]["url"],
+    server = no_auth_servers[server_index]
+    tool_response, tool_files = await process_shared_mcp_tool_call(
+        server_url=server["url"],
         tool_name=spec_name,
         arguments=arguments,
+        upload_files=server["upload_files"],
     )
+    files.extend(tool_files)
     tool_message = build_tool_message(
         tool_call_id=tool_call.id,
         name=tool_name,

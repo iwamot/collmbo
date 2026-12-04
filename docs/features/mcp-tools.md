@@ -42,6 +42,20 @@ If the named environment variable is unset, the server is skipped with a
 warning. Because the token belongs to Collmbo rather than an individual user,
 these servers are available to all users.
 
+## Files from Tools
+
+By default, the model gets a tool result as text, and a note in place of each image, audio, or embedded resource it cannot read. To also post those to the Slack thread as files, set `upload_files: true` on the server. It works with every `auth_type`.
+
+```yaml
+servers:
+  - name: Charts
+    url: https://charts.example.com/mcp
+    auth_type: none
+    upload_files: true
+```
+
+Every image, audio, and embedded resource (text or binary) in the server's tool results is then posted to the thread, under the last part of the resource's URI or a name from its media type, and the note tells the model where it went. Text resources still reach the model as text too. Resource links and empty content are not posted.
+
 ## OAuth MCP Servers
 
 If you will use MCP Servers with OAuth authentication, you need:
