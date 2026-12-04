@@ -3,6 +3,7 @@
 Collmbo works fine with defaults, but you can customize its behavior by setting the following environment variables. An empty value counts as unset, and a value a setting cannot take (a misspelled `true`, a number that is not one) stops Collmbo at startup with a message naming the variable.
 
 - `DEPS_LOG_LEVEL` (Logging level for the libraries Collmbo uses, such as LiteLLM and Slack Bolt. Kept separate because their debug logs can include credentials. Default: `INFO`)
+- `FILE_BUCKET` (An Amazon S3 bucket to [keep copies of Slack files](../features/file-input.md#keeping-copies-in-s3) in, so each is downloaded once.)
 - `LITELLM_DROP_PARAMS` (Comma-separated list of parameters to drop when calling LiteLLM. Example: `"top_p"`)
 - `LLM_MAX_TOKENS`
 - `LLM_TEMPERATURE`

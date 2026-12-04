@@ -44,6 +44,22 @@ Collmbo takes files only from people's posts, not from apps' or its own. When a 
 
 One request stays under **30,000,000 bytes**, text and encoded files together; Bedrock Converse refuses a request past 32,000,000. A thread over the budget is trimmed from its oldest end, an attachment at a time: the oldest message gives up its last attachment, then the rest of them backwards, then itself, and only then does the next-oldest message give up anything. The newest message is never dropped, and nothing is announced in the thread.
 
+## Keeping copies in S3
+
+Collmbo sends the model the whole thread on every reply, so it downloads a thread's files again each time. Set `FILE_BUCKET` to an Amazon S3 bucket's name, along with the AWS credentials Collmbo uses it with, the standard SDK way, to have Collmbo keep a copy of each file there and download it only once. Files whose content can change without a new file ID, such as snippets, still come from Slack every time. A file deleted in Slack leaves the thread, so its copy is no longer sent.
+
+Make the bucket private, and let it remove the copies after a week:
+
+```sh
+aws s3 mb 's3://<bucket>' --region '<region>'
+aws s3api put-bucket-lifecycle-configuration --bucket '<bucket>' \
+  --lifecycle-configuration '{"Rules":[{"ID":"expire-slack-files","Filter":{"Prefix":"slack-files/"},"Status":"Enabled","Expiration":{"Days":7}}]}'
+```
+
+The bucket then holds copies of the files, apart from Slack's own retention and deletion. Collmbo keeps them under `slack-files/<team ID>/<file ID>/<file name>`. Its AWS credentials need `s3:PutObject` and `s3:GetObject` on `arn:aws:s3:::<bucket>/slack-files/*`, and `s3:ListBucket` on `arn:aws:s3:::<bucket>` for the prefix `slack-files/`, without which S3 answers a file not kept yet with an error that Collmbo logs.
+
+A copy that cannot be read or kept is logged and costs only a download from Slack; it never fails or delays a reply.
+
 ## File names in the text
 
 A reply names the files it shows in its text, as `[file: chart.png]`, or `[file: Weekly report (sample.csv)]` when someone gave the file a title of its own. The name reaches the model whether or not the file's bytes do: one of a modality not allowed, one over its size limit, one trimmed by the payload budget, or one an app uploaded is still named.

@@ -82,6 +82,9 @@ class Env:
     # The SQS queue to answer requests from outside Slack from, checked to be
     # a queue URL; None when Collmbo reads no queue.
     sqs_queue_url: str | None
+    # The S3 bucket Collmbo keeps copies of Slack files in, so a file is
+    # downloaded once rather than on every reply; None downloads each time.
+    file_bucket: str | None
 
 
 def load_env(environ: Mapping[str, str]) -> Env:
@@ -132,6 +135,7 @@ def load_env(environ: Mapping[str, str]) -> Env:
             for name, default in DEFAULT_REDACT_PATTERNS.items()
         },
         sqs_queue_url=_get_queue_url(environ, "SQS_QUEUE_URL"),
+        file_bucket=environ.get("FILE_BUCKET") or None,
     )
 
 
@@ -255,3 +259,4 @@ REDACT_CREDIT_CARD_PATTERN = ENV.redact_patterns["REDACT_CREDIT_CARD_PATTERN"]
 REDACT_SSN_PATTERN = ENV.redact_patterns["REDACT_SSN_PATTERN"]
 REDACT_USER_DEFINED_PATTERN = ENV.redact_patterns["REDACT_USER_DEFINED_PATTERN"]
 SQS_QUEUE_URL = ENV.sqs_queue_url
+FILE_BUCKET = ENV.file_bucket
