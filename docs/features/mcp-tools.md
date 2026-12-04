@@ -56,6 +56,28 @@ servers:
 
 Every image, audio, and embedded resource (text or binary) in the server's tool results is then posted to the thread, under the last part of the resource's URI or a name from its media type, and the note tells the model where it went. Text resources still reach the model as text too. Resource links and empty content are not posted.
 
+## Questions from Tools
+
+An MCP server can stop a tool call to ask the user something first (elicitation, in protocol 2026-07-28): a form to fill in, or a web page to open, such as a sign-in. Collmbo asks it in the thread, in a message that names the server, and the reply waits until someone in the thread answers. It then goes on from the tool call, with the answer.
+
+- **Forms**: each field gets an input that fits it: Yes and No for a boolean, a select for options (two or more, a multi-select), a date or date-and-time picker, and a text input for other text and for numbers. A required field says so in its label, and the hint under a field says what it accepts. **Send** checks every field against what the server asked for, and shows what to fix instead of sending. **Decline** and **Cancel** answer without the form.
+- **Web pages**: the message shows the URL and the domain it opens. **Approve** tells the server the user agreed to open it; **Reject** and **Cancel** tell it they did not.
+- **Dates and times**: Slack shows a date and time in each viewer's own time zone, so a time is sent in the time zone of whoever pressed Send, with its offset.
+
+Once someone answers, the message records the answer and who gave it, and its buttons go. The reply goes on as the one who asked: in a DM, with their own OAuth servers.
+
+A question Collmbo cannot show in full is not asked, and the model is told why instead: a select with more than 100 options, a field of a kind Slack has no input for, more fields than one message holds, or input other than elicitation.
+
+The waiting reply is kept in the asking message's metadata, which holds about 4 KB. A reply that does not fit (one that read long tool results, say) needs `PAUSED_RUN_BUCKET`, an Amazon S3 bucket's name, to be kept in; without it, the model is told the question could not be asked. Make the bucket private, and let it remove the replies nobody answered:
+
+```sh
+aws s3 mb 's3://<bucket>' --region '<region>'
+aws s3api put-bucket-lifecycle-configuration --bucket '<bucket>' \
+  --lifecycle-configuration '{"Rules":[{"ID":"expire-paused-runs","Filter":{"Prefix":"paused-runs/"},"Status":"Enabled","Expiration":{"Days":7}}]}'
+```
+
+Collmbo keeps them under `paused-runs/`, and its AWS credentials need `s3:PutObject` and `s3:GetObject` on `arn:aws:s3:::<bucket>/paused-runs/*`. A reply kept there holds the conversation's tool calls and results.
+
 ## OAuth MCP Servers
 
 If you will use MCP Servers with OAuth authentication, you need:

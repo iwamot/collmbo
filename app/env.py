@@ -85,6 +85,10 @@ class Env:
     # The S3 bucket Collmbo keeps copies of Slack files in, so a file is
     # downloaded once rather than on every reply; None downloads each time.
     file_bucket: str | None
+    # The S3 bucket Collmbo keeps a reply that waits for someone's answer in,
+    # when it does not fit the asking message's metadata; None asks only
+    # what fits.
+    paused_run_bucket: str | None
 
 
 def load_env(environ: Mapping[str, str]) -> Env:
@@ -137,6 +141,7 @@ def load_env(environ: Mapping[str, str]) -> Env:
         },
         sqs_queue_url=_get_queue_url(environ, "SQS_QUEUE_URL"),
         file_bucket=environ.get("FILE_BUCKET") or None,
+        paused_run_bucket=environ.get("PAUSED_RUN_BUCKET") or None,
     )
 
 
@@ -278,3 +283,4 @@ REDACT_SSN_PATTERN = ENV.redact_patterns["REDACT_SSN_PATTERN"]
 REDACT_USER_DEFINED_PATTERN = ENV.redact_patterns["REDACT_USER_DEFINED_PATTERN"]
 SQS_QUEUE_URL = ENV.sqs_queue_url
 FILE_BUCKET = ENV.file_bucket
+PAUSED_RUN_BUCKET = ENV.paused_run_bucket

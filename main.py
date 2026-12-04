@@ -21,6 +21,7 @@ from slack_bolt.context.ack.async_ack import AsyncAck
 from slack_sdk.web.async_client import AsyncWebClient
 
 from app.bolt_listeners import (
+    answer_elicitation,
     answer_queued_request,
     handle_app_home_opened,
     handle_cancel_mcp_oauth_action,
@@ -30,6 +31,7 @@ from app.bolt_listeners import (
 )
 from app.bolt_logic import append_rate_limit_retry_handler
 from app.bolt_middlewares import before_authorize
+from app.elicitation_logic import BUTTON_ACTIONS, FIELD_ACTION_ID
 from app.env import ENV, require_env
 from app.mcp.agentcore_service import shutdown_all_oauth_pollers
 from app.mcp.shared_tools_service import start_shared_mcp_tools_refresh_loop
@@ -156,6 +158,11 @@ def create_bolt_app(slack_bot_token: str) -> AsyncApp:
     app.action(re.compile(r"cancel_mcp_oauth_\d+"))(
         ack=just_ack, lazy=[handle_cancel_mcp_oauth_action]
     )
+
+    # A form's fields send actions as they change; only the buttons answer.
+    app.action(FIELD_ACTION_ID)(just_ack)
+    for action_id in BUTTON_ACTIONS:
+        app.action(action_id)(ack=just_ack, lazy=[answer_elicitation])
 
     return app
 

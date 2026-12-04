@@ -5,6 +5,7 @@ Service functions for MCP OAuth session management.
 import time
 
 from cobito import FileOutput
+from mcp.types import InputRequiredResult, InputResponses
 
 from app.mcp.client_service import MCPConnectionError, call_tool, list_all_tools
 from app.mcp.config_service import get_oauth_server, get_oauth_server_index
@@ -225,7 +226,9 @@ async def process_oauth_mcp_tool_call(
     arguments: dict,
     user_id: str,
     server_index: int,
-) -> tuple[str, list[FileOutput]]:
+    input_responses: InputResponses | None = None,
+    request_state: str | None = None,
+) -> tuple[str, list[FileOutput]] | InputRequiredResult:
     """
     Processes an OAuth MCP tool call.
 
@@ -234,10 +237,14 @@ async def process_oauth_mcp_tool_call(
         arguments (dict): The arguments to pass to the function.
         user_id (str): The user ID for authentication.
         server_index (int): The OAuth server index.
+        input_responses (InputResponses | None): The answers to the input
+            the server asked for when the call was made before.
+        request_state (str | None): The state the server returned with it.
 
     Returns:
-        tuple[str, list[FileOutput]]: The response for the model, and the
-            files for the thread.
+        tuple[str, list[FileOutput]] | InputRequiredResult: The response for
+            the model and the files for the thread, or the server's request
+            for the user's input.
     """
     server_config = get_oauth_server(server_index)
     server_name = server_config["name"]
@@ -255,12 +262,16 @@ async def process_oauth_mcp_tool_call(
             headers=headers,
             name=tool_name,
             arguments=arguments,
+            input_responses=input_responses,
+            request_state=request_state,
         )
     except MCPConnectionError as err:
         # The server refused the session, likely over an expired or revoked
         # token: clear the session and cached tools
         clear_user_oauth_session(user_id, server_name)
         raise reauthorization_required_error(server_name) from err
+    if isinstance(result, InputRequiredResult):
+        return result
     return render_tool_result(
         result, upload_files=server_config.get("upload_files") is True
     )

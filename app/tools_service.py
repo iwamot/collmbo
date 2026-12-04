@@ -5,16 +5,30 @@ This module provides service functions for tools.
 import asyncio
 import logging
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import replace
 from importlib import import_module
 from types import ModuleType
 
 from cobito import FileOutput, ToolResult, ToolUse
 from litellm.types.utils import ChatCompletionMessageToolCall, Message
+from mcp.types import ElicitResult, InputRequiredResult, InputResponses
 
+from app.elicitation_logic import (
+    Paused,
+    PausedCall,
+    Resumed,
+    build_question_blocks,
+    read_questions,
+    unanswerable_text,
+)
 from app.env import TOOLS_MODULE_NAME
 from app.mcp.config_logic import BearerServer, SharedServer, build_bearer_headers
-from app.mcp.config_service import get_bearer_servers, get_no_auth_servers
+from app.mcp.config_service import (
+    get_bearer_servers,
+    get_no_auth_servers,
+    get_oauth_server,
+)
 from app.mcp.oauth_tools_logic import parse_mcp_tool_name
 from app.mcp.oauth_tools_service import (
     expire_old_oauth_sessions,
@@ -102,68 +116,116 @@ def get_all_tools(
     return tools
 
 
+# Asked when a tool call stops for the user's input, with the messages of the
+# reply so far: keeps the paused reply and gives the message that asks, or
+# None when it cannot be kept.
+PauseReply = Callable[[PausedCall, list[dict]], Awaitable[Paused | None]]
+
+# What the model is told when a request for input could not be asked.
+_NOT_KEPT = "the paused reply could not be kept"
+
+
 async def process_tool_calls(
     *,
-    response_message: Message,
-    assistant_message: dict,
+    tool_calls: list[ChatCompletionMessageToolCall],
     messages: list[dict],
+    turn_start: int,
     tool_names: frozenset[str],
     rejections: list[str],
+    pause: PauseReply,
+    resumed: Resumed | None = None,
     user_id: str | None = None,
-) -> AsyncIterator[ToolUse | ToolResult | FileOutput]:
+) -> AsyncIterator[ToolUse | ToolResult | FileOutput | Paused]:
     """
-    Processes the tool calls in the response message, one at a time.
+    Processes the tool calls of an assistant message, one at a time.
 
     Yields each call as it starts (`ToolUse`) and as it ends (`ToolResult`),
     with the files the call sends to the thread (`FileOutput`) in between.
+    A call that stops for the user's input pauses the reply: `Paused` is
+    the last thing yielded, and the calls after it wait with it.
 
     Args:
-        response_message (Message): The response message containing tool calls.
-        assistant_message (dict): The assistant message to update.
+        tool_calls (list[ChatCompletionMessageToolCall]): The calls.
         messages (list[dict]): The list of messages to include in the reply.
+        turn_start (int): Where the reply's own messages start in `messages`.
         tool_names (frozenset[str]): The names of the tools offered to the model.
         rejections (list[str]): Collects the reasons of the tool calls that were
             rejected instead of dispatched.
+        pause (PauseReply): Keeps a paused reply.
+        resumed (Resumed | None): The answer the first call goes on with,
+            when it paused before.
         user_id (Optional[str]): User ID for authenticated tool access.
 
     Yields:
-        ToolUse | ToolResult | FileOutput: Each call as it starts and as it
-            ends, and its files.
+        ToolUse | ToolResult | FileOutput | Paused: Each call as it starts
+            and as it ends, its files, and the pause.
     """
-    if response_message.tool_calls is None:
-        return
-
-    assistant_message["tool_calls"] = response_message.model_dump()["tool_calls"]
-
     no_auth_servers = get_no_auth_servers()
     bearer_servers = get_bearer_servers()
 
-    for tool_call in response_message.tool_calls:
-        if not isinstance(tool_call, ChatCompletionMessageToolCall):
-            # Custom tool calls carry freeform text instead of a function
-            # payload; Collmbo never registers custom tools, so none should
-            # ever arrive.
-            logger.warning("Skipped non-function tool call: %s", tool_call)
-            continue
+    for index, tool_call in enumerate(tool_calls):
         yield ToolUse(
             tool_use_id=tool_call.id,
             name=tool_display_name(tool_call.function.name or ""),
         )
         files: list[FileOutput] = []
-        rejection = await process_tool_call(
+        outcome = await process_tool_call(
             tool_call=tool_call,
             messages=messages,
             files=files,
             tool_names=tool_names,
             no_auth_servers=no_auth_servers,
             bearer_servers=bearer_servers,
+            resumed=resumed if index == 0 else None,
             user_id=user_id,
         )
         for file in files:
             yield file
-        yield ToolResult(tool_use_id=tool_call.id, error=rejection is not None)
-        if rejection is not None:
-            rejections.append(rejection)
+        if isinstance(outcome, PausedCall):
+            paused_call = replace(
+                outcome,
+                tool_calls=tuple(call.model_dump() for call in tool_calls[index:]),
+            )
+            paused = await pause(paused_call, messages[turn_start:])
+            yield ToolResult(tool_use_id=tool_call.id, error=paused is None)
+            if paused is not None:
+                yield paused
+                return
+            messages.append(
+                build_tool_message(
+                    tool_call_id=tool_call.id,
+                    name=tool_call.function.name or "",
+                    content=unanswerable_text(_NOT_KEPT),
+                )
+            )
+            continue
+        yield ToolResult(tool_use_id=tool_call.id, error=outcome is not None)
+        if outcome is not None:
+            rejections.append(outcome)
+
+
+def function_tool_calls(
+    response_message: Message,
+) -> list[ChatCompletionMessageToolCall]:
+    """
+    Pick the function calls of a model's message.
+
+    Custom tool calls carry freeform text instead of a function payload;
+    Collmbo never registers custom tools, so none should ever arrive.
+
+    Args:
+        response_message (Message): The model's message.
+
+    Returns:
+        list[ChatCompletionMessageToolCall]: Its function calls, in order.
+    """
+    calls: list[ChatCompletionMessageToolCall] = []
+    for tool_call in response_message.tool_calls or []:
+        if isinstance(tool_call, ChatCompletionMessageToolCall):
+            calls.append(tool_call)
+        else:
+            logger.warning("Skipped non-function tool call: %s", tool_call)
+    return calls
 
 
 async def process_tool_call(
@@ -174,8 +236,9 @@ async def process_tool_call(
     tool_names: frozenset[str],
     no_auth_servers: list[SharedServer],
     bearer_servers: list[BearerServer],
+    resumed: Resumed | None = None,
     user_id: str | None = None,
-) -> str | None:
+) -> str | PausedCall | None:
     """
     Processes a single tool call and updates the messages list.
 
@@ -187,11 +250,14 @@ async def process_tool_call(
         tool_names (frozenset[str]): The names of the tools offered to the model.
         no_auth_servers (list[SharedServer]): The list of no-auth MCP servers.
         bearer_servers (list[BearerServer]): The list of bearer MCP servers.
+        resumed (Resumed | None): The answer to send with the call, when it
+            stopped for the user's input before.
         user_id (Optional[str]): User ID for authenticated tool access.
 
     Returns:
-        Optional[str]: The reason the call was rejected and answered with a
-        tool message instead of dispatched, or None when it was dispatched.
+        str | PausedCall | None: The reason the call was rejected and answered
+        with a tool message instead of dispatched; the call, when it stopped
+        for input the user is to be asked; or None when it was answered.
     """
     tool_name = tool_call.function.name or ""
     decoded = decode_tool_call(
@@ -240,57 +306,118 @@ async def process_tool_call(
         return None
 
     spec_name, auth_type, server_index = parse_mcp_tool_name(tool_name)
+    input_responses: InputResponses | None = (
+        None
+        if resumed is None
+        else {
+            key: ElicitResult.model_validate(response)
+            for key, response in resumed.input_responses.items()
+        }
+    )
+    request_state = None if resumed is None else resumed.request_state
 
     if auth_type == "user_federation" and user_id:
-        tool_response, tool_files = await process_oauth_mcp_tool_call(
+        server_name = get_oauth_server(server_index)["name"]
+        outcome = await process_oauth_mcp_tool_call(
             tool_name=spec_name,
             arguments=arguments,
             user_id=user_id,
             server_index=server_index,
+            input_responses=input_responses,
+            request_state=request_state,
         )
-        files.extend(tool_files)
-        tool_message = build_tool_message(
-            tool_call_id=tool_call.id,
-            name=tool_name,
-            content=tool_response,
+    else:
+        server = (
+            bearer_servers[server_index]
+            if auth_type == "bearer"
+            else no_auth_servers[server_index]
         )
-        messages.append(tool_message)
-        return None
-
-    if auth_type == "bearer":
-        server = bearer_servers[server_index]
-        headers = build_bearer_headers(server, os.environ)
-        tool_response, tool_files = await process_shared_mcp_tool_call(
+        server_name = server["name"]
+        outcome = await process_shared_mcp_tool_call(
             server_url=server["url"],
             tool_name=spec_name,
             arguments=arguments,
             upload_files=server["upload_files"],
-            headers=headers,
+            headers=(
+                build_bearer_headers(bearer_servers[server_index], os.environ)
+                if auth_type == "bearer"
+                else None
+            ),
+            input_responses=input_responses,
+            request_state=request_state,
         )
-        files.extend(tool_files)
-        tool_message = build_tool_message(
+
+    if isinstance(outcome, InputRequiredResult):
+        return ask_for_input(
+            outcome, tool_call=tool_call, server_name=server_name, messages=messages
+        )
+    tool_response, tool_files = outcome
+    files.extend(tool_files)
+    messages.append(
+        build_tool_message(
             tool_call_id=tool_call.id,
             name=tool_name,
             content=tool_response,
         )
-        messages.append(tool_message)
-        return None
-
-    server = no_auth_servers[server_index]
-    tool_response, tool_files = await process_shared_mcp_tool_call(
-        server_url=server["url"],
-        tool_name=spec_name,
-        arguments=arguments,
-        upload_files=server["upload_files"],
     )
-    files.extend(tool_files)
-    tool_message = build_tool_message(
-        tool_call_id=tool_call.id,
-        name=tool_name,
-        content=tool_response,
-    )
-    messages.append(tool_message)
     return None
+
+
+def ask_for_input(
+    result: InputRequiredResult,
+    *,
+    tool_call: ChatCompletionMessageToolCall,
+    server_name: str,
+    messages: list[dict],
+) -> PausedCall | None:
+    """
+    Take a server's request for the user's input as a call to pause.
+
+    A request Collmbo cannot ask in full is answered to the model instead,
+    with the reason.
+
+    Args:
+        result (InputRequiredResult): The server's request.
+        tool_call (ChatCompletionMessageToolCall): The call it answers.
+        server_name (str): The server's name, to show who asks.
+        messages (list[dict]): The list of messages to include in the reply.
+
+    Returns:
+        PausedCall | None: The call to pause, or None when the model was
+            told why nobody is asked.
+    """
+    # What a later call needs back; the result's `_meta` (the server's icons,
+    # say) would only take up the asking message's metadata.
+    dumped = result.model_dump(
+        mode="json",
+        by_alias=True,
+        exclude_none=True,
+        include={"input_requests", "request_state"},
+    )
+    questions = read_questions(dumped.get("inputRequests"))
+    blocks = (
+        questions
+        if isinstance(questions, str)
+        else build_question_blocks(server_name, questions)
+    )
+    if isinstance(questions, str) or isinstance(blocks, str):
+        reason = questions if isinstance(questions, str) else str(blocks)
+        logger.warning("Did not ask for %s's input: %s", server_name, reason)
+        messages.append(
+            build_tool_message(
+                tool_call_id=tool_call.id,
+                name=tool_call.function.name or "",
+                content=unanswerable_text(reason),
+            )
+        )
+        return None
+    return PausedCall(
+        tool_calls=(tool_call.model_dump(),),
+        server_name=server_name,
+        result=dumped,
+        questions=tuple(questions),
+        blocks=blocks,
+    )
 
 
 def process_classic_tool_call(
