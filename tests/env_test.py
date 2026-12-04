@@ -17,8 +17,8 @@ def test_defaults_apply_when_nothing_is_set():
     assert result.llm_timeout_seconds == 30.0
     assert result.llm_temperature == 1.0
     assert result.llm_max_tokens == 2048
-    assert result.litellm_callback_module_name is None
-    assert result.litellm_drop_params is None
+    assert result.llm_callback_module_name is None
+    assert result.llm_drop_params is None
     assert result.log_level == "INFO"
     assert result.deps_log_level == "INFO"
     assert result.slack_stream_buffer_size == 256
@@ -68,8 +68,8 @@ def test_an_empty_value_counts_as_unset():
         "LLM_TIMEOUT_SECONDS",
         "LLM_TEMPERATURE",
         "LLM_MAX_TOKENS",
-        "LITELLM_CALLBACK_MODULE_NAME",
-        "LITELLM_DROP_PARAMS",
+        "LLM_CALLBACK_MODULE_NAME",
+        "LLM_DROP_PARAMS",
         "LOG_LEVEL",
         "DEPS_LOG_LEVEL",
         "SLACK_STREAM_BUFFER_SIZE",
@@ -95,8 +95,8 @@ def test_overrides_are_applied():
             "LLM_TIMEOUT_SECONDS": "2.5",
             "LLM_TEMPERATURE": "0",
             "LLM_MAX_TOKENS": "16",
-            "LITELLM_CALLBACK_MODULE_NAME": "examples.callback_handler",
-            "LITELLM_DROP_PARAMS": "top_p",
+            "LLM_CALLBACK_MODULE_NAME": "examples.callback_handler",
+            "LLM_DROP_PARAMS": "top_p",
             "LOG_LEVEL": "DEBUG",
             "DEPS_LOG_LEVEL": "WARNING",
             "SLACK_STREAM_BUFFER_SIZE": "1",
@@ -117,8 +117,8 @@ def test_overrides_are_applied():
     assert result.llm_timeout_seconds == 2.5
     assert result.llm_temperature == 0.0
     assert result.llm_max_tokens == 16
-    assert result.litellm_callback_module_name == "examples.callback_handler"
-    assert result.litellm_drop_params == "top_p"
+    assert result.llm_callback_module_name == "examples.callback_handler"
+    assert result.llm_drop_params == "top_p"
     assert result.log_level == "DEBUG"
     assert result.deps_log_level == "WARNING"
     assert result.slack_stream_buffer_size == 1
@@ -182,3 +182,22 @@ def test_require_env_returns_the_value():
 def test_require_env_rejects_missing_or_empty_values(environ):
     with pytest.raises(ValueError, match="SLACK_APP_TOKEN must be set"):
         require_env(environ, "SLACK_APP_TOKEN")
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "value"),
+    [
+        ("LITELLM_CALLBACK_MODULE_NAME", "LLM_CALLBACK_MODULE_NAME", "examples.x"),
+        ("LITELLM_DROP_PARAMS", "LLM_DROP_PARAMS", "top_p"),
+        # LiteLLM's own reading of it, which Collmbo's setting shadowed.
+        ("LITELLM_DROP_PARAMS", "LLM_DROP_PARAMS", "true"),
+    ],
+)
+def test_a_renamed_setting_stops_at_startup_naming_the_new_one(old, new, value):
+    with pytest.raises(ValueError, match=f"{old} is now {new}"):
+        load_env({old: value})
+
+
+@pytest.mark.parametrize("old", ["LITELLM_CALLBACK_MODULE_NAME", "LITELLM_DROP_PARAMS"])
+def test_a_renamed_setting_left_empty_boots_quietly(old):
+    assert load_env({old: ""}).llm_drop_params is None

@@ -52,8 +52,8 @@ class Env:
     llm_timeout_seconds: float
     llm_temperature: float
     llm_max_tokens: int
-    litellm_callback_module_name: str | None
-    litellm_drop_params: str | None
+    llm_callback_module_name: str | None
+    llm_drop_params: str | None
     # Logging level for Collmbo's own loggers: the `app` package, the entry
     # point, and `cobito`, which holds Collmbo's Slack side. Dependencies
     # follow `deps_log_level` instead.
@@ -98,8 +98,10 @@ def load_env(environ: Mapping[str, str]) -> Env:
         Env: The validated configuration.
 
     Raises:
-        ValueError: If a setting has a value it cannot take.
+        ValueError: If a setting has a value it cannot take, or is set
+            under a name Collmbo no longer reads.
     """
+    _refuse_renamed_settings(environ)
     return Env(
         system_prompt_template=_get_str(
             environ, "SYSTEM_PROMPT_TEMPLATE", DEFAULT_SYSTEM_PROMPT_TEMPLATE
@@ -108,9 +110,8 @@ def load_env(environ: Mapping[str, str]) -> Env:
         llm_timeout_seconds=_get_positive_float(environ, "LLM_TIMEOUT_SECONDS", 30.0),
         llm_temperature=_get_float(environ, "LLM_TEMPERATURE", 1.0),
         llm_max_tokens=_get_positive_int(environ, "LLM_MAX_TOKENS", 2048),
-        litellm_callback_module_name=environ.get("LITELLM_CALLBACK_MODULE_NAME")
-        or None,
-        litellm_drop_params=environ.get("LITELLM_DROP_PARAMS") or None,
+        llm_callback_module_name=environ.get("LLM_CALLBACK_MODULE_NAME") or None,
+        llm_drop_params=environ.get("LLM_DROP_PARAMS") or None,
         log_level=_get_log_level(environ, "LOG_LEVEL"),
         deps_log_level=_get_log_level(environ, "DEPS_LOG_LEVEL"),
         slack_stream_buffer_size=_get_positive_int(
@@ -137,6 +138,23 @@ def load_env(environ: Mapping[str, str]) -> Env:
         sqs_queue_url=_get_queue_url(environ, "SQS_QUEUE_URL"),
         file_bucket=environ.get("FILE_BUCKET") or None,
     )
+
+
+# Settings an earlier release read under another name. LiteLLM reads
+# variables that start with LITELLM_ itself, so Collmbo's own are named apart
+# from them.
+_RENAMED_SETTINGS = {
+    "LITELLM_CALLBACK_MODULE_NAME": "LLM_CALLBACK_MODULE_NAME",
+    "LITELLM_DROP_PARAMS": "LLM_DROP_PARAMS",
+}
+
+
+def _refuse_renamed_settings(environ: Mapping[str, str]) -> None:
+    # Ignored, an old name would quietly turn its feature off, so it stops
+    # the start with the name to use instead.
+    for old, new in _RENAMED_SETTINGS.items():
+        if environ.get(old):
+            raise ValueError(f"{old} is now {new}: set {new} instead")
 
 
 def require_env(environ: Mapping[str, str], name: str) -> str:
@@ -242,8 +260,8 @@ LLM_MODEL = ENV.llm_model
 LLM_TIMEOUT_SECONDS = ENV.llm_timeout_seconds
 LLM_TEMPERATURE = ENV.llm_temperature
 LLM_MAX_TOKENS = ENV.llm_max_tokens
-LITELLM_CALLBACK_MODULE_NAME = ENV.litellm_callback_module_name
-LITELLM_DROP_PARAMS = ENV.litellm_drop_params
+LLM_CALLBACK_MODULE_NAME = ENV.llm_callback_module_name
+LLM_DROP_PARAMS = ENV.llm_drop_params
 SLACK_STREAM_BUFFER_SIZE = ENV.slack_stream_buffer_size
 FILE_INPUT_MODALITIES = ENV.file_input_modalities
 TOOLS_MODULE_NAME = ENV.tools_module_name

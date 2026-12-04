@@ -14,8 +14,8 @@ from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.types.utils import Choices, Message, ModelResponse
 
 from app.env import (
-    LITELLM_CALLBACK_MODULE_NAME,
-    LITELLM_DROP_PARAMS,
+    LLM_CALLBACK_MODULE_NAME,
+    LLM_DROP_PARAMS,
     LLM_MAX_TOKENS,
     LLM_MODEL,
     LLM_TEMPERATURE,
@@ -36,8 +36,8 @@ litellm.drop_params = True
 
 logger = logging.getLogger(__name__)
 
-if LITELLM_CALLBACK_MODULE_NAME is not None:
-    callback_module = import_module(LITELLM_CALLBACK_MODULE_NAME)
+if LLM_CALLBACK_MODULE_NAME is not None:
+    callback_module = import_module(LLM_CALLBACK_MODULE_NAME)
     litellm.callbacks = [callback_module.CallbackHandler()]
 
 
@@ -87,9 +87,9 @@ async def call_litellm_completion(
         kwargs["tools"] = tools
 
     additional_kwargs: dict[str, list[str]] = {}
-    if LITELLM_DROP_PARAMS is not None:
+    if LLM_DROP_PARAMS is not None:
         additional_kwargs["additional_drop_params"] = [
-            param.strip() for param in LITELLM_DROP_PARAMS.split(",")
+            param.strip() for param in LLM_DROP_PARAMS.split(",")
         ]
 
     return await litellm.acompletion(**kwargs, **additional_kwargs)
