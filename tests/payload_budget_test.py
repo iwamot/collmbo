@@ -39,6 +39,7 @@ def _selection(file_id: str) -> FileToFetch:
         modality="image",
         format="png",
         name=f"{file_id}.png",
+        editable=False,
     )
 
 
@@ -161,6 +162,7 @@ def _converse_block(modality: Modality, file_format: str, data: str) -> dict:
         modality=modality,
         format=file_format,
         name="a" * 255,
+        editable=False,
     )
     item = build_file_block(selection, data_base64=data).item
     url = (

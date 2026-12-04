@@ -632,6 +632,7 @@ def _selection(modality: Modality, fmt: str, name: str | None = None) -> FileToF
         modality=modality,
         format=fmt,
         name=name,
+        editable=False,
     )
 
 

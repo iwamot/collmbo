@@ -36,6 +36,12 @@ def test_defaults_apply_when_nothing_is_set():
 QUEUE_URL = "https://sqs.ap-northeast-1.amazonaws.com/123456789012/collmbo.fifo"
 
 
+def test_the_bucket_for_files_is_optional():
+    assert load_env({}).file_bucket is None
+    assert load_env({"FILE_BUCKET": ""}).file_bucket is None
+    assert load_env({"FILE_BUCKET": "files"}).file_bucket == "files"
+
+
 def test_a_queue_url_is_kept():
     assert load_env({"SQS_QUEUE_URL": QUEUE_URL}).sqs_queue_url == QUEUE_URL
     assert load_env({}).sqs_queue_url is None

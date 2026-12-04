@@ -10,6 +10,7 @@ from cobito import (
     TIMEOUT_TEXT,
     Arrival,
     DisplayNames,
+    FileCache,
     FileToFetch,
     ParentMentions,
     QueuedRequest,
@@ -48,6 +49,7 @@ from app.env import (
     SLACK_STREAM_BUFFER_SIZE,
     SYSTEM_PROMPT_TEMPLATE,
 )
+from app.file_cache_service import open_file_cache
 from app.home_tab_logic import (
     extract_cancel_server_index,
     extract_disable_server_index,
@@ -263,11 +265,13 @@ async def answer_in_thread(
     """
     waiting = None
     streamer = None
+    file_cache = open_file_cache(team_id)
     try:
         waiting = WaitingReaction(client, channel_id=channel_id, message_ts=waiting_ts)
         await waiting.add()
         replies, file_blocks, display_names = await gather_conversation(
             client=client,
+            file_cache=file_cache,
             replies=await read_replies(),
             bot_user_id=bot_user_id,
             bot_token=bot_token,
@@ -337,11 +341,14 @@ async def answer_in_thread(
     finally:
         if waiting is not None:
             await waiting.clear()
+        if file_cache is not None:
+            await file_cache.settle()
 
 
 async def gather_conversation(
     *,
     client: AsyncWebClient,
+    file_cache: FileCache | None,
     replies: list[dict],
     bot_user_id: str | None,
     bot_token: str | None,
@@ -356,6 +363,8 @@ async def gather_conversation(
 
     Args:
         client (AsyncWebClient): The Slack AsyncWebClient instance.
+        file_cache (FileCache | None): The copies of files to look in before
+            downloading them.
         replies (list[dict]): The thread's replies, in chronological order.
         bot_user_id (str | None): Collmbo's own user ID.
         bot_token (str | None): The bot token, for downloading files.
@@ -390,7 +399,9 @@ async def gather_conversation(
         file_overhead_bytes=FILE_BLOCK_OVERHEAD_BYTES,
         rewrite=redaction(REDACT_PATTERNS, enabled=REDACTION_ENABLED),
     )
-    file_blocks = await fetch_file_blocks_for_selections(bot_token, selections)
+    file_blocks = await fetch_file_blocks_for_selections(
+        bot_token, selections, file_cache
+    )
     return kept_replies, file_blocks, display_names
 
 
@@ -436,7 +447,9 @@ def conversation_messages(
 
 
 async def fetch_file_blocks_for_selections(
-    bot_token: str | None, selections: list[FileToFetch]
+    bot_token: str | None,
+    selections: list[FileToFetch],
+    file_cache: FileCache | None,
 ) -> dict[str, FileBlock]:
     """
     Download the selected files.
@@ -444,6 +457,8 @@ async def fetch_file_blocks_for_selections(
     Args:
         bot_token (str | None): The bot token, for downloading files.
         selections (list[FileToFetch]): The files that survived the trim.
+        file_cache (FileCache | None): The copies of files to look in before
+            downloading them.
 
     Returns:
         dict[str, FileBlock]: Content items keyed by Slack file ID.
@@ -452,7 +467,9 @@ async def fetch_file_blocks_for_selections(
         return {}
     if bot_token is None:
         raise ValueError("bot_token cannot be None")
-    return await fetch_files(selections, bot_token=bot_token, build=build_file_block)
+    return await fetch_files(
+        selections, bot_token=bot_token, build=build_file_block, cache=file_cache
+    )
 
 
 async def handle_app_home_opened(client: AsyncWebClient, event: dict) -> None:
