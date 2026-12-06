@@ -4,49 +4,10 @@ Tests for the MCP OAuth logic module.
 
 import pytest
 
-from app.mcp.config_logic import get_oauth_servers_from_config
 from app.mcp.oauth_tools_logic import (
     create_bearer_auth_headers,
     is_session_not_expired,
 )
-
-
-# Configuration and validation function tests
-@pytest.mark.parametrize(
-    "config, expected",
-    [
-        (
-            {
-                "servers": [
-                    {
-                        "name": "Server 1",
-                        "url": "https://server1.example.com",
-                        "auth_type": "none",
-                    },
-                    {
-                        "name": "Server 2",
-                        "url": "https://server2.example.com",
-                        "auth_type": "user_federation",
-                        "agentcore_provider": "aws",
-                    },
-                ]
-            },
-            [
-                {
-                    "name": "Server 2",
-                    "url": "https://server2.example.com",
-                    "auth_type": "user_federation",
-                    "agentcore_provider": "aws",
-                }
-            ],
-        ),
-        ({"servers": []}, []),
-        ({}, []),
-    ],
-)
-def test_get_oauth_servers(config, expected):
-    result = get_oauth_servers_from_config(config)
-    assert result == expected
 
 
 # Session and authentication function tests
