@@ -7,6 +7,7 @@ for MCP server authentication with user verification.
 Deploy this as a Lambda function with Function URL enabled.
 """
 
+import html
 import json
 import logging
 import os
@@ -129,8 +130,8 @@ def lambda_handler(event, context):
                         <h1>🔐 Complete Authentication</h1>
                         <p>Please enter the verification code shown in your Slack app to complete the authentication process.</p>
                         <form method="post" action="/verify">
-                            <input type="hidden" name="agentcore_user_id_prefix" value="{agentcore_user_id_prefix}">
-                            <input type="hidden" name="session_id" value="{session_id}">
+                            <input type="hidden" name="agentcore_user_id_prefix" value="{html.escape(agentcore_user_id_prefix)}">
+                            <input type="hidden" name="session_id" value="{html.escape(session_id)}">
                             <label for="last_8_chars">Verification Code (8 characters):</label>
                             <input type="text" id="last_8_chars" name="last_8_chars" maxlength="8" pattern="[a-f0-9]{{8}}"
                                    placeholder="e.g., e9f0a1b2" required autofocus>
