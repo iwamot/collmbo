@@ -2,6 +2,12 @@
 Service functions shared by the MCP clients that collmbo opens.
 
 Each call opens its own session over streamable HTTP and closes it when done.
+Tool listings outlive the sessions: they are kept in the MCP SDK's response
+cache, one store for the whole process, partitioned by the credential that
+fetched them (see `cache_logic`). A tool is listed in the session that calls
+it, so arguments its listing marks with `x-mcp-header` travel in headers too;
+the listing is usually served from the cache.
+
 A server that cannot be reached, or that refuses the session (an expired OAuth
 token, say), raises `MCPConnectionError`. A tool call that fails once the
 session is open comes back as an error result instead, so the model sees what
@@ -17,12 +23,19 @@ person, so that is refused.
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 
 import anyio
-from mcp import ClientSession
-from mcp.client import Client, ClientRequestContext
+from mcp import MCPError
+from mcp.client import (
+    CacheConfig,
+    Client,
+    ClientRequestContext,
+    InMemoryResponseCacheStore,
+)
 from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 from mcp.types import (
+    HEADER_MISMATCH,
     INVALID_REQUEST,
     CallToolResult,
     ElicitRequestParams,
@@ -30,10 +43,11 @@ from mcp.types import (
     ErrorData,
     InputRequiredResult,
     InputResponses,
-    PaginatedRequestParams,
     TextContent,
     Tool,
 )
+
+from app.mcp.cache_logic import UNHINTED_LISTING_SECONDS, listing_lifetime_seconds
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +55,21 @@ logger = logging.getLogger(__name__)
 # work it has started. Collmbo does so after a short wait, this many times.
 STATE_ONLY_ROUNDS = 10
 STATE_ONLY_WAIT_SECONDS = 0.25
+
+# The listings of every server Collmbo talks to, kept between sessions.
+_LISTINGS = InMemoryResponseCacheStore()
+
+# How many pages of a listing are read before giving up on one that never
+# ends.
+LISTING_PAGE_CAP = 100
+
+
+@dataclass(frozen=True)
+class ToolListing:
+    """A server's tools, and how long the listing stays fresh."""
+
+    tools: list[Tool]
+    lifetime_seconds: int
 
 
 class MCPConnectionError(Exception):
@@ -60,8 +89,8 @@ async def _refuse_elicitation(
 
 @asynccontextmanager
 async def _open_session(
-    url: str, headers: dict[str, str] | None
-) -> AsyncGenerator[ClientSession]:
+    url: str, headers: dict[str, str] | None, partition: str
+) -> AsyncGenerator[Client]:
     """
     Open a session with an MCP server, on the newest protocol it speaks.
 
@@ -71,58 +100,119 @@ async def _open_session(
     Args:
         url (str): The MCP server URL.
         headers (Optional[dict[str, str]]): Headers to send, or None.
+        partition (str): The credential the headers carry, which keeps the
+            listings it fetches apart from any other's.
 
     Yields:
-        ClientSession: The session, ready for requests.
+        Client: The client, connected and ready for requests.
     """
+    # The client is handed a transport rather than the URL, so the URL is
+    # named as the server's identity in the shared store.
+    cache = CacheConfig(
+        store=_LISTINGS,
+        partition=partition,
+        target_id=url,
+        default_ttl_ms=UNHINTED_LISTING_SECONDS * 1000,
+    )
     async with (
         create_mcp_http_client(headers=headers) as http_client,
         Client(
             streamable_http_client(url, http_client=http_client),
             mode="auto",
             elicitation_callback=_refuse_elicitation,
+            cache=cache,
         ) as client,
     ):
-        yield client.session
+        yield client
 
 
-async def list_all_tools(url: str, headers: dict[str, str] | None) -> list[Tool]:
+async def list_all_tools(
+    url: str, headers: dict[str, str] | None, partition: str
+) -> ToolListing:
     """
     List every tool an MCP server exposes, following its pagination.
 
     A server may split tools/list into pages; reading only the first page would
-    drop the rest without any error.
+    drop the rest without any error. The first page is served from the cache
+    while it is fresh; the rest are always fetched.
 
     Args:
         url (str): The MCP server URL.
         headers (Optional[dict[str, str]]): Headers to send, or None.
+        partition (str): The credential the headers carry.
 
     Returns:
-        list[Tool]: The tools from all pages, in the server's order.
+        ToolListing: The tools from all pages, in the server's order, and how
+            long the first page says they stay fresh.
 
     Raises:
         MCPConnectionError: If the tools could not be listed.
     """
     try:
-        async with _open_session(url, headers) as session:
-            tools: list[Tool] = []
-            cursor: str | None = None
-            while True:
-                page = await session.list_tools(
-                    params=PaginatedRequestParams(cursor=cursor)
-                )
+        async with _open_session(url, headers, partition) as client:
+            first = await client.list_tools()
+            tools: list[Tool] = list(first.tools)
+            cursor = first.next_cursor
+            for _ in range(LISTING_PAGE_CAP):
+                if cursor is None:
+                    break
+                page = await client.list_tools(cursor=cursor)
                 tools.extend(page.tools)
                 cursor = page.next_cursor
-                if cursor is None:
-                    return tools
+            ttl_ms = first.ttl_ms if "ttl_ms" in first.model_fields_set else None
+            return ToolListing(tools, listing_lifetime_seconds(ttl_ms))
     except Exception as err:
         raise MCPConnectionError(f"Could not list the tools of {url}") from err
+
+
+async def _relist(client: Client, name: str) -> None:
+    """Fetch the listing again, bypassing the cache, up to the page naming the tool."""
+    cursor: str | None = None
+    for _ in range(LISTING_PAGE_CAP):
+        page = await client.list_tools(cursor=cursor, cache_mode="refresh")
+        cursor = page.next_cursor
+        if cursor is None or any(tool.name == name for tool in page.tools):
+            return
+
+
+async def _send_call(
+    client: Client,
+    name: str,
+    arguments: dict,
+    input_responses: InputResponses | None,
+    request_state: str | None,
+) -> CallToolResult | InputRequiredResult:
+    """
+    Send one tools/call, relisting and resending once if its headers are refused.
+
+    A server on protocol 2026-07-28 refuses a call whose `Mcp-Param-*`
+    headers do not match the tool's schema with HEADER_MISMATCH: the listing
+    the headers came from was stale, or did not reach the tool's page.
+    """
+
+    async def send() -> CallToolResult | InputRequiredResult:
+        return await client.session.call_tool(
+            name,
+            arguments,
+            input_responses=input_responses,
+            request_state=request_state,
+            allow_input_required=True,
+        )
+
+    try:
+        return await send()
+    except MCPError as err:
+        if err.code != HEADER_MISMATCH:
+            raise
+        await _relist(client, name)
+        return await send()
 
 
 async def call_tool(
     *,
     url: str,
     headers: dict[str, str] | None,
+    partition: str,
     name: str,
     arguments: dict,
     input_responses: InputResponses | None = None,
@@ -134,6 +224,7 @@ async def call_tool(
     Args:
         url (str): The MCP server URL.
         headers (Optional[dict[str, str]]): Headers to send, or None.
+        partition (str): The credential the headers carry.
         name (str): The tool's name on the server.
         arguments (dict): The arguments to pass to the tool.
         input_responses (InputResponses | None): The answers to the input
@@ -151,14 +242,13 @@ async def call_tool(
     """
     result: CallToolResult | InputRequiredResult | None = None
     try:
-        async with _open_session(url, headers) as session:
+        async with _open_session(url, headers, partition) as client:
             try:
-                result = await session.call_tool(
-                    name,
-                    arguments,
-                    input_responses=input_responses,
-                    request_state=request_state,
-                    allow_input_required=True,
+                # Listing the tools in this session is what has the call
+                # mirror arguments into headers; the cache usually serves it.
+                await client.list_tools()
+                result = await _send_call(
+                    client, name, arguments, input_responses, request_state
                 )
                 for _ in range(STATE_ONLY_ROUNDS):
                     if (
@@ -167,11 +257,8 @@ async def call_tool(
                     ):
                         break
                     await anyio.sleep(STATE_ONLY_WAIT_SECONDS)
-                    result = await session.call_tool(
-                        name,
-                        arguments,
-                        request_state=result.request_state,
-                        allow_input_required=True,
+                    result = await _send_call(
+                        client, name, arguments, None, result.request_state
                     )
             except Exception as err:
                 logger.warning("MCP tool %s failed", name, exc_info=True)
