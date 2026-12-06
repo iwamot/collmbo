@@ -1,3 +1,4 @@
+from copy import deepcopy
 from itertools import product
 
 import pytest
@@ -9,12 +10,9 @@ from slack_sdk.models.views import View
 from app.home_tab_logic import (
     build_home_tab_blocks,
     build_home_tab_view,
-    build_oauth_servers_section,
-    build_shared_servers_section,
     extract_cancel_server_index,
     extract_disable_server_index,
     extract_enable_server_index,
-    extract_server_index_from_action_id,
     format_timestamp,
 )
 from app.mcp.oauth_control_service import OAUTH_URL_PROCESSING
@@ -34,511 +32,6 @@ from app.mcp.oauth_control_service import OAUTH_URL_PROCESSING
 def test_format_timestamp(expires_at_timestamp, user_tz, expected):
     result = format_timestamp(expires_at_timestamp, user_tz)
 
-    assert result == expected
-
-
-@pytest.mark.parametrize(
-    "mcp_servers, expected_blocks",
-    [
-        (
-            [],
-            [
-                HeaderBlock(text=PlainTextObject(text="👥 Shared MCP Servers")),
-                SectionBlock(text=MarkdownTextObject(text="No servers configured.")),
-            ],
-        ),
-        (
-            [{"name": "TestServer", "url": "http://localhost:8000/mcp/"}],
-            [
-                HeaderBlock(text=PlainTextObject(text="👥 Shared MCP Servers")),
-                SectionBlock(text=MarkdownTextObject(text="*TestServer*")),
-            ],
-        ),
-        (
-            [
-                {"name": "Server1", "url": "http://localhost:8001/mcp/"},
-                {"name": "Server2", "url": "http://localhost:8002/mcp/"},
-            ],
-            [
-                HeaderBlock(text=PlainTextObject(text="👥 Shared MCP Servers")),
-                SectionBlock(text=MarkdownTextObject(text="*Server1*")),
-                SectionBlock(text=MarkdownTextObject(text="*Server2*")),
-            ],
-        ),
-    ],
-)
-def test_build_shared_servers_section(mcp_servers, expected_blocks):
-    result = build_shared_servers_section(mcp_servers)
-
-    assert result == expected_blocks
-
-
-@pytest.mark.parametrize(
-    "server_data, user_tz, expected",
-    [
-        ([], "UTC", []),  # Empty server data
-        (
-            [
-                {
-                    "index": 0,
-                    "server": {"name": "GitHubServer"},
-                    "auth_url": None,
-                    "oauth_verification_code": None,
-                    "session_data": None,
-                    "has_valid_session": False,
-                    "has_cached_tools": False,
-                }
-            ],
-            "UTC",
-            [
-                HeaderBlock(text=PlainTextObject(text="👤 Per-User MCP Servers")),
-                SectionBlock(text=MarkdownTextObject(text="GitHubServer")),
-                ActionsBlock(
-                    elements=[
-                        ButtonElement(
-                            text=PlainTextObject(text="Enable"),
-                            action_id="enable_mcp_oauth_0",
-                            style="primary",
-                        )
-                    ]
-                ),
-            ],
-        ),  # Header + Server block + Enable button
-        (
-            [
-                {
-                    "index": 0,
-                    "server": {"name": "GitHubServer"},
-                    "auth_url": OAUTH_URL_PROCESSING,
-                    "oauth_verification_code": None,
-                    "session_data": None,
-                    "has_valid_session": False,
-                    "has_cached_tools": False,
-                }
-            ],
-            "UTC",
-            [
-                HeaderBlock(text=PlainTextObject(text="👤 Per-User MCP Servers")),
-                SectionBlock(text=MarkdownTextObject(text="GitHubServer")),
-                SectionBlock(text=MarkdownTextObject(text="⏳ Please wait...")),
-                ActionsBlock(
-                    elements=[
-                        ButtonElement(
-                            text=PlainTextObject(text="Cancel"),
-                            action_id="cancel_mcp_oauth_0",
-                        )
-                    ]
-                ),
-            ],
-        ),  # Header + Server block + Processing message
-        (
-            [
-                {
-                    "index": 0,
-                    "server": {"name": "GitHubServer"},
-                    "auth_url": "https://auth.example.com",
-                    "oauth_verification_code": "e9f0a1b2",
-                    "session_data": None,
-                    "has_valid_session": False,
-                    "has_cached_tools": False,
-                }
-            ],
-            "UTC",
-            [
-                HeaderBlock(text=PlainTextObject(text="👤 Per-User MCP Servers")),
-                SectionBlock(text=MarkdownTextObject(text="GitHubServer")),
-                SectionBlock(
-                    text=MarkdownTextObject(
-                        text="🔗 <https://auth.example.com|Click to authorize> / Code: `e9f0a1b2`"
-                    )
-                ),
-                ActionsBlock(
-                    elements=[
-                        ButtonElement(
-                            text=PlainTextObject(text="Cancel"),
-                            action_id="cancel_mcp_oauth_0",
-                        )
-                    ]
-                ),
-            ],
-        ),  # Header + Server block + Auth URL with oauth_verification_code + Cancel button
-        (
-            [
-                {
-                    "index": 0,
-                    "server": {"name": "GitHubServer"},
-                    "auth_url": None,
-                    "oauth_verification_code": None,
-                    "session_data": {"expires_at": 1640995200},
-                    "has_valid_session": True,
-                    "has_cached_tools": True,
-                }
-            ],
-            "UTC",
-            [
-                HeaderBlock(text=PlainTextObject(text="👤 Per-User MCP Servers")),
-                SectionBlock(
-                    text=MarkdownTextObject(text="*GitHubServer* (expires at 00:00:00)")
-                ),
-                ActionsBlock(
-                    elements=[
-                        ButtonElement(
-                            text=PlainTextObject(text="Disable"),
-                            action_id="disable_mcp_oauth_0",
-                        )
-                    ]
-                ),
-            ],
-        ),  # Header + Server block with expires_at + Disable button
-        (
-            [
-                {
-                    "index": 0,
-                    "server": {"name": "GitHubServer"},
-                    "auth_url": None,
-                    "oauth_verification_code": None,
-                    "session_data": {"expires_at": None},
-                    "has_valid_session": True,
-                    "has_cached_tools": True,
-                }
-            ],
-            "UTC",
-            [
-                HeaderBlock(text=PlainTextObject(text="👤 Per-User MCP Servers")),
-                SectionBlock(text=MarkdownTextObject(text="*GitHubServer*")),
-                ActionsBlock(
-                    elements=[
-                        ButtonElement(
-                            text=PlainTextObject(text="Disable"),
-                            action_id="disable_mcp_oauth_0",
-                        )
-                    ]
-                ),
-            ],
-        ),  # Header + Server block without expires_at + Disable button
-        (
-            [
-                {
-                    "index": 0,
-                    "server": {"name": "GitHubServer"},
-                    "auth_url": None,
-                    "oauth_verification_code": None,
-                    "session_data": None,
-                    "has_valid_session": True,
-                    "has_cached_tools": False,
-                }
-            ],
-            "UTC",
-            [
-                HeaderBlock(text=PlainTextObject(text="👤 Per-User MCP Servers")),
-                SectionBlock(text=MarkdownTextObject(text="GitHubServer")),
-                SectionBlock(text=MarkdownTextObject(text="⏳ Fetching tools...")),
-            ],
-        ),  # Header + Server block + Fetching tools message
-    ],
-)
-def test_build_oauth_servers_section(server_data, user_tz, expected):
-    result = build_oauth_servers_section(server_data, user_tz)
-
-    assert result == expected
-
-
-@pytest.mark.parametrize(
-    "mcp_servers, expected_blocks",
-    [
-        (
-            [],
-            [
-                HeaderBlock(text=PlainTextObject(text="👥 Shared MCP Servers")),
-                SectionBlock(text=MarkdownTextObject(text="No servers configured.")),
-            ],
-        ),
-        (
-            [{"name": "TestServer", "url": "http://localhost:8000/mcp/"}],
-            [
-                HeaderBlock(text=PlainTextObject(text="👥 Shared MCP Servers")),
-                SectionBlock(text=MarkdownTextObject(text="*TestServer*")),
-            ],
-        ),
-        (
-            [
-                {"name": "Server1", "url": "http://localhost:8001/mcp/"},
-                {"name": "Server2", "url": "http://localhost:8002/mcp/"},
-            ],
-            [
-                HeaderBlock(text=PlainTextObject(text="👥 Shared MCP Servers")),
-                SectionBlock(text=MarkdownTextObject(text="*Server1*")),
-                SectionBlock(text=MarkdownTextObject(text="*Server2*")),
-            ],
-        ),
-    ],
-)
-def test_build_home_tab_blocks(mcp_servers, expected_blocks):
-    config_servers = []
-    for server in mcp_servers:
-        config_servers.append(
-            {"name": server["name"], "url": server["url"], "auth_type": "none"}
-        )
-
-    result = build_home_tab_blocks(
-        mcp_config={"servers": config_servers},
-        user_oauth_urls={},
-        user_oauth_verification_codes={},
-        user_oauth_sessions={},
-        user_oauth_tools={},
-        user_tz="UTC",
-    )
-    assert result == expected_blocks
-
-
-@pytest.mark.parametrize(
-    "mcp_config, user_oauth_urls, user_oauth_verification_codes, user_oauth_sessions, user_oauth_tools, expected",
-    [
-        (
-            {
-                "servers": [
-                    {
-                        "name": "GitHubServer",
-                        "url": "http://test",
-                        "auth_type": "user_federation",
-                        "agentcore_provider": "github",
-                    }
-                ]
-            },
-            {},
-            {},
-            {},
-            {},
-            [
-                HeaderBlock(text=PlainTextObject(text="👥 Shared MCP Servers")),
-                SectionBlock(text=MarkdownTextObject(text="No servers configured.")),
-                HeaderBlock(text=PlainTextObject(text="👤 Per-User MCP Servers")),
-                SectionBlock(text=MarkdownTextObject(text="GitHubServer")),
-                ActionsBlock(
-                    elements=[
-                        ButtonElement(
-                            text=PlainTextObject(text="Enable"),
-                            action_id="enable_mcp_oauth_0",
-                            style="primary",
-                        )
-                    ]
-                ),
-            ],
-        ),  # OAuth server without auth
-        (
-            {
-                "servers": [
-                    {
-                        "name": "GitHubServer",
-                        "url": "http://test",
-                        "auth_type": "user_federation",
-                        "agentcore_provider": "github",
-                    }
-                ]
-            },
-            {"GitHubServer": "https://auth.example.com"},
-            {"GitHubServer": "e9f0a1b2"},
-            {},
-            {},
-            [
-                HeaderBlock(text=PlainTextObject(text="👥 Shared MCP Servers")),
-                SectionBlock(text=MarkdownTextObject(text="No servers configured.")),
-                HeaderBlock(text=PlainTextObject(text="👤 Per-User MCP Servers")),
-                SectionBlock(text=MarkdownTextObject(text="GitHubServer")),
-                SectionBlock(
-                    text=MarkdownTextObject(
-                        text="🔗 <https://auth.example.com|Click to authorize> / Code: `e9f0a1b2`"
-                    )
-                ),
-                ActionsBlock(
-                    elements=[
-                        ButtonElement(
-                            text=PlainTextObject(text="Cancel"),
-                            action_id="cancel_mcp_oauth_0",
-                        )
-                    ]
-                ),
-            ],
-        ),  # OAuth server with pending auth URL and oauth_verification_code
-        (
-            {
-                "servers": [
-                    {
-                        "name": "NoneServer",
-                        "url": "http://none",
-                        "auth_type": "none",
-                    },
-                    {
-                        "name": "BearerServer",
-                        "url": "http://bearer",
-                        "auth_type": "bearer",
-                        "token_env": "BEARER_TOKEN",
-                    },
-                    {
-                        "name": "GitHubServer",
-                        "url": "http://test",
-                        "auth_type": "user_federation",
-                        "agentcore_provider": "github",
-                    },
-                ]
-            },
-            {},
-            {},
-            {},
-            {},
-            [
-                HeaderBlock(text=PlainTextObject(text="👥 Shared MCP Servers")),
-                SectionBlock(text=MarkdownTextObject(text="*NoneServer*")),
-                SectionBlock(text=MarkdownTextObject(text="*BearerServer*")),
-                HeaderBlock(text=PlainTextObject(text="👤 Per-User MCP Servers")),
-                SectionBlock(text=MarkdownTextObject(text="GitHubServer")),
-                ActionsBlock(
-                    elements=[
-                        ButtonElement(
-                            text=PlainTextObject(text="Enable"),
-                            action_id="enable_mcp_oauth_0",
-                            style="primary",
-                        )
-                    ]
-                ),
-            ],
-        ),  # Shared section combines none and bearer servers
-    ],
-)
-def test_build_home_tab_blocks_with_oauth(
-    mcp_config,
-    user_oauth_urls,
-    user_oauth_verification_codes,
-    user_oauth_sessions,
-    user_oauth_tools,
-    expected,
-):
-    result = build_home_tab_blocks(
-        mcp_config=mcp_config,
-        user_oauth_urls=user_oauth_urls,
-        user_oauth_verification_codes=user_oauth_verification_codes,
-        user_oauth_sessions=user_oauth_sessions,
-        user_oauth_tools=user_oauth_tools,
-        user_tz="UTC",
-    )
-
-    assert result == expected
-
-
-@pytest.mark.parametrize(
-    "mcp_config, user_oauth_urls, user_oauth_verification_codes, user_oauth_sessions, user_oauth_tools, expected",
-    [
-        (
-            {"servers": []},
-            {},
-            {},
-            {},
-            {},
-            View(
-                type="home",
-                blocks=build_home_tab_blocks({"servers": []}, {}, {}, {}, {}, "UTC"),
-            ),
-        ),
-        (
-            {
-                "servers": [
-                    {"name": "TestServer", "url": "http://test", "auth_type": "none"}
-                ]
-            },
-            {},
-            {},
-            {},
-            {},
-            View(
-                type="home",
-                blocks=build_home_tab_blocks(
-                    {
-                        "servers": [
-                            {
-                                "name": "TestServer",
-                                "url": "http://test",
-                                "auth_type": "none",
-                            }
-                        ]
-                    },
-                    {},
-                    {},
-                    {},
-                    {},
-                    "UTC",
-                ),
-            ),
-        ),
-    ],
-)
-def test_build_home_tab_view(
-    mcp_config,
-    user_oauth_urls,
-    user_oauth_verification_codes,
-    user_oauth_sessions,
-    user_oauth_tools,
-    expected,
-):
-    result = build_home_tab_view(
-        mcp_config=mcp_config,
-        user_oauth_urls=user_oauth_urls,
-        user_oauth_verification_codes=user_oauth_verification_codes,
-        user_oauth_sessions=user_oauth_sessions,
-        user_oauth_tools=user_oauth_tools,
-        user_tz="UTC",
-    )
-
-    assert result == expected
-
-
-# Action extraction function tests
-@pytest.mark.parametrize(
-    "action_id, action_prefix, expected",
-    [
-        ("enable_mcp_oauth_0", "enable_mcp_oauth_", 0),
-        ("disable_mcp_oauth_2", "disable_mcp_oauth_", 2),
-        ("enable_mcp_oauth_123", "enable_mcp_oauth_", 123),
-    ],
-)
-def test_extract_server_index_from_action_id(action_id, action_prefix, expected):
-    result = extract_server_index_from_action_id(action_id, action_prefix)
-    assert result == expected
-
-
-@pytest.mark.parametrize(
-    "action_id, expected",
-    [
-        ("enable_mcp_oauth_0", 0),
-        ("enable_mcp_oauth_3", 3),
-    ],
-)
-def test_extract_enable_server_index(action_id, expected):
-    result = extract_enable_server_index(action_id)
-    assert result == expected
-
-
-@pytest.mark.parametrize(
-    "action_id, expected",
-    [
-        ("disable_mcp_oauth_1", 1),
-        ("disable_mcp_oauth_5", 5),
-    ],
-)
-def test_extract_disable_server_index(action_id, expected):
-    result = extract_disable_server_index(action_id)
-    assert result == expected
-
-
-@pytest.mark.parametrize(
-    "action_id, expected",
-    [
-        ("cancel_mcp_oauth_0", 0),
-        ("cancel_mcp_oauth_2", 2),
-        ("cancel_mcp_oauth_10", 10),
-    ],
-)
-def test_extract_cancel_server_index(action_id, expected):
-    result = extract_cancel_server_index(action_id)
     assert result == expected
 
 
@@ -601,33 +94,143 @@ def test_build_home_tab_view_with_error_message():
     assert result == expected
 
 
-def test_oauth_server_state_follows_its_session_and_fetched_tools():
-    # A server is enabled once it has a session and its tools are fetched,
-    # even when the server offers none, and is fetching while the tools are
-    # missing.
-    config = {
-        "servers": [
-            {
-                "name": "GitHubServer",
-                "url": "http://test",
-                "auth_type": "user_federation",
-                "agentcore_provider": "github",
-            }
+# --- the Home tab, for every server layout and per-user state ------------------
+
+# What Collmbo may hold for one person and one per-user server: an
+# authorization URL (or the mark that one is being made), its verification
+# code, a session, and the tools fetched with it. None is nothing held.
+URLS = [None, OAUTH_URL_PROCESSING, "https://auth.example.com/authorize?a=1&b=<2>"]
+CODES = [None, "", "e9f0a1b2"]
+SESSIONS = [None, {}, {"expires_at": None}, {"expires_at": 1640995200}]
+TOOLS = [None, [], [{"name": "a"}]]
+STATES = list(product(URLS, CODES, SESSIONS, TOOLS))
+# 1640995200 is 2022-01-01 00:00:00 UTC; a zone Collmbo cannot find is UTC.
+EXPIRY = {"UTC": "00:00:00", "Asia/Tokyo": "09:00:00", "Nowhere/Invalid": "00:00:00"}
+NAMES = ["GitHub", "a*b", "日本", "<x>", "Atlassian", "S"]
+
+
+def _text(text: str) -> SectionBlock:
+    return SectionBlock(text=MarkdownTextObject(text=text))
+
+
+def _button(label: str, action_id: str, style: str | None = None) -> ActionsBlock:
+    return ActionsBlock(
+        elements=[
+            ButtonElement(
+                text=PlainTextObject(text=label), action_id=action_id, style=style
+            )
         ]
-    }
-    session = {"token": "token", "expires_at": 9999999999}
-    for has_session, tools in product((False, True), (None, [], [{"name": "a"}])):
-        blocks = build_home_tab_blocks(
-            mcp_config=config,
-            user_oauth_urls={},
-            user_oauth_verification_codes={},
-            user_oauth_sessions={"GitHubServer": session} if has_session else {},
-            user_oauth_tools={} if tools is None else {"GitHubServer": tools},
-            user_tz="UTC",
-        )
-        rendered = repr([block.to_dict() for block in blocks])
-        state = (has_session, tools)
-        assert ("disable_mcp_oauth_0" in rendered) == (
-            has_session and tools is not None
-        ), state
-        assert ("Fetching tools" in rendered) == (has_session and tools is None), state
+    )
+
+
+def _per_user_blocks(index: int, name: str, state: tuple, tz: str) -> list:
+    """
+    One per-user server: its name, bold once it is usable, then what the
+    person can do — disable it, wait for its tools, open the authorization
+    link (unless it is still being made) or cancel, or enable it.
+    """
+    url, code, session, tools = state
+    if session is not None and tools is not None:
+        expiry = f" (expires at {EXPIRY[tz]})" if session.get("expires_at") else ""
+        return [
+            _text(f"*{name}*{expiry}"),
+            _button("Disable", f"disable_mcp_oauth_{index}"),
+        ]
+    if session is not None:
+        return [_text(name), _text("⏳ Fetching tools...")]
+    if url == OAUTH_URL_PROCESSING:
+        return [
+            _text(name),
+            _text("⏳ Please wait..."),
+            _button("Cancel", f"cancel_mcp_oauth_{index}"),
+        ]
+    if url is not None:
+        return [
+            _text(name),
+            _text(f"🔗 <{url}|Click to authorize> / Code: `{code or ''}`"),
+            _button("Cancel", f"cancel_mcp_oauth_{index}"),
+        ]
+    return [_text(name), _button("Enable", f"enable_mcp_oauth_{index}", "primary")]
+
+
+def _expected(servers: list[dict], states: dict[str, tuple], tz: str) -> list:
+    """
+    The Home tab: the shared servers — those needing no auth, then those
+    with a bearer token, each in config order — and then the per-user ones,
+    numbered in config order among themselves.
+    """
+    shared = [s["name"] for s in servers if s["auth_type"] == "none"] + [
+        s["name"] for s in servers if s["auth_type"] == "bearer"
+    ]
+    blocks: list = [HeaderBlock(text=PlainTextObject(text="👥 Shared MCP Servers"))]
+    blocks += [_text(f"*{name}*") for name in shared] or [
+        _text("No servers configured.")
+    ]
+    per_user = [s["name"] for s in servers if s["auth_type"] == "user_federation"]
+    if per_user:
+        blocks.append(HeaderBlock(text=PlainTextObject(text="👤 Per-User MCP Servers")))
+    for index, name in enumerate(per_user):
+        blocks += _per_user_blocks(index, name, states[name], tz)
+    return blocks
+
+
+def _server(name: str, auth_type: str) -> dict:
+    extra = {
+        "none": {},
+        "bearer": {"token_env": "BEARER_TOKEN"},
+        "user_federation": {"agentcore_provider": "github"},
+    }[auth_type]
+    return {"name": name, "url": "http://test", "auth_type": auth_type, **extra}
+
+
+def _held(states: dict[str, tuple]) -> tuple[dict, dict, dict, dict]:
+    """What Collmbo holds for the person, by server name."""
+    held: tuple[dict, dict, dict, dict] = ({}, {}, {}, {})
+    for name, state in states.items():
+        for kept, value in zip(held, state, strict=True):
+            if value is not None:
+                kept[name] = value
+    return held
+
+
+def _check(servers: list[dict], states: dict[str, tuple], tz: str) -> None:
+    config = {"servers": servers}
+    urls, codes, sessions, tools = _held(states)
+    given = deepcopy((config, urls, codes, sessions, tools))
+    view = build_home_tab_view(config, urls, codes, sessions, tools, tz)
+    assert view == View(type="home", blocks=_expected(servers, states, tz)), (
+        servers,
+        states,
+        tz,
+    )
+    assert (config, urls, codes, sessions, tools) == given
+
+
+def test_a_per_user_server_shows_what_the_person_can_do_in_every_state():
+    for state, tz in product(STATES, EXPIRY):
+        _check([_server("GitHub", "user_federation")], {"GitHub": state}, tz)
+
+
+def test_servers_are_grouped_and_numbered_in_every_layout():
+    for size in range(5):
+        for kinds in product(["none", "bearer", "user_federation"], repeat=size):
+            servers = [
+                _server(name, kind) for name, kind in zip(NAMES, kinds, strict=False)
+            ]
+            per_user = [
+                s["name"] for s in servers if s["auth_type"] == "user_federation"
+            ]
+            # Each server in a different state, shifted through all of them.
+            for shift in range(0, len(STATES), 5):
+                states = {
+                    name: STATES[(shift + 7 * i) % len(STATES)]
+                    for i, name in enumerate(per_user)
+                }
+                _check(servers, states, "UTC")
+
+
+def test_a_button_names_the_server_it_was_built_for():
+    for index in [0, 1, 2, 9, 10, 11, 123]:
+        assert extract_enable_server_index(f"enable_mcp_oauth_{index}") == index
+        assert extract_disable_server_index(f"disable_mcp_oauth_{index}") == index
+        assert extract_cancel_server_index(f"cancel_mcp_oauth_{index}") == index

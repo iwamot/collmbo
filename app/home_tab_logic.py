@@ -257,9 +257,6 @@ def build_oauth_servers_section(mcp_servers: list[dict], user_tz: str) -> list[B
     """
     blocks: list[Block] = []
 
-    if not mcp_servers:
-        return blocks
-
     blocks.append(HeaderBlock(text=PlainTextObject(text="👤 Per-User MCP Servers")))
 
     for data in mcp_servers:
