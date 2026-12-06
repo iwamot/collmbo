@@ -3,6 +3,7 @@ Tests for MCP tools logic module.
 """
 
 import base64
+import itertools
 
 import pytest
 from cobito import FileOutput
@@ -24,80 +25,94 @@ from app.mcp.tools_logic import (
     render_tool_result,
     transform_mcp_spec_to_classic_tool,
 )
-from app.tools_logic import is_mcp_tool_name
+from app.tools_logic import is_mcp_tool_name, tool_display_name
+
+SPEC_NAMES = [
+    "",
+    "tool1",
+    "get_weather",
+    "get_user_info",
+    "my-complex-tool",
+    "tool-with-multiple-hyphens-in-name",
+    "_",
+    "__",
+    "0",
+    "0_x",
+    "n_0_x",
+    "日本",
+    "search",
+    "search_documentation",
+    "a_b",
+    "a_b_c",
+]
+AUTH_TYPES = ["none", "user_federation", "bearer"]
+SERVER_INDEXES = [0, 1, 3, 10, 12]
+# What a name may start with, and what may stand where the index goes: the
+# indexes the builder writes, and what int() or str.isdigit() would also take.
+PREFIXES = ["n", "u", "b", "x", "N", "", "unknown"]
+INDEX_TEXTS = [
+    "0",
+    "1",
+    "10",
+    "12",
+    "01",
+    "00",
+    "-1",
+    "+1",
+    " 1",
+    "1 ",
+    "²",
+    "١",
+    "1_0",
+    "a",
+    "invalidindex",
+    "",
+]
+PLAIN_NAMES = [
+    "search",
+    "x_0_y",
+    "n_x_y",
+    "tool1",
+    "get_weather",
+    "invalid",
+    "invalid_tool",
+    "tool1_n",
+    "n_0",
+    "",
+]
+SENTINEL = ("", "", -1)
 
 
-@pytest.mark.parametrize(
-    "spec_name, auth_type, server_index, expected",
-    [
-        ("tool1", "none", 0, "n_0_tool1"),
-        ("tool2", "user_federation", 1, "u_1_tool2"),
-        ("tool4", "bearer", 3, "b_3_tool4"),
-        ("tool3", "unknown", 2, "unknown_2_tool3"),
-        ("tool5", "none", 12, "n_12_tool5"),
-        ("get_weather", "bearer", 0, "b_0_get_weather"),
-    ],
-)
-def test_build_mcp_tool_name(spec_name, auth_type, server_index, expected):
-    result = build_mcp_tool_name(spec_name, auth_type, server_index)
-
-    assert result == expected
+def _built(name: str) -> tuple[str, str, int] | None:
+    """What the builder would have to be given to make the name, if anything."""
+    for auth_type in AUTH_TYPES:
+        for index in range(1000):
+            prefix = build_mcp_tool_name("", auth_type, index)
+            if name.startswith(prefix):
+                return name[len(prefix) :], auth_type, index
+    return None
 
 
-@pytest.mark.parametrize(
-    "tool_name, expected",
-    [
-        ("n_0_tool1", ("tool1", "none", 0)),
-        ("u_1_tool2", ("tool2", "user_federation", 1)),
-        ("b_3_tool4", ("tool4", "bearer", 3)),
-        ("u_2_my-complex-tool", ("my-complex-tool", "user_federation", 2)),
-        # Spec names containing the separator round-trip correctly
-        ("u_2_get_user_info", ("get_user_info", "user_federation", 2)),
-        # Server index with multiple digits
-        ("n_10_tool5", ("tool5", "none", 10)),
-    ],
-)
-def test_parse_mcp_tool_name(tool_name, expected):
-    result = parse_mcp_tool_name(tool_name)
-
-    assert result == expected
+def test_a_built_name_reads_back_as_what_built_it():
+    for spec, auth_type, index in itertools.product(
+        SPEC_NAMES, AUTH_TYPES, SERVER_INDEXES
+    ):
+        name = build_mcp_tool_name(spec, auth_type, index)
+        assert parse_mcp_tool_name(name) == (spec, auth_type, index), name
+        assert is_mcp_tool_name(name), name
+        assert tool_display_name(name) == spec, name
 
 
-@pytest.mark.parametrize(
-    "tool_name",
-    [
-        "tool1",
-        "tool1_n",
-        "x_0_tool1",
-        "n_abc_tool1",
-    ],
-)
-def test_parse_mcp_tool_name_errors(tool_name):
-    result = parse_mcp_tool_name(tool_name)
-    assert result == ("", "", -1)
-
-
-@pytest.mark.parametrize(
-    "name, expected",
-    [
-        ("n_0_tool1", True),
-        ("u_1_tool2", True),
-        ("b_3_tool4", True),
-        ("n_10_tool5", True),
-        ("tool3", False),
-        ("", False),
-        # Classic tool names with underscores are not misdetected as MCP
-        ("get_weather", False),
-        # Unrecognized auth abbreviation
-        ("x_0_tool1", False),
-        # Non-numeric server index
-        ("n_abc_tool1", False),
-    ],
-)
-def test_is_mcp_tool_name(name, expected):
-    result = is_mcp_tool_name(name)
-
-    assert result == expected
+def test_only_a_name_the_builder_makes_reads_as_an_mcp_tool():
+    names = PLAIN_NAMES + [
+        f"{prefix}_{index}_{spec}"
+        for prefix, index, spec in itertools.product(PREFIXES, INDEX_TEXTS, SPEC_NAMES)
+    ]
+    for name in names:
+        built = _built(name)
+        assert parse_mcp_tool_name(name) == (built or SENTINEL), name
+        assert is_mcp_tool_name(name) is (built is not None), name
+        assert tool_display_name(name) == (name if built is None else built[0]), name
 
 
 @pytest.mark.parametrize(

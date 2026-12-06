@@ -7,12 +7,6 @@ from dataclasses import dataclass
 from importlib import import_module
 
 from app.mcp.oauth_tools_logic import parse_mcp_tool_name
-from app.mcp.tools_logic import (
-    AUTH_TYPE_ABBREVIATIONS,
-    MCP_TOOL_NAME_SEPARATOR,
-)
-
-ABBREVIATION_TO_AUTH_TYPE = {v: k for k, v in AUTH_TYPE_ABBREVIATIONS.items()}
 
 
 def is_mcp_tool_name(name: str) -> bool:
@@ -25,12 +19,8 @@ def is_mcp_tool_name(name: str) -> bool:
     Returns:
         bool: True if the tool is an MCP tool, False otherwise.
     """
-    # An MCP tool name has the structure "{auth_abbrev}_{server_index}_{spec_name}".
-    parts = name.split(MCP_TOOL_NAME_SEPARATOR)
-    if len(parts) < 3:
-        return False
-    auth_abbrev, server_index = parts[0], parts[1]
-    return auth_abbrev in ABBREVIATION_TO_AUTH_TYPE and server_index.isdigit()
+    # A name is an MCP tool's exactly when it reads as one.
+    return parse_mcp_tool_name(name)[1] != ""
 
 
 def tool_display_name(name: str) -> str:

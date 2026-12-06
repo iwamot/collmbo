@@ -8,7 +8,6 @@ from app.mcp.config_logic import get_oauth_servers_from_config
 from app.mcp.oauth_tools_logic import (
     create_bearer_auth_headers,
     is_session_not_expired,
-    parse_mcp_tool_name,
 )
 
 
@@ -124,56 +123,4 @@ def test_is_session_not_expired(session, current_time, expected):
 )
 def test_create_bearer_auth_headers(token, additional_headers, expected):
     result = create_bearer_auth_headers(token, additional_headers)
-    assert result == expected
-
-
-@pytest.mark.parametrize(
-    "tool_name, expected",
-    [
-        (
-            "u_0_get_user_info",
-            ("get_user_info", "user_federation", 0),
-        ),
-        (
-            "u_1_search_repositories",
-            ("search_repositories", "user_federation", 1),
-        ),
-        (
-            "n_2_create_issue",
-            ("create_issue", "none", 2),
-        ),
-        (
-            "u_5_complex-tool-name",
-            ("complex-tool-name", "user_federation", 5),
-        ),
-        # Server index with multiple digits
-        (
-            "n_10_tool-with-multiple-hyphens-in-name",
-            ("tool-with-multiple-hyphens-in-name", "none", 10),
-        ),
-        # Invalid cases
-        (
-            "invalid",
-            ("", "", -1),
-        ),
-        (
-            "invalid_tool",
-            ("", "", -1),
-        ),
-        (
-            "x_0_tool",
-            ("", "", -1),
-        ),
-        (
-            "u_invalidindex_tool",
-            ("", "", -1),
-        ),
-        (
-            "",
-            ("", "", -1),
-        ),
-    ],
-)
-def test_parse_mcp_tool_name(tool_name, expected):
-    result = parse_mcp_tool_name(tool_name)
     assert result == expected
