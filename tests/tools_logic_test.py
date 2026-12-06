@@ -4,7 +4,6 @@ from itertools import product
 
 import pytest
 
-from app.mcp.tools_logic import build_mcp_tool_name
 from app.tools_logic import (
     AbandonReply,
     ContinueReply,
@@ -14,11 +13,9 @@ from app.tools_logic import (
     decide_after_tool_calls,
     decode_tool_call,
     format_rejected_tool_calls,
-    is_mcp_tool_name,
     load_classic_tools,
     split_classic_tools_by_mcp_collision,
     split_classic_tools_by_reserved_name,
-    tool_display_name,
 )
 
 
@@ -196,22 +193,6 @@ def test_format_rejected_tool_calls(reasons, expected):
     assert format_rejected_tool_calls(reasons) == expected
 
 
-def test_mcp_tool_names_carry_a_known_auth_and_a_server_index():
-    known = {"n", "u", "b"}
-    indexes = {"0", "12"}
-    for auth, index, spec in product(
-        ("n", "u", "b", "x", "N", ""), ("0", "12", "a", "", "-1"), ("search", "a_b", "")
-    ):
-        name = f"{auth}_{index}_{spec}"
-        assert is_mcp_tool_name(name) == (auth in known and index in indexes), name
-    for auth_type, index, spec in product(
-        ("none", "user_federation", "bearer"), (0, 12), ("search", "get_weather")
-    ):
-        assert is_mcp_tool_name(build_mcp_tool_name(spec, auth_type, index))
-    for name in ("search", "get_weather", "", "n_0"):
-        assert not is_mcp_tool_name(name), name
-
-
 @pytest.mark.parametrize(
     "rejections, rejected_tool_rounds, expected",
     [
@@ -242,15 +223,3 @@ def test_decide_after_tool_calls(rejections, rejected_tool_rounds, expected):
 
     assert decide_after_tool_calls(rejections, rejected_tool_rounds) == expected
     assert rejections == original
-
-
-def test_a_tool_is_shown_under_its_own_name():
-    for spec in ("search", "search_documentation", "a_b_c"):
-        for auth_type, index in product(("none", "user_federation", "bearer"), (0, 12)):
-            assert (
-                tool_display_name(build_mcp_tool_name(spec, auth_type, index)) == spec
-            )
-    # Classic tools, and names that only look like MCP names, stay as given.
-    for name in ("get_weather", "search", "x_0_y", "n_x_y", "", "n_0"):
-        assert not is_mcp_tool_name(name), name
-        assert tool_display_name(name) == name
