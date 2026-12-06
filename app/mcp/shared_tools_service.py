@@ -5,102 +5,130 @@ Service functions for shared MCP tools integration.
 import asyncio
 import logging
 import os
+import time
+from dataclasses import dataclass
 
 from cobito import FileOutput
 from mcp.types import InputRequiredResult, InputResponses
 
+from app.mcp.cache_logic import (
+    SHORTEST_LISTING_SECONDS,
+    UNHINTED_LISTING_SECONDS,
+    cache_partition,
+)
 from app.mcp.client_service import call_tool, list_all_tools
-from app.mcp.config_logic import build_bearer_headers
+from app.mcp.config_logic import SharedServer, build_bearer_headers
 from app.mcp.config_service import get_bearer_servers, get_no_auth_servers
+from app.mcp.oauth_tools_service import refresh_oauth_mcp_tools
 from app.mcp.tools_logic import render_tool_result, transform_mcp_spec_to_classic_tool
 
 logger = logging.getLogger(__name__)
 
-REFRESH_INTERVAL_SECONDS = 3600
+# How often the listings are checked for one that has gone stale. Only a
+# stale one is fetched again, each on its own server's schedule.
+REFRESH_CHECK_SECONDS = SHORTEST_LISTING_SECONDS
 
-shared_mcp_tools: list[dict] = []
+
+@dataclass(frozen=True)
+class _Loaded:
+    """A server's tools in classic format, and when to fetch them again."""
+
+    tools: list[dict]
+    due_at: float
 
 
-async def _load_server_tools(
+# By auth type and server index.
+_loaded: dict[tuple[str, int], _Loaded] = {}
+
+
+async def _load_server(
     *,
-    url: str,
-    headers: dict[str, str] | None,
     auth_type: str,
     server_index: int,
-) -> list[dict]:
+    server: SharedServer,
+    headers: dict[str, str] | None,
+    now: float,
+) -> _Loaded:
     """
-    Load and transform the tools exposed by a single MCP server.
+    Load the tools of one server Collmbo authenticates itself.
 
-    Args:
-        url (str): The MCP server URL.
-        headers (Optional[dict[str, str]]): Headers to send, or None.
-        auth_type (str): The auth type to encode into tool names.
-        server_index (int): The server index within its auth-type group.
-
-    Returns:
-        list[dict]: Tools in classic format.
+    A server that cannot be listed contributes no tools, and is tried again
+    at the next check.
     """
-    return [
+    url = server["url"]
+    partition = cache_partition(auth_type, server["name"], None)
+    try:
+        listing = await list_all_tools(url, headers, partition)
+    except Exception:
+        logger.warning("Failed to load MCP tools from %s", url, exc_info=True)
+        return _Loaded([], now + SHORTEST_LISTING_SECONDS)
+    tools = [
         transform_mcp_spec_to_classic_tool(
-            mcp_spec=tool,
-            auth_type=auth_type,
-            server_index=server_index,
+            mcp_spec=tool, auth_type=auth_type, server_index=server_index
         )
-        for tool in await list_all_tools(url, headers)
+        for tool in listing.tools
     ]
+    return _Loaded(tools, now + listing.lifetime_seconds)
 
 
 async def load_shared_mcp_tools() -> None:
     """
-    Loads tools from servers Collmbo authenticates itself (none and bearer)
-    and updates the cache.
+    Load the tools of the servers Collmbo authenticates itself (none and
+    bearer) whose listings have gone stale, or were never loaded.
     """
-    global shared_mcp_tools
-    result: list[dict] = []
-    for idx, server in enumerate(get_no_auth_servers()):
-        url = server["url"]
-        try:
-            result.extend(
-                await _load_server_tools(
-                    url=url, headers=None, auth_type="none", server_index=idx
-                )
-            )
-        except Exception:
-            logger.warning("Failed to load MCP tools from %s", url, exc_info=True)
-    for idx, server in enumerate(get_bearer_servers()):
-        url = server["url"]
-        headers = build_bearer_headers(server, os.environ)
-        if headers is None:
-            logger.warning(
-                "Skipping bearer MCP server %s: token env var %r is not set",
-                server.get("name"),
-                server.get("token_env"),
-            )
+    now = time.monotonic()
+    servers: list[tuple[str, int, SharedServer]] = [
+        *(("none", i, s) for i, s in enumerate(get_no_auth_servers())),
+        *(("bearer", i, s) for i, s in enumerate(get_bearer_servers())),
+    ]
+    for auth_type, idx, server in servers:
+        key = (auth_type, idx)
+        loaded = _loaded.get(key)
+        if loaded is not None and loaded.due_at > now:
             continue
-        try:
-            result.extend(
-                await _load_server_tools(
-                    url=url, headers=headers, auth_type="bearer", server_index=idx
+        headers = None
+        if auth_type == "bearer":
+            headers = build_bearer_headers(get_bearer_servers()[idx], os.environ)
+            if headers is None:
+                logger.warning(
+                    "Skipping bearer MCP server %s: its token env var is not set",
+                    server["name"],
                 )
-            )
-        except Exception:
-            logger.warning("Failed to load MCP tools from %s", url, exc_info=True)
-    shared_mcp_tools = result
+                _loaded[key] = _Loaded([], now + UNHINTED_LISTING_SECONDS)
+                continue
+        _loaded[key] = await _load_server(
+            auth_type=auth_type,
+            server_index=idx,
+            server=server,
+            headers=headers,
+            now=now,
+        )
 
 
 def get_shared_mcp_tools() -> list[dict]:
     """
-    Get the cached list of shared MCP tools.
+    Get the loaded shared MCP tools: the no-auth servers' first, then the
+    bearer servers', each in configuration order.
 
     Returns:
-        list[dict]: Cached shared MCP tools in classic format.
+        list[dict]: Shared MCP tools in classic format.
     """
-    return shared_mcp_tools
+    order = {"none": 0, "bearer": 1}
+    return [
+        tool
+        for _, loaded in sorted(
+            _loaded.items(), key=lambda i: (order[i[0][0]], i[0][1])
+        )
+        for tool in loaded.tools
+    ]
 
 
 async def start_shared_mcp_tools_refresh_loop() -> asyncio.Task[None]:
     """
-    Load the shared MCP tools, then keep refreshing them in the background.
+    Load the MCP tools, then keep them fresh in the background.
+
+    Each check fetches only the listings that have gone stale: the shared
+    servers', and those of every user's live OAuth session.
 
     Returns:
         asyncio.Task[None]: The refresh loop, for the caller to cancel on
@@ -110,9 +138,9 @@ async def start_shared_mcp_tools_refresh_loop() -> asyncio.Task[None]:
 
     async def refresh_loop() -> None:
         while True:
-            await asyncio.sleep(REFRESH_INTERVAL_SECONDS)
+            await asyncio.sleep(REFRESH_CHECK_SECONDS)
             await load_shared_mcp_tools()
-            logger.info(f"Shared MCP tools refreshed: {len(shared_mcp_tools)} tools")
+            await refresh_oauth_mcp_tools()
 
     return asyncio.create_task(refresh_loop(), name="shared-mcp-tools-refresh")
 
@@ -123,6 +151,7 @@ async def process_shared_mcp_tool_call(
     tool_name: str,
     arguments: dict,
     upload_files: bool,
+    partition: str,
     headers: dict[str, str] | None = None,
     input_responses: InputResponses | None = None,
     request_state: str | None = None,
@@ -135,6 +164,7 @@ async def process_shared_mcp_tool_call(
         tool_name (str): The name of the tool to call.
         arguments (dict): The arguments to pass to the function.
         upload_files (bool): Whether the server's files go to the thread.
+        partition (str): The credential the headers carry.
         headers (Optional[dict[str, str]]): Headers to send (e.g. a bearer
             Authorization header), or None for no-auth servers.
         input_responses (InputResponses | None): The answers to the input
@@ -149,6 +179,7 @@ async def process_shared_mcp_tool_call(
     result = await call_tool(
         url=server_url,
         headers=headers,
+        partition=partition,
         name=tool_name,
         arguments=arguments,
         input_responses=input_responses,

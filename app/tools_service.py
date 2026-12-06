@@ -23,6 +23,7 @@ from app.elicitation_logic import (
     unanswerable_text,
 )
 from app.env import TOOLS_MODULE_NAME
+from app.mcp.cache_logic import cache_partition
 from app.mcp.config_logic import BearerServer, SharedServer, build_bearer_headers
 from app.mcp.config_service import (
     get_bearer_servers,
@@ -338,6 +339,7 @@ async def process_tool_call(
             tool_name=spec_name,
             arguments=arguments,
             upload_files=server["upload_files"],
+            partition=cache_partition(auth_type, server_name, None),
             headers=(
                 build_bearer_headers(bearer_servers[server_index], os.environ)
                 if auth_type == "bearer"

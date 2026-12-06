@@ -2,16 +2,20 @@
 Service functions for MCP OAuth session management.
 """
 
+import logging
 import time
 
 from cobito import FileOutput
 from mcp.types import InputRequiredResult, InputResponses
 
+from app.mcp.cache_logic import SHORTEST_LISTING_SECONDS, cache_partition
 from app.mcp.client_service import MCPConnectionError, call_tool, list_all_tools
 from app.mcp.config_service import get_oauth_server, get_oauth_server_index
 from app.mcp.oauth_tools_logic import create_bearer_auth_headers, is_session_not_expired
 from app.mcp.tools_logic import render_tool_result, transform_mcp_spec_to_classic_tool
 from app.tools_logic import UserFacingError
+
+logger = logging.getLogger(__name__)
 
 user_oauth_sessions: dict[str, dict[str, dict]] = {}
 
@@ -93,7 +97,9 @@ def expire_old_oauth_sessions(user_id: str) -> None:
             clear_user_oauth_session(user_id, server_name)
 
 
-def set_user_oauth_mcp_tools(user_id: str, server_name: str, tools: list[dict]) -> None:
+def set_user_oauth_mcp_tools(
+    user_id: str, server_name: str, tools: list[dict], due_at: float
+) -> None:
     """
     Set MCP tools for a user's OAuth session.
 
@@ -101,25 +107,12 @@ def set_user_oauth_mcp_tools(user_id: str, server_name: str, tools: list[dict]) 
         user_id (str): The user ID.
         server_name (str): The MCP server name.
         tools (list[dict]): List of MCP tools to store.
+        due_at (float): When to fetch them again, on `time.monotonic`'s clock.
     """
     if user_id in user_oauth_sessions and server_name in user_oauth_sessions[user_id]:
-        user_oauth_sessions[user_id][server_name]["tools"] = tools
-
-
-def get_user_oauth_mcp_tools_for_server(user_id: str, server_name: str) -> list[dict]:
-    """
-    Get MCP tools for a user's OAuth session.
-
-    Args:
-        user_id (str): The user ID.
-        server_name (str): The MCP server name.
-
-    Returns:
-        list[dict]: List of cached MCP tools, empty list if not found.
-    """
-    if user_id in user_oauth_sessions and server_name in user_oauth_sessions[user_id]:
-        return user_oauth_sessions[user_id][server_name].get("tools", [])
-    return []
+        session = user_oauth_sessions[user_id][server_name]
+        session["tools"] = tools
+        session["tools_due_at"] = due_at
 
 
 def get_user_oauth_session_for_server(user_id: str, server_name: str) -> dict:
@@ -191,10 +184,6 @@ async def fetch_mcp_oauth_tools(
     Returns:
         list[dict]: List of available tools.
     """
-    cached_tools = get_user_oauth_mcp_tools_for_server(user_id, server_name)
-    if cached_tools:
-        return cached_tools
-
     tools = []
 
     # Get server configuration for additional headers
@@ -206,9 +195,11 @@ async def fetch_mcp_oauth_tools(
     additional_headers = server_config.get("additional_headers", {})
     headers = create_bearer_auth_headers(token, additional_headers)
 
-    mcp_tools = await list_all_tools(server_url, headers)
+    listing = await list_all_tools(
+        server_url, headers, cache_partition("user_federation", server_name, user_id)
+    )
 
-    for mcp_tool in mcp_tools:
+    for mcp_tool in listing.tools:
         classic_tool = transform_mcp_spec_to_classic_tool(
             mcp_spec=mcp_tool,
             auth_type="user_federation",
@@ -216,8 +207,44 @@ async def fetch_mcp_oauth_tools(
         )
         tools.append(classic_tool)
 
-    set_user_oauth_mcp_tools(user_id=user_id, server_name=server_name, tools=tools)
+    set_user_oauth_mcp_tools(
+        user_id=user_id,
+        server_name=server_name,
+        tools=tools,
+        due_at=time.monotonic() + listing.lifetime_seconds,
+    )
     return tools
+
+
+async def refresh_oauth_mcp_tools() -> None:
+    """
+    Fetch again the tools of every live OAuth session whose listing has gone
+    stale. A session that cannot be listed keeps the tools it had, and is
+    tried again at the next check; a call that the server refuses is what
+    ends the session.
+    """
+    now = time.monotonic()
+    for user_id, sessions in list(user_oauth_sessions.items()):
+        for server_name, session in list(sessions.items()):
+            if not is_session_not_expired(session, int(time.time())):
+                continue
+            if session.get("tools_due_at", now) > now:
+                continue
+            server_index = get_oauth_server_index(server_name)
+            if server_index is None:
+                continue
+            try:
+                await fetch_mcp_oauth_tools(
+                    user_id=user_id,
+                    server_name=server_name,
+                    server_url=get_oauth_server(server_index)["url"],
+                    token=session["token"],
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to refresh MCP tools from %s", server_name, exc_info=True
+                )
+                session["tools_due_at"] = now + SHORTEST_LISTING_SECONDS
 
 
 async def process_oauth_mcp_tool_call(
@@ -260,6 +287,7 @@ async def process_oauth_mcp_tool_call(
         result = await call_tool(
             url=server_config["url"],
             headers=headers,
+            partition=cache_partition("user_federation", server_name, user_id),
             name=tool_name,
             arguments=arguments,
             input_responses=input_responses,
