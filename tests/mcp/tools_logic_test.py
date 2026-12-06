@@ -11,6 +11,7 @@ from mcp.types import (
     AudioContent,
     BlobResourceContents,
     CallToolResult,
+    ContentBlock,
     EmbeddedResource,
     ImageContent,
     ResourceLink,
@@ -272,191 +273,155 @@ def _blob(
     )
 
 
-@pytest.mark.parametrize(
-    "result, expected",
-    [
-        (CallToolResult(content=[_text("hello")]), "hello"),
-        (CallToolResult(content=[_text("one"), _text("two")]), "one\ntwo"),
-        (CallToolResult(content=[]), ""),
-        (
-            CallToolResult(
-                content=[
-                    ImageContent(type="image", data="", mime_type="image/png"),
-                    _text("caption"),
-                ]
-            ),
-            "[image omitted]\ncaption",
-        ),
-        (CallToolResult(content=[_text("boom")], is_error=True), "Tool error: boom"),
-        (CallToolResult(content=[], is_error=True), "Tool error"),
-        # Resources read as text where they are text, and are noted otherwise.
-        (
-            CallToolResult(
-                content=[
-                    EmbeddedResource(
-                        type="resource",
-                        resource=TextResourceContents(uri="file:///a", text="body"),
-                    )
-                ]
-            ),
-            "body",
-        ),
-        (CallToolResult(content=[_blob(b'{"a": 1}', "application/json")]), '{"a": 1}'),
-        (CallToolResult(content=[_blob("日本".encode(), "text/plain")]), "日本"),
-        (CallToolResult(content=[_blob(b"<x/>", "image/svg+xml")]), "<x/>"),
-        (CallToolResult(content=[_blob(b"\xff\xfe", "text/plain")]), "\ufffd\ufffd"),
-        (
-            CallToolResult(content=[_blob(b"%PDF", "application/pdf")]),
-            "[resource omitted]",
-        ),
-        (CallToolResult(content=[_blob(b"x", None)]), "[resource omitted]"),
-        (
-            CallToolResult(
-                content=[
-                    EmbeddedResource(
-                        type="resource",
-                        resource=BlobResourceContents(
-                            uri="file:///r", mime_type="text/plain", blob="not base64!"
-                        ),
-                    )
-                ]
-            ),
-            "[resource omitted]",
-        ),
-        (
-            CallToolResult(
-                content=[
-                    AudioContent(type="audio", data="", mime_type="audio/wav"),
-                    ResourceLink(type="resource_link", name="doc", uri="https://x"),
-                ],
-                is_error=True,
-            ),
-            "Tool error: [audio omitted]\n[resource_link omitted]",
-        ),
-    ],
-)
-def test_render_tool_result(result, expected):
-    assert render_tool_result(result, upload_files=False) == (expected, [])
-
-
 def _png() -> ImageContent:
     return ImageContent(
         type="image", data=base64.b64encode(b"png").decode(), mime_type="image/png"
     )
 
 
-@pytest.mark.parametrize(
-    "result, expected_text, expected_files",
-    [
-        (CallToolResult(content=[_text("hello")]), "hello", []),
-        (
-            CallToolResult(content=[_png(), _text("caption")]),
-            "[image sent to the thread as image.png]\ncaption",
-            [FileOutput(name="image.png", data=b"png")],
-        ),
-        (
-            CallToolResult(
-                content=[
-                    AudioContent(
-                        type="audio",
-                        data=base64.b64encode(b"mp3").decode(),
-                        mime_type="audio/mpeg",
-                    )
-                ]
-            ),
-            "[audio sent to the thread as audio.mp3]",
-            [FileOutput(name="audio.mp3", data=b"mp3")],
-        ),
-        # An image with nothing in it is no file, since Slack refuses empty ones.
-        (
-            CallToolResult(
-                content=[ImageContent(type="image", data="", mime_type="image/png")]
-            ),
-            "[image omitted]",
-            [],
-        ),
-        # A text resource is still read as text, and is a file as well.
-        (
-            CallToolResult(
-                content=[
-                    EmbeddedResource(
-                        type="resource",
-                        resource=TextResourceContents(
-                            uri="file:///dir/notes.md", text="body"
-                        ),
-                    )
-                ]
-            ),
-            "body",
-            [FileOutput(name="notes.md", data=b"body")],
-        ),
-        (
-            CallToolResult(
-                content=[
-                    EmbeddedResource(
-                        type="resource",
-                        resource=TextResourceContents(uri="file:///a", text=""),
-                    )
-                ]
-            ),
-            "",
-            [],
-        ),
-        (
-            CallToolResult(
-                content=[_blob(b"%PDF", "application/pdf", "file:///r/report%20v1.pdf")]
-            ),
-            "[resource sent to the thread as report v1.pdf]",
-            [FileOutput(name="report v1.pdf", data=b"%PDF")],
-        ),
-        # A URI that names no file gets a name from the media type.
-        (
-            CallToolResult(
-                content=[_blob(b'{"a": 1}', "application/json", "file:///")]
-            ),
-            '{"a": 1}',
-            [FileOutput(name="resource.json", data=b'{"a": 1}')],
-        ),
-        (
-            CallToolResult(content=[_blob(b"x", None, "file:///")]),
-            "[resource sent to the thread as resource]",
-            [FileOutput(name="resource", data=b"x")],
-        ),
-        (
-            CallToolResult(
-                content=[
-                    EmbeddedResource(
-                        type="resource",
-                        resource=BlobResourceContents(
-                            uri="file:///r", mime_type="text/plain", blob="not base64!"
-                        ),
-                    )
-                ]
-            ),
-            "[resource omitted]",
-            [],
-        ),
-        (
-            CallToolResult(
-                content=[
-                    ResourceLink(type="resource_link", name="doc", uri="https://x")
-                ]
-            ),
-            "[resource_link omitted]",
-            [],
-        ),
-        # A failed call's files still go to the thread.
-        (
-            CallToolResult(content=[_png()], is_error=True),
-            "Tool error: [image sent to the thread as image.png]",
-            [FileOutput(name="image.png", data=b"png")],
-        ),
-    ],
-)
-def test_render_tool_result_with_files_for_the_thread(
-    result, expected_text, expected_files
-):
-    assert render_tool_result(result, upload_files=True) == (
-        expected_text,
-        expected_files,
+def _resource(text: str, uri: str = "file:///a") -> EmbeddedResource:
+    return EmbeddedResource(
+        type="resource", resource=TextResourceContents(uri=uri, text=text)
     )
+
+
+# Each block a tool result may carry, with the text it contributes when the
+# server's files stay out of the thread and when they go to it, and the file
+# it goes as.
+BLOCKS: list[tuple[ContentBlock, str, str, FileOutput | None]] = [
+    (_text("hello"), "hello", "hello", None),
+    (_text(""), "", "", None),
+    (_text("a\nb"), "a\nb", "a\nb", None),
+    # An image with nothing in it is no file, since Slack refuses empty ones.
+    (
+        ImageContent(type="image", data="", mime_type="image/png"),
+        "[image omitted]",
+        "[image omitted]",
+        None,
+    ),
+    (
+        _png(),
+        "[image omitted]",
+        "[image sent to the thread as image.png]",
+        FileOutput(name="image.png", data=b"png"),
+    ),
+    (
+        AudioContent(
+            type="audio", data=base64.b64encode(b"mp3").decode(), mime_type="audio/mpeg"
+        ),
+        "[audio omitted]",
+        "[audio sent to the thread as audio.mp3]",
+        FileOutput(name="audio.mp3", data=b"mp3"),
+    ),
+    (
+        AudioContent(type="audio", data="", mime_type="audio/wav"),
+        "[audio omitted]",
+        "[audio omitted]",
+        None,
+    ),
+    # A text resource is read as text, and is a file as well.
+    (
+        _resource("body", "file:///dir/notes.md"),
+        "body",
+        "body",
+        FileOutput(name="notes.md", data=b"body"),
+    ),
+    (_resource(""), "", "", None),
+    # A blob reads as text when its media type is text.
+    (
+        _blob(b'{"a": 1}', "application/json"),
+        '{"a": 1}',
+        '{"a": 1}',
+        FileOutput(name="r", data=b'{"a": 1}'),
+    ),
+    (
+        _blob(b'{"a": 1}', "application/json", "file:///"),
+        '{"a": 1}',
+        '{"a": 1}',
+        FileOutput(name="resource.json", data=b'{"a": 1}'),
+    ),
+    (
+        _blob("日本".encode(), "text/plain"),
+        "日本",
+        "日本",
+        FileOutput(name="r", data="日本".encode()),
+    ),
+    (
+        _blob(b"<x/>", "image/svg+xml"),
+        "<x/>",
+        "<x/>",
+        FileOutput(name="r", data=b"<x/>"),
+    ),
+    (
+        _blob(b"\xff\xfe", "text/plain"),
+        "��",
+        "��",
+        FileOutput(name="r", data=b"\xff\xfe"),
+    ),
+    (_blob(b"", "text/plain"), "", "", None),
+    (
+        _blob(b"%PDF", "application/pdf", "file:///r/report%20v1.pdf"),
+        "[resource omitted]",
+        "[resource sent to the thread as report v1.pdf]",
+        FileOutput(name="report v1.pdf", data=b"%PDF"),
+    ),
+    (
+        _blob(b"x", None, "file:///"),
+        "[resource omitted]",
+        "[resource sent to the thread as resource]",
+        FileOutput(name="resource", data=b"x"),
+    ),
+    (
+        EmbeddedResource(
+            type="resource",
+            resource=BlobResourceContents(
+                uri="file:///r", mime_type="text/plain", blob="not base64!"
+            ),
+        ),
+        "[resource omitted]",
+        "[resource omitted]",
+        None,
+    ),
+    # Base64 with anything else in it is not read, even where the rest is.
+    (
+        EmbeddedResource(
+            type="resource",
+            resource=BlobResourceContents(
+                uri="file:///r", mime_type="text/plain", blob="aGk=!"
+            ),
+        ),
+        "[resource omitted]",
+        "[resource omitted]",
+        None,
+    ),
+    (
+        ResourceLink(type="resource_link", name="doc", uri="https://x"),
+        "[resource_link omitted]",
+        "[resource_link omitted]",
+        None,
+    ),
+]
+
+
+def test_a_result_renders_as_its_blocks_one_per_line_and_their_files():
+    for size in range(4):
+        for picked, is_error, upload_files in itertools.product(
+            itertools.product(BLOCKS, repeat=size), [False, True], [False, True]
+        ):
+            result = CallToolResult(
+                content=[block for block, *_ in picked], is_error=is_error
+            )
+            given = result.model_dump()
+            body = "\n".join(
+                uploaded if upload_files else kept for _, kept, uploaded, _ in picked
+            )
+            if is_error:
+                # The tool message has no error flag, so the text says so.
+                body = f"Tool error: {body}" if body else "Tool error"
+            # A failed call's files still go to the thread.
+            files = [file for *_, file in picked if upload_files and file is not None]
+            assert render_tool_result(result, upload_files=upload_files) == (
+                body,
+                files,
+            ), (picked, is_error, upload_files)
+            assert result.model_dump() == given
