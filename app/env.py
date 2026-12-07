@@ -14,9 +14,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from cobito import Modality, parse_file_input_modalities
-
-from app.queue_logic import queue_region
+from cobito import Modality, parse_file_input_modalities, queue_region
 
 # The default system prompt. Each person's name goes in front of their message,
 # and a model told nothing about it may start its own reply with a name too.
@@ -193,8 +191,10 @@ def _get_queue_url(environ: Mapping[str, str], name: str) -> str | None:
     value = environ.get(name)
     if not value:
         return None
-    # Raises, naming the variable, when the value is not a queue URL.
-    queue_region(value)
+    try:
+        queue_region(value)
+    except ValueError as error:
+        raise ValueError(f"{name}: {error}") from None
     return value
 
 
