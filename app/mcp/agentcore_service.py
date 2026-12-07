@@ -10,7 +10,10 @@ from collections.abc import Awaitable, Callable
 
 from bedrock_agentcore.services.identity import IdentityClient, TokenPoller
 
-from app.mcp.agentcore_logic import create_agentcore_user_id
+from app.mcp.agentcore_logic import (
+    create_agentcore_user_id,
+    split_agentcore_user_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -216,9 +219,10 @@ async def initiate_oauth_flow_with_callback(
         callback_urls=callback_urls,
     )
 
-    # Extract verification code (last 8 chars) and prefix for session binding
-    oauth_verification_code = random_suffix[-8:]
-    agentcore_user_id_without_last8 = agentcore_user_id[:-8]
+    # The prefix binds the session, and the code is what the person types
+    agentcore_user_id_without_last8, oauth_verification_code = split_agentcore_user_id(
+        agentcore_user_id
+    )
 
     # Create cancellable token poller with custom_state for session binding
     poller = CancellableTokenPoller(
