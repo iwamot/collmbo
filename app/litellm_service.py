@@ -9,7 +9,7 @@ from importlib import import_module
 from typing import cast
 
 import litellm
-from cobito import ReplyEvent, TextDelta
+from cobito import ReplyEvent, TextDelta, Thinking
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
@@ -27,7 +27,11 @@ from app.env import (
     LLM_TEMPERATURE,
     LLM_TIMEOUT_SECONDS,
 )
-from app.litellm_logic import extract_delta_content, is_final_chunk
+from app.litellm_logic import (
+    extract_delta_content,
+    is_final_chunk,
+    is_reasoning_chunk,
+)
 from app.message_logic import build_assistant_message
 from app.tools_logic import (
     AbandonReply,
@@ -192,13 +196,21 @@ async def stream_reply_events(
             )
             assistant_message = build_assistant_message()
             response_chunks: list = []
+            thinking = False
             async for chunk in stream:
                 response_chunks.append(chunk)
+                if not thinking and is_reasoning_chunk(cast("ModelResponse", chunk)):
+                    # Only that the model thinks shows, never what.
+                    thinking = True
+                    yield Thinking(thinking_id=chunk.id)
                 delta_content = extract_delta_content(cast("ModelResponse", chunk))
                 if delta_content is None:
                     continue
-                assistant_message["content"] += delta_content
-                yield TextDelta(text=delta_content)
+                if delta_content:
+                    # A reasoning chunk carries empty text, which would close
+                    # the thinking task as text would.
+                    assistant_message["content"] += delta_content
+                    yield TextDelta(text=delta_content)
                 if is_final_chunk(cast("ModelResponse", chunk)):
                     break
             messages.append(assistant_message)

@@ -21,6 +21,25 @@ def extract_delta_content(chunk: ModelResponse) -> str | None:
     return None if delta is None else delta.get("content")
 
 
+def is_reasoning_chunk(chunk: ModelResponse) -> bool:
+    """
+    Tell whether a chunk of model response carries the model's reasoning.
+
+    A reasoning whose text the provider hides still arrives, with empty
+    text, so only its absence says the model is not thinking.
+
+    Args:
+        chunk (ModelResponse): The chunk of model response.
+
+    Returns:
+        bool: True if the chunk is part of the model's reasoning.
+    """
+    if not chunk.choices:
+        return False
+    delta = chunk.choices[0].get("delta")
+    return delta is not None and delta.get("reasoning_content") is not None
+
+
 def is_final_chunk(chunk: ModelResponse) -> bool:
     """
     Check if the chunk is the final chunk of the model response.

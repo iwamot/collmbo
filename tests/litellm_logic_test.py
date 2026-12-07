@@ -4,6 +4,7 @@ from litellm.types.utils import Choices, Delta, Message, ModelResponse, Streamin
 from app.litellm_logic import (
     extract_delta_content,
     is_final_chunk,
+    is_reasoning_chunk,
 )
 
 
@@ -79,3 +80,22 @@ def test_is_final_chunk(chunk, expected):
     result = is_final_chunk(chunk)
 
     assert result == expected
+
+
+@pytest.mark.parametrize(
+    "choices, expected",
+    [
+        ([StreamingChoices(delta=Delta(reasoning_content="Let me"))], True),
+        # Reasoning whose text the provider hides arrives empty.
+        ([StreamingChoices(delta=Delta(reasoning_content=""))], True),
+        ([StreamingChoices(delta=Delta(content=""))], False),
+        ([StreamingChoices(delta=Delta(content="17"))], False),
+        ([StreamingChoices(delta=Delta(tool_calls=[]))], False),
+        ([StreamingChoices(delta=None)], False),
+        ([], False),
+    ],
+)
+def test_a_chunk_is_reasoning_when_it_carries_reasoning_even_empty(choices, expected):
+    chunk = ModelResponse(choices=choices, stream=True)
+
+    assert is_reasoning_chunk(chunk) is expected
