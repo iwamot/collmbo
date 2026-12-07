@@ -14,7 +14,13 @@ import signal
 import warnings
 
 import boto3
-from cobito import QueuedRequest, close_open_streams, poll_queue
+from cobito import (
+    QueuedRequest,
+    close_open_streams,
+    poll_queue,
+    queue_region,
+    scopes_from_header,
+)
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from slack_bolt.app.async_app import AsyncApp
 from slack_bolt.context.ack.async_ack import AsyncAck
@@ -35,7 +41,6 @@ from app.elicitation_logic import BUTTON_ACTIONS, FIELD_ACTION_ID
 from app.env import ENV, require_env
 from app.mcp.agentcore_service import shutdown_all_oauth_pollers
 from app.mcp.shared_tools_service import start_shared_mcp_tools_refresh_loop
-from app.queue_logic import queue_region, scopes_from_header
 
 logger = logging.getLogger(__name__)
 
