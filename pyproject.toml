@@ -13,7 +13,7 @@ dependencies = [
     "bedrock-agentcore==1.30.0",
     # Requests from outside Slack are read off an SQS queue, and copies of
     # Slack files kept in an S3 bucket, through boto3.
-    "boto3==1.44.19",
+    "boto3==1.44.20",
     "cobito==0.20.0",
     "slack-as-markdown==0.2.0",
     "mcp==2.3.0",
