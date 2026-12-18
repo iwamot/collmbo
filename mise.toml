@@ -10,7 +10,7 @@ locked = true
 
 [tools]
 python = "3.14.11"
-"aqua:astral-sh/ruff" = "0.17.7"
+"aqua:astral-sh/ruff" = "0.17.8"
 "aqua:astral-sh/ty" = "1.5.0"
 "aqua:astral-sh/uv" = "0.13.17"
 
