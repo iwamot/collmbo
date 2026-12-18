@@ -9,7 +9,7 @@ requires-python = ">=3.14"
 dependencies = [
     "slack-bolt==1.31.2",
     "slack-sdk==3.52.0",
-    "litellm==1.113.5",
+    "litellm==1.114.0",
     "bedrock-agentcore==1.30.0",
     # Requests from outside Slack are read off an SQS queue, and copies of
     # Slack files kept in an S3 bucket, through boto3.
