@@ -15,7 +15,7 @@ python = "3.14.11"
 "aqua:astral-sh/uv" = "0.13.17"
 
 [tools."pipx:uv-override-prune"]
-version = "1.1.0"
+version = "1.1.1"
 minimum_release_age = "0d"
 
 [task_config]
