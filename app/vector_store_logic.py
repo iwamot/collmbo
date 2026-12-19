@@ -6,6 +6,12 @@ from litellm.types.vector_stores import VectorStoreSearchResponse
 
 VECTOR_STORE_TOOL_NAME = "collmbo_search_knowledge_base"
 NO_RESULTS_MESSAGE = "No relevant information was found in the knowledge base."
+# Given when no store could be searched, so that the model does not take a
+# failed search for one that found nothing.
+SEARCH_FAILED_MESSAGE = (
+    "The knowledge base could not be searched, so whether it holds relevant "
+    "information is unknown."
+)
 
 
 def parse_vector_store_ids(raw: str) -> list[str]:
@@ -52,17 +58,23 @@ def build_vector_store_tool(description: str) -> dict:
 
 
 def build_tool_result_content(
-    search_responses: list[VectorStoreSearchResponse],
+    search_responses: list[VectorStoreSearchResponse], *, failed: int
 ) -> str:
     """
     Combine vector store search responses into the content of a tool message.
 
     Args:
-        search_responses (list[VectorStoreSearchResponse]): The responses, one per store.
+        search_responses (list[VectorStoreSearchResponse]): The responses of
+            the stores whose search succeeded, one per store.
+        failed (int): How many stores could not be searched.
 
     Returns:
-        str: The concatenated result texts, or a fallback message when there are none.
+        str: The concatenated result texts; when there are none, a message
+            saying the search failed if no store could be searched, or that
+            nothing was found otherwise.
     """
+    if not search_responses and failed:
+        return SEARCH_FAILED_MESSAGE
     texts: list[str] = []
     for search_response in search_responses:
         data = search_response.get("data")
