@@ -2,6 +2,7 @@
 This module contains logic related to LiteLLM.
 """
 
+from litellm.exceptions import MidStreamFallbackError, Timeout
 from litellm.types.utils import ModelResponse
 
 
@@ -51,3 +52,21 @@ def is_final_chunk(chunk: ModelResponse) -> bool:
         bool: True if the chunk is the final chunk, False otherwise.
     """
     return chunk.choices[0].get("finish_reason") is not None
+
+
+def is_model_timeout(error: BaseException) -> bool:
+    """
+    Tell whether an error says the model did not answer in time.
+
+    A stream that times out after it started arrives wrapped, with the
+    timeout as the error it wraps.
+
+    Args:
+        error (BaseException): The error a reply failed with.
+
+    Returns:
+        bool: True if the model did not answer in time.
+    """
+    if isinstance(error, MidStreamFallbackError):
+        return isinstance(error.original_exception, Timeout)
+    return isinstance(error, Timeout)

@@ -5,7 +5,7 @@ This module provides service functions for tools.
 import asyncio
 import logging
 import os
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import replace
 from importlib import import_module
 from types import ModuleType
@@ -136,7 +136,7 @@ async def process_tool_calls(
     pause: PauseReply,
     resumed: Resumed | None = None,
     user_id: str | None = None,
-) -> AsyncIterator[ToolUse | ToolResult | FileOutput | Paused]:
+) -> AsyncGenerator[ToolUse | ToolResult | FileOutput | Paused]:
     """
     Processes the tool calls of an assistant message, one at a time.
 

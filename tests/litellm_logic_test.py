@@ -1,9 +1,12 @@
+import litellm
 import pytest
+from litellm.exceptions import MidStreamFallbackError
 from litellm.types.utils import Choices, Delta, Message, ModelResponse, StreamingChoices
 
 from app.litellm_logic import (
     extract_delta_content,
     is_final_chunk,
+    is_model_timeout,
     is_reasoning_chunk,
 )
 
@@ -99,3 +102,31 @@ def test_a_chunk_is_reasoning_when_it_carries_reasoning_even_empty(choices, expe
     chunk = ModelResponse(choices=choices, stream=True)
 
     assert is_reasoning_chunk(chunk) is expected
+
+
+MODEL = "openai/gpt-x"
+TIMEOUT = litellm.Timeout("timed out", model=MODEL, llm_provider="openai")
+CUT_OFF = litellm.APIConnectionError("cut", llm_provider="openai", model=MODEL)
+
+
+def mid_stream(original: Exception | None) -> MidStreamFallbackError:
+    return MidStreamFallbackError(
+        "failed", model=MODEL, llm_provider="openai", original_exception=original
+    )
+
+
+@pytest.mark.parametrize(
+    "error, expected",
+    [
+        (TIMEOUT, True),
+        # A stream that times out after it started.
+        (mid_stream(TIMEOUT), True),
+        (mid_stream(CUT_OFF), False),
+        (mid_stream(None), False),
+        (CUT_OFF, False),
+        # Slack's calls time out with the built-in error.
+        (TimeoutError(), False),
+    ],
+)
+def test_only_the_model_not_answering_in_time_is_a_model_timeout(error, expected):
+    assert is_model_timeout(error) is expected

@@ -4,7 +4,8 @@ This module provides functions to interact with the LiteLLM API.
 
 import logging
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from importlib import import_module
 from typing import cast
 
@@ -151,7 +152,7 @@ async def stream_reply_events(
     pause: PauseReply,
     resumed: Resumed | None = None,
     turn_start: int | None = None,
-) -> AsyncIterator[ReplyEvent | Paused]:
+) -> AsyncGenerator[ReplyEvent | Paused]:
     """
     Runs the reply with LiteLLM, turn by turn, and yields what it streams.
 
@@ -159,7 +160,8 @@ async def stream_reply_events(
     them, yielding each as it starts and ends, and starts the next turn; a
     turn without them ends the reply. The turns' assistant and tool messages
     are appended to `messages`. A tool call that stops for the user's input
-    pauses the reply, which ends on `Paused`.
+    pauses the reply, which ends on `Paused`. A caller that stops reading
+    before the end closes it, and it closes the model's stream it was reading.
 
     Args:
         channel (str): The Slack channel ID.
@@ -197,22 +199,27 @@ async def stream_reply_events(
             assistant_message = build_assistant_message()
             response_chunks: list = []
             thinking = False
-            async for chunk in stream:
-                response_chunks.append(chunk)
-                if not thinking and is_reasoning_chunk(cast("ModelResponse", chunk)):
-                    # Only that the model thinks shows, never what.
-                    thinking = True
-                    yield Thinking(thinking_id=chunk.id)
-                delta_content = extract_delta_content(cast("ModelResponse", chunk))
-                if delta_content is None:
-                    continue
-                if delta_content:
-                    # A reasoning chunk carries empty text, which would close
-                    # the thinking task as text would.
-                    assistant_message["content"] += delta_content
-                    yield TextDelta(text=delta_content)
-                if is_final_chunk(cast("ModelResponse", chunk)):
-                    break
+            # The stream is left at its final chunk, and the reply may be read
+            # no further, so it is closed here rather than whenever it is
+            # collected.
+            async with stream:
+                async for chunk in stream:
+                    response_chunks.append(chunk)
+                    chunk_response = cast("ModelResponse", chunk)
+                    if not thinking and is_reasoning_chunk(chunk_response):
+                        # Only that the model thinks shows, never what.
+                        thinking = True
+                        yield Thinking(thinking_id=chunk.id)
+                    delta_content = extract_delta_content(chunk_response)
+                    if delta_content is None:
+                        continue
+                    if delta_content:
+                        # A reasoning chunk carries empty text, which would
+                        # close the thinking task as text would.
+                        assistant_message["content"] += delta_content
+                        yield TextDelta(text=delta_content)
+                    if is_final_chunk(chunk_response):
+                        break
             messages.append(assistant_message)
 
             response_message = extract_message_from_chunks(response_chunks)
@@ -224,19 +231,22 @@ async def stream_reply_events(
             tool_calls = function_tool_calls(response_message)
 
         rejections: list[str] = []
-        async for event in process_tool_calls(
-            tool_calls=tool_calls,
-            messages=messages,
-            turn_start=start,
-            tool_names=collect_tool_names(tools),
-            rejections=rejections,
-            pause=pause,
-            resumed=resumed,
-            user_id=user_id,
-        ):
-            yield event
-            if isinstance(event, Paused):
-                return
+        async with aclosing(
+            process_tool_calls(
+                tool_calls=tool_calls,
+                messages=messages,
+                turn_start=start,
+                tool_names=collect_tool_names(tools),
+                rejections=rejections,
+                pause=pause,
+                resumed=resumed,
+                user_id=user_id,
+            )
+        ) as events:
+            async for event in events:
+                yield event
+                if isinstance(event, Paused):
+                    return
         tool_calls = []
         resumed = None
         match decide_after_tool_calls(rejections, rejected_tool_rounds):
