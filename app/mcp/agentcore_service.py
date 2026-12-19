@@ -5,7 +5,6 @@ AgentCore service functions for OAuth authentication.
 import asyncio
 import logging
 import secrets
-import time
 from collections.abc import Awaitable, Callable
 
 from bedrock_agentcore.services.identity import IdentityClient, TokenPoller
@@ -29,56 +28,71 @@ def create_poller_key(user_id: str, server_name: str) -> str:
     return f"{user_id}:{server_name}"
 
 
-class CancellableTokenPoller(TokenPoller):
-    """Token poller with cancellation support and custom timeout."""
+class OAuthPollingCancelled(Exception):
+    """The authorization was cancelled before its token arrived."""
 
-    def __init__(
-        self,
-        auth_url: str,
-        func: Callable[[], str | None],
-        user_id: str,
-        server_name: str,
-    ):
-        """Initialize the cancellable token poller."""
-        self.auth_url = auth_url
+
+class CancellableTokenPoller(TokenPoller):
+    """
+    Polls for a token until it arrives, the time runs out, or it is cancelled.
+
+    A cancel takes effect at once, not at the next poll, so a new
+    authorization started right after it never runs beside this one.
+    """
+
+    def __init__(self, func: Callable[[], str | None]) -> None:
+        """
+        Args:
+            func (Callable[[], str | None]): Asks for the token once; None
+                while the person has not authorized yet.
+        """
         self.polling_func = func
-        self.user_id = user_id
-        self.server_name = server_name
-        self.cancelled = False
-        self.logger = logging.getLogger(__name__)
-        if not self.logger.handlers:
-            self.logger.addHandler(logging.StreamHandler())
+        self._cancelled = asyncio.Event()
+
+    @property
+    def cancelled(self) -> bool:
+        """Whether the polling was cancelled."""
+        return self._cancelled.is_set()
 
     def cancel(self) -> None:
         """Cancel the token polling."""
-        self.cancelled = True
+        self._cancelled.set()
 
     async def poll_for_token(self) -> str:
-        """Poll for a token until it becomes available, timeout occurs, or cancelled."""
-        start_time = time.time()
-        while (
-            not self.cancelled
-            and time.time() - start_time < OAUTH_POLLING_TIMEOUT_SECONDS
-        ):
-            await asyncio.sleep(OAUTH_POLLING_INTERVAL_SECONDS)
+        """
+        Poll for the token.
 
-            if self.cancelled:
-                raise asyncio.CancelledError("Token polling was cancelled")
+        Returns:
+            str: The token.
 
-            # The AgentCore Identity client is boto3, which blocks.
-            resp = await asyncio.to_thread(self.polling_func)
-            if resp is not None:
-                self.logger.info("Token is ready")
-                return resp
+        Raises:
+            OAuthPollingCancelled: If the polling was cancelled.
+            TimeoutError: If no token arrived in OAUTH_POLLING_TIMEOUT_SECONDS.
+        """
+        try:
+            async with asyncio.timeout(OAUTH_POLLING_TIMEOUT_SECONDS):
+                while True:
+                    if await self._cancelled_within(OAUTH_POLLING_INTERVAL_SECONDS):
+                        raise OAuthPollingCancelled
+                    # The AgentCore Identity client is boto3, which blocks.
+                    token = await asyncio.to_thread(self.polling_func)
+                    if token is not None:
+                        logger.info("Token is ready")
+                        return token
+        except TimeoutError:
+            logger.info(
+                "Authorization timed out after %d seconds",
+                OAUTH_POLLING_TIMEOUT_SECONDS,
+            )
+            raise
 
-        if self.cancelled:
-            raise asyncio.CancelledError("Token polling was cancelled")
-
-        # Timeout occurred - log and raise exception
-        self.logger.info(
-            "Authorization timed out after %d seconds", OAUTH_POLLING_TIMEOUT_SECONDS
-        )
-        raise TimeoutError("Authorization timed out")
+    async def _cancelled_within(self, seconds: float) -> bool:
+        try:
+            async with asyncio.timeout(seconds):
+                await self._cancelled.wait()
+        except TimeoutError:
+            return False
+        return True
 
 
 def shutdown_all_oauth_pollers() -> None:
@@ -226,7 +240,6 @@ async def initiate_oauth_flow_with_callback(
 
     # Create cancellable token poller with custom_state for session binding
     poller = CancellableTokenPoller(
-        auth_url="pending",  # Will be updated in the callback
         func=lambda: client.dp_client.get_resource_oauth2_token(
             resourceCredentialProviderName=provider_name,
             scopes=scopes,
@@ -235,8 +248,6 @@ async def initiate_oauth_flow_with_callback(
             customState=agentcore_user_id_without_last8,
             resourceOauth2ReturnUrl=callback_url,
         ).get("accessToken", None),
-        user_id=user_id,
-        server_name=server_name,
     )
     key = create_poller_key(user_id, server_name)
     active_oauth_pollers[key] = poller
@@ -245,10 +256,6 @@ async def initiate_oauth_flow_with_callback(
         await on_auth_url_callback(auth_url, oauth_verification_code)
 
     try:
-        # Check if cancelled before starting token retrieval
-        if poller.cancelled:
-            return
-
         token = await client.get_token(
             provider_name=provider_name,
             scopes=scopes,
@@ -259,17 +266,30 @@ async def initiate_oauth_flow_with_callback(
             custom_state=agentcore_user_id_without_last8,
             token_poller=poller,
         )
-
-        # Check if cancelled before processing token
-        if poller.cancelled:
-            return
-
-        if token:
-            await on_token_callback(token)
+    except OAuthPollingCancelled:
+        return
     except TimeoutError:
         # Timeout occurred - reset UI state
         if on_timeout_callback:
             await on_timeout_callback()
+        return
     finally:
-        # Remove poller from active list
-        active_oauth_pollers.pop(key, None)
+        forget_oauth_poller(key, poller)
+
+    if token:
+        await on_token_callback(token)
+
+
+def forget_oauth_poller(key: str, poller: CancellableTokenPoller) -> None:
+    """
+    Remove a finished poller from the active ones, if it is still listed.
+
+    A poller cancelled for a new authorization under the same key is
+    replaced by the new one, which stays listed when the old one finishes.
+
+    Args:
+        key (str): The key the poller was listed under.
+        poller (CancellableTokenPoller): The poller that finished.
+    """
+    if active_oauth_pollers.get(key) is poller:
+        del active_oauth_pollers[key]
