@@ -51,7 +51,8 @@ async def run_vector_store_search(query: str) -> str:
     """
     Search the configured vector stores and return the results as tool content.
 
-    A failing search logs a warning and is skipped rather than failing the tool call.
+    A store whose search fails is logged and skipped, so the others still
+    answer; when none can be searched, the model is told the search failed.
 
     Args:
         query (str): The search query provided by the model.
@@ -60,6 +61,7 @@ async def run_vector_store_search(query: str) -> str:
         str: The combined search results as the content of a tool message.
     """
     search_responses = []
+    failed = 0
     for vector_store_id in parse_vector_store_ids(VECTOR_STORE_IDS or ""):
         try:
             search_response = await litellm.vector_stores.asearch(
@@ -74,7 +76,8 @@ async def run_vector_store_search(query: str) -> str:
                 vector_store_id,
                 exc_info=True,
             )
+            failed += 1
             continue
         search_responses.append(search_response)
 
-    return build_tool_result_content(search_responses)
+    return build_tool_result_content(search_responses, failed=failed)
