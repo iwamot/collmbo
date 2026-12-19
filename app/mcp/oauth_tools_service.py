@@ -9,7 +9,7 @@ from cobito import FileOutput
 from mcp.types import InputRequiredResult, InputResponses
 
 from app.mcp.cache_logic import SHORTEST_LISTING_SECONDS, cache_partition
-from app.mcp.client_service import MCPConnectionError, call_tool, list_all_tools
+from app.mcp.client_service import MCPAuthorizationError, call_tool, list_all_tools
 from app.mcp.config_service import get_oauth_server, get_oauth_server_index
 from app.mcp.oauth_tools_logic import create_bearer_auth_headers, is_session_not_expired
 from app.mcp.tools_logic import render_tool_result, transform_mcp_spec_to_classic_tool
@@ -293,9 +293,10 @@ async def process_oauth_mcp_tool_call(
             input_responses=input_responses,
             request_state=request_state,
         )
-    except MCPConnectionError as err:
-        # The server refused the session, likely over an expired or revoked
-        # token: clear the session and cached tools
+    except MCPAuthorizationError as err:
+        # The server refused the token, likely expired or revoked: clear the
+        # session and cached tools. A server that could not be reached leaves
+        # them, and the reply fails as it would for any other tool.
         clear_user_oauth_session(user_id, server_name)
         raise reauthorization_required_error(server_name) from err
     if isinstance(result, InputRequiredResult):
