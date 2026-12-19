@@ -4,6 +4,7 @@ This module contains the logic for responding to new Slack posts.
 
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
+from contextlib import aclosing
 from dataclasses import asdict
 from typing import cast
 
@@ -32,7 +33,6 @@ from cobito import (
     select_files,
     send_with_resend,
 )
-from litellm.exceptions import Timeout
 from slack_bolt.context.async_context import AsyncBoltContext
 from slack_sdk.web.async_client import AsyncWebClient
 
@@ -75,6 +75,7 @@ from app.home_tab_logic import (
     extract_enable_server_index,
 )
 from app.home_tab_service import update_home_tab
+from app.litellm_logic import is_model_timeout
 from app.litellm_service import stream_reply_events
 from app.mcp.oauth_control_service import (
     cancel_user_oauth_polling,
@@ -361,22 +362,23 @@ async def answer_in_thread(
             turn_start = len(messages)
             messages.extend(turn or [])
             paused: list[Paused] = []
-            events = arrival.watch(
-                _set_aside_pause(
-                    stream_reply_events(
-                        channel=channel_id,
-                        user_id=user_id,
-                        messages=messages,
-                        pause=pause,
-                        resumed=resumed,
-                        turn_start=turn_start,
-                    ),
-                    paused,
+            # A failed Slack call stops the reading here, so the reply is
+            # closed here too, and the model's stream with it.
+            async with aclosing(
+                stream_reply_events(
+                    channel=channel_id,
+                    user_id=user_id,
+                    messages=messages,
+                    pause=pause,
+                    resumed=resumed,
+                    turn_start=turn_start,
                 )
-            )
-            await render_reply_to_slack(
-                streamer=streamer, events=events, metadata=metadata
-            )
+            ) as reply:
+                await render_reply_to_slack(
+                    streamer=streamer,
+                    events=arrival.watch(_set_aside_pause(reply, paused)),
+                    metadata=metadata,
+                )
             for question in paused:
                 await client.chat_postMessage(
                     channel=channel_id,
@@ -391,27 +393,23 @@ async def answer_in_thread(
             send,
             bot_user_id=bot_user_id,
             event_type=HISTORY_EVENT_TYPE,
-            resendable=lambda error: not isinstance(error, (Timeout, TimeoutError)),
-        )
-    except Timeout, TimeoutError:
-        logger.warning("The model went quiet", exc_info=True)
-        await report_reply_failure(
-            client,
-            channel_id=channel_id,
-            thread_ts=reply_thread_ts,
-            streamer=streamer,
-            text=TIMEOUT_TEXT,
+            resendable=lambda error: not is_model_timeout(error),
         )
     except Exception as e:
-        logger.exception("Failed to reply")
+        if is_model_timeout(e):
+            logger.warning("The model went quiet", exc_info=True)
+            text = TIMEOUT_TEXT
+        else:
+            logger.exception("Failed to reply")
+            # An error meant for the user says what they can do about it;
+            # any other stays in the log.
+            text = str(e) if isinstance(e, UserFacingError) else REPLY_FAILURE_TEXT
         await report_reply_failure(
             client,
             channel_id=channel_id,
             thread_ts=reply_thread_ts,
             streamer=streamer,
-            # An error meant for the user says what they can do about it;
-            # any other stays in the log.
-            text=str(e) if isinstance(e, UserFacingError) else REPLY_FAILURE_TEXT,
+            text=text,
         )
     finally:
         if waiting is not None:
