@@ -8,8 +8,9 @@ fetched them (see `cache_logic`). A tool is listed in the session that calls
 it, so arguments its listing marks with `x-mcp-header` travel in headers too;
 the listing is usually served from the cache.
 
-A server that cannot be reached, or that refuses the session (an expired OAuth
-token, say), raises `MCPConnectionError`. A tool call that fails once the
+A server that cannot be reached raises `MCPConnectionError`, and one that
+refuses the credential the session is opened with (an expired OAuth token,
+say) raises its subclass `MCPAuthorizationError`. A tool call that fails once the
 session is open comes back as an error result instead, so the model sees what
 went wrong and the reply goes on.
 
@@ -26,6 +27,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 import anyio
+import httpx2
 from mcp import MCPError
 from mcp.client import (
     CacheConfig,
@@ -72,8 +74,16 @@ class ToolListing:
     lifetime_seconds: int
 
 
+# The statuses with which a server refuses the credential a request carries.
+REFUSED_STATUSES = frozenset({401, 403})
+
+
 class MCPConnectionError(Exception):
     """Opening a session with an MCP server failed."""
+
+
+class MCPAuthorizationError(MCPConnectionError):
+    """The server refused the credential a session was opened with."""
 
 
 async def _refuse_elicitation(
@@ -105,6 +115,11 @@ async def _open_session(
 
     Yields:
         Client: The client, connected and ready for requests.
+
+    Raises:
+        MCPAuthorizationError: If the server refused the headers' credential
+            in answer to the last request made opening the session.
+        MCPConnectionError: If the session could not be opened otherwise.
     """
     # The client is handed a transport rather than the URL, so the URL is
     # named as the server's identity in the shared store.
@@ -114,16 +129,37 @@ async def _open_session(
         target_id=url,
         default_ttl_ms=UNHINTED_LISTING_SECONDS * 1000,
     )
-    async with (
-        create_mcp_http_client(headers=headers) as http_client,
-        Client(
-            streamable_http_client(url, http_client=http_client),
-            mode="auto",
-            elicitation_callback=_refuse_elicitation,
-            cache=cache,
-        ) as client,
-    ):
-        yield client
+    opened = False
+    # Whether the answer to the latest request refused the credential; a
+    # request that then fails without an answer was not refused.
+    refused = False
+
+    async def forget_refusal(_: httpx2.Request) -> None:
+        nonlocal refused
+        refused = False
+
+    async def note_refusal(response: httpx2.Response) -> None:
+        nonlocal refused
+        refused = response.status_code in REFUSED_STATUSES
+
+    try:
+        async with create_mcp_http_client(headers=headers) as http_client:
+            http_client.event_hooks["request"].append(forget_refusal)
+            http_client.event_hooks["response"].append(note_refusal)
+            async with Client(
+                streamable_http_client(url, http_client=http_client),
+                mode="auto",
+                elicitation_callback=_refuse_elicitation,
+                cache=cache,
+            ) as client:
+                opened = True
+                yield client
+    except Exception as err:
+        if opened:
+            raise
+        if refused:
+            raise MCPAuthorizationError(f"{url} refused the credential") from err
+        raise MCPConnectionError(f"Could not connect to {url}") from err
 
 
 async def list_all_tools(
@@ -161,6 +197,8 @@ async def list_all_tools(
                 cursor = page.next_cursor
             ttl_ms = first.ttl_ms if "ttl_ms" in first.model_fields_set else None
             return ToolListing(tools, listing_lifetime_seconds(ttl_ms))
+    except MCPConnectionError:
+        raise
     except Exception as err:
         raise MCPConnectionError(f"Could not list the tools of {url}") from err
 
@@ -238,7 +276,9 @@ async def call_tool(
             server's request for the user's input.
 
     Raises:
-        MCPConnectionError: If the session could not be opened.
+        MCPAuthorizationError: If the server refused the credential the
+            session was opened with.
+        MCPConnectionError: If the session could not be opened otherwise.
     """
     result: CallToolResult | InputRequiredResult | None = None
     opened = False
@@ -268,7 +308,7 @@ async def call_tool(
             return result
     except Exception as err:
         if not opened:
-            raise MCPConnectionError(f"Could not connect to {url}") from err
+            raise
         if result is None:
             # A request failing on the open session surfaces here, once the
             # session is closed, rather than where it was awaited.
