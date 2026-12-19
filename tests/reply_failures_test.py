@@ -1,4 +1,4 @@
-"""What a reply leaves in its thread when one call it makes fails.
+"""What a reply leaves in its thread when a call it makes fails.
 
 `answer_in_thread` runs here as it runs for a post: it reads the thread and
 the names in it from Slack, streams the model's reply through LiteLLM, and
@@ -6,20 +6,25 @@ renders it back. Slack is a fake that keeps the thread's state. The model is
 LiteLLM's own mock response, so the reply streams through LiteLLM's stream
 wrapper as a provider's would, and each chunk the provider sends is a call
 of its own. When the thread has an image, it is downloaded from a fake of
-Slack's file host and kept in a fake bucket. Each run fails exactly one of
-the calls, at every position and in every way that call can fail.
+Slack's file host and kept in a fake bucket. Each run fails one of the
+calls, at every position and in every way that call can fail, and, once
+more, each call that failure brought about, such as a resend to the model or
+the post of the failure note.
 
-Whatever fails, the reply must not raise, no streamed message may be left
-open, the reaction that went on must come off unless taking it off is what
-failed, and every stream from the model must be closed by the time the
-handler returns, not left for the event loop to close once nothing refers to
-it. The thread must end with either the whole reply or the part that arrived
-followed by one note: the timeout note when the model did not answer in
-time, and the failure note otherwise. A failure before anything arrived is
-sent again unless the model did not answer in time, so it leaves the whole
-reply. The model is never asked without the image: a download that fails for
-good fails the reply before it starts, and the bucket keeps only the image
-as downloaded.
+Whatever fails, no streamed message may be left open unless Slack refused to
+close it twice, the reaction that went on must come off unless taking it off
+is what failed, and every stream from the model must be closed by the time
+the handler returns, not left for the event loop to close once nothing
+refers to it. The reply raises only when its failure note could not be
+posted, and then the thread holds the part that arrived. Otherwise the
+thread must end with either the whole reply or the part that arrived
+followed by one note: the timeout note when the model did not answer in time
+on either try, and the failure note otherwise. One failure before anything
+arrived is sent again unless the model did not answer in time, so it leaves
+the whole reply; a thread of one post has nothing to cut for a third try.
+The model is never asked without the image: a download that fails for good
+fails the reply before it starts, and the bucket keeps only the image as
+downloaded.
 """
 
 from __future__ import annotations
@@ -387,23 +392,27 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
         assert isinstance(messages, list)
         return messages
 
-    async def answer() -> int:
-        await answer_in_thread(
-            client=slack,
-            channel_id=CHANNEL,
-            team_id=TEAM,
-            bot_user_id=BOT,
-            bot_token=BOT_AUTH,
-            bot_scopes=["files:read"],
-            user_id=PERSON,
-            recipient_user_id=PERSON,
-            reply_thread_ts=POST,
-            waiting_ts=POST,
-            read_replies=read_replies,
-        )
+    async def answer() -> tuple[int, Exception | None]:
+        raised = None
+        try:
+            await answer_in_thread(
+                client=slack,
+                channel_id=CHANNEL,
+                team_id=TEAM,
+                bot_user_id=BOT,
+                bot_token=BOT_AUTH,
+                bot_scopes=["files:read"],
+                user_id=PERSON,
+                recipient_user_id=PERSON,
+                reply_thread_ts=POST,
+                waiting_ts=POST,
+                read_replies=read_replies,
+            )
+        except (SlackApiError, aiohttp.ClientError, TimeoutError) as error:
+            raised = error
         # Counted while the loop still runs: once it ends, it closes what
         # was left open.
-        return model.open_streams()
+        return model.open_streams(), raised
 
     def before() -> None:
         slack.reset()
@@ -415,13 +424,15 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
         # them again, so its calls line up with the first run's.
         monkeypatch.setattr(bolt_listeners, "_names", DisplayNames())
 
-    runs = cases(answer, boundaries(slack, model, s3), before=before)
+    runs = cases(
+        answer, boundaries(slack, model, s3), before=before, second_failures=True
+    )
     happy = next(runs)
     whole = slack.text()
     copies = dict(s3.objects)
     assert whole == reply
     assert len(model.streams) == 1
-    assert happy.result == 0, "the finished reply's stream is closed"
+    assert happy.result == (0, None), "the finished reply's stream is closed"
     assert (image in model.requests[0]) == bool(files)
     assert len(copies) == len(files)
 
@@ -429,29 +440,55 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
     for case in runs:
         checked += 1
         text = slack.text()
-        assert case.failed_call is not None
-        failed = case.failed_call.boundary.name
-        assert not slack.open, str(case)
+        failed = [
+            (call.boundary.name, failure)
+            for call, failure in (
+                (case.failed_call, case.failure),
+                (case.then_call, case.then_failure),
+            )
+            if call is not None
+        ]
+        assert failed, str(case)
+        names = [name for name, _ in failed]
+        # A message whose closing Slack refused twice has nothing left to
+        # close it.
+        if names.count("chat_stopStream") < 2:
+            assert not slack.open, str(case)
         assert not _open_streams, str(case)
-        if failed != "reactions_remove":
+        if "reactions_remove" not in names:
             assert not slack.reacted, str(case)
-        assert case.result == 0, str(case)
+        assert isinstance(case.result, tuple), str(case)
+        open_streams, raised = case.result
+        assert open_streams == 0, str(case)
         notes = [note for note in NOTES if note in text]
-        quiet = case.failure in QUIET_FAILURES
-        if quiet or notes:
+        quiet = any(failure in QUIET_FAILURES for _, failure in failed)
+        if raised is not None:
+            # Only a note that could not be posted fails the reply itself.
+            assert case.then_call is not None, str(case)
+            assert case.then_call.boundary.name == "chat_postMessage", str(case)
+            assert not notes, (str(case), text)
+            assert whole.startswith(text), (str(case), text)
+        elif quiet or notes:
             expected = TIMEOUT_TEXT if quiet else REPLY_FAILURE_TEXT
             assert notes == [expected], (str(case), text)
             assert text.count(expected) == 1, (str(case), text)
             arrived = text.replace(f"\n\n{expected}", "").replace(expected, "")
             assert whole.startswith(arrived), (str(case), text)
-            # The model's other failures are sent again until something
-            # arrives.
-            assert arrived or not is_models(failed) or quiet, (str(case), text)
+            # One other failure of the model is sent again, and something
+            # arrives; a thread of one post has nothing to cut for a third
+            # try.
+            once = len(failed) == 1 and is_models(names[0])
+            assert arrived or not once or quiet, (str(case), text)
         else:
             assert text == whole, str(case)
-        if case.failure is FULL or failed in MARKERS:
+        if all(name in MARKERS for name in names) or (
+            len(failed) == 1 and failed[0][1] is FULL
+        ):
             assert text == whole, str(case)
-        if failed == "get" and case.failure in DOWNLOAD_LASTING:
+        lasting = any(
+            name == "get" and failure in DOWNLOAD_LASTING for name, failure in failed
+        )
+        if lasting and raised is None:
             assert text == REPLY_FAILURE_TEXT, (str(case), text)
         # The model is never asked without the files it was meant to see.
         for request in model.requests:
