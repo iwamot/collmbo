@@ -241,8 +241,10 @@ async def call_tool(
         MCPConnectionError: If the session could not be opened.
     """
     result: CallToolResult | InputRequiredResult | None = None
+    opened = False
     try:
         async with _open_session(url, headers, partition) as client:
+            opened = True
             try:
                 # Listing the tools in this session is what has the call
                 # mirror arguments into headers; the cache usually serves it.
@@ -262,17 +264,28 @@ async def call_tool(
                     )
             except Exception as err:
                 logger.warning("MCP tool %s failed", name, exc_info=True)
-                result = CallToolResult(
-                    content=[
-                        TextContent(type="text", text=f"Tool execution failed: {err}")
-                    ],
-                    is_error=True,
-                )
+                result = _failed(err)
             return result
     except Exception as err:
-        if result is None:
+        if not opened:
             raise MCPConnectionError(f"Could not connect to {url}") from err
+        if result is None:
+            # A request failing on the open session surfaces here, once the
+            # session is closed, rather than where it was awaited.
+            logger.warning("MCP tool %s failed", name, exc_info=True)
+            return _failed(err)
         # The result is in hand; failing to close the session cleanly does not
         # change it.
         logger.debug("Failed to close the MCP session", exc_info=True)
         return result
+
+
+def _failed(error: BaseException) -> CallToolResult:
+    """The error result a call that failed gives the model."""
+    # The session's task group gathers the failure into a group of one.
+    while isinstance(error, BaseExceptionGroup) and error.exceptions:
+        error = error.exceptions[0]
+    return CallToolResult(
+        content=[TextContent(type="text", text=f"Tool execution failed: {error}")],
+        is_error=True,
+    )
