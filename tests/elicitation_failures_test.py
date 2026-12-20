@@ -257,12 +257,9 @@ KEPT = ["in metadata", "in the bucket"]
 def failed(case: Case) -> list[tuple[str, Failure]]:
     """The calls the run failed, by their boundary's name, and how."""
     return [
-        (call.boundary.name, failure)
-        for call, failure in (
-            (case.failed_call, case.failure),
-            (case.then_call, case.then_failure),
-        )
-        if call is not None and failure is not None
+        (call.boundary.name, call.failure)
+        for call in case.calls
+        if call.failure is not None
     ]
 
 
@@ -360,18 +357,18 @@ def asking(setting: Setting) -> Callable[[], Awaitable[Outcome]]:
 
 def check_left_nothing_open(case: Case, slack: AskingSlack) -> Outcome:
     names = [name for name, _ in failed(case)]
-    assert isinstance(case.result, Outcome), str(case)
-    assert case.result.open_streams == 0, str(case)
+    assert isinstance(case.result, Outcome), case
+    assert case.result.open_streams == 0, case
     # A message whose closing Slack refused twice has nothing left to close
     # it.
     if names.count("chat_stopStream") < 2:
-        assert not slack.open, str(case)
-    assert not _open_streams, str(case)
+        assert not slack.open, case
+    assert not _open_streams, case
     if "reactions_remove" not in names:
-        assert not slack.reacted, str(case)
+        assert not slack.reacted, case
     if case.result.raised is not None:
-        assert case.then_call is not None, str(case)
-        assert case.then_call.boundary.name == "chat_postMessage", str(case)
+        assert case.then_call is not None, case
+        assert case.then_call.boundary.name == "chat_postMessage", case
     return case.result
 
 
@@ -412,26 +409,26 @@ def test_asking_posts_a_question_its_press_can_read_or_leaves_a_note(
     for case in runs:
         outcome = check_left_nothing_open(case, slack)
         # Nothing is deleted before the person answers.
-        assert desk.deleted == [], str(case)
+        assert desk.deleted == [], case
         notes = notes_in(slack)
         asked = slack.asked()
-        assert len(asked) <= 1, str(case)
+        assert len(asked) <= 1, case
         if outcome.raised is not None:
-            assert not notes, str(case)
+            assert not notes, case
             continue
         if asked:
             # The press finds the paused reply the question keeps.
             [ts] = asked
             payload = read_paused_metadata({"metadata": slack.posted[ts]["metadata"]})
-            assert payload is not None, str(case)
+            assert payload is not None, case
             run = asyncio.run(load_paused_run(payload))
-            assert run["thread_ts"] == POST, str(case)
-            assert not notes, (str(case), slack.text())
+            assert run["thread_ts"] == POST, case
+            assert not notes, (case, slack.text())
         elif NOT_DONE in slack.text():
             # The server could not be asked, and the model was told so.
-            assert any(name == "send" for name, _ in failed(case)), str(case)
+            assert any(name == "send" for name, _ in failed(case)), case
         else:
-            assert len(notes) == 1, (str(case), slack.text())
+            assert len(notes) == 1, (case, slack.text())
 
 
 @pytest.mark.parametrize("setting", KEPT, indirect=True)
@@ -494,21 +491,21 @@ def test_pressing_send_goes_on_once_or_leaves_the_question_to_press_again(
     for case in runs:
         outcome = check_left_nothing_open(case, slack)
         # The file is deleted once at most, whatever fails.
-        assert len(desk.deleted) <= 1, str(case)
-        assert not bolt_listeners._answering, str(case)
+        assert len(desk.deleted) <= 1, case
+        assert not bolt_listeners._answering, case
         notes = notes_in(slack)
         if ts not in slack.updated:
             # The answer was not recorded: the question is left as it was,
             # to be pressed again, and nothing was done.
-            assert desk.deleted == [], str(case)
+            assert desk.deleted == [], case
             assert len(notes) == 1 or outcome.raised is not None, (
-                str(case),
+                case,
                 slack.text(),
             )
         elif outcome.raised is None and not notes:
             assert REPLY in slack.text() or NOT_DONE in slack.text(), (
-                str(case),
+                case,
                 slack.text(),
             )
         else:
-            assert len(notes) <= 1, (str(case), slack.text())
+            assert len(notes) <= 1, (case, slack.text())

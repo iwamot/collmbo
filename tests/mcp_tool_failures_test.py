@@ -174,27 +174,27 @@ def test_one_failed_request_leaves_no_tools_or_one_answer_or_a_raise(
     for case in runs:
         checked += 1
         assert case.failed_at is not None
-        assert isinstance(case.result, Outcome), str(case)
+        assert isinstance(case.result, Outcome), case
         names, messages, raised = case.result
         if case.failed_at < second_session and not names:
             # The listing failed: the server gives no tools for now.
-            assert messages == [] and raised is None, str(case)
+            assert messages == [] and raised is None, case
             continue
-        assert names, str(case)
+        assert names, case
         # Only a session that could not be opened fails the call.
         opening = case.failed_at == second_session
-        assert (raised is not None) == opening, str(case)
+        assert (raised is not None) == opening, case
         if opening:
             continue
-        assert len(messages) == 1, (str(case), messages)
+        assert len(messages) == 1, (case, messages)
         content = messages[0]["content"]
         if case.failure is TOOL_FAILURE:
-            assert "Error executing tool" in content, (str(case), content)
+            assert "Error executing tool" in content, (case, content)
         elif case.failed_at <= calls_at[0]:
             # A request on the open session failed before the answer came.
-            assert "Tool execution failed" in content, (str(case), content)
+            assert "Tool execution failed" in content, (case, content)
         else:
             # The answer is in hand; failing to close the session cleanly
             # does not change it.
-            assert content == "09:30", (str(case), content)
+            assert content == "09:30", (case, content)
     assert checked >= len(happy.calls)

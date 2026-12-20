@@ -428,60 +428,57 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
         checked += 1
         text = slack.text()
         failed = [
-            (call.boundary.name, failure)
-            for call, failure in (
-                (case.failed_call, case.failure),
-                (case.then_call, case.then_failure),
-            )
-            if call is not None
+            (call.boundary.name, call.failure)
+            for call in case.calls
+            if call.failure is not None
         ]
-        assert failed, str(case)
+        assert failed, case
         names = [name for name, _ in failed]
         # A message whose closing Slack refused twice has nothing left to
         # close it.
         if names.count("chat_stopStream") < 2:
-            assert not slack.open, str(case)
-        assert not _open_streams, str(case)
+            assert not slack.open, case
+        assert not _open_streams, case
         if "reactions_remove" not in names:
-            assert not slack.reacted, str(case)
-        assert isinstance(case.result, tuple), str(case)
+            assert not slack.reacted, case
+        assert isinstance(case.result, tuple), case
         open_streams, raised = case.result
-        assert open_streams == 0, str(case)
+        assert open_streams == 0, case
         notes = [note for note in NOTES if note in text]
         quiet = any(failure in QUIET_FAILURES for _, failure in failed)
         if raised is not None:
             # Only a note that could not be posted fails the reply itself.
-            assert case.then_call is not None, str(case)
-            assert case.then_call.boundary.name == "chat_postMessage", str(case)
-            assert not notes, (str(case), text)
-            assert whole.startswith(text), (str(case), text)
+            assert case.then_call is not None, case
+            assert case.then_call.boundary.name == "chat_postMessage", case
+            assert not notes, (case, text)
+            assert whole.startswith(text), (case, text)
         elif quiet or notes:
             expected = TIMEOUT_TEXT if quiet else REPLY_FAILURE_TEXT
-            assert notes == [expected], (str(case), text)
-            assert text.count(expected) == 1, (str(case), text)
+            assert notes == [expected], (case, text)
+            assert text.count(expected) == 1, (case, text)
             arrived = text.replace(f"\n\n{expected}", "").replace(expected, "")
-            assert whole.startswith(arrived), (str(case), text)
+            assert whole.startswith(arrived), (case, text)
             # One other failure of the model is sent again, and something
             # arrives; a thread of one post has nothing to cut for a third
             # try.
             once = len(failed) == 1 and is_models(names[0])
-            assert arrived or not once or quiet, (str(case), text)
+            assert arrived or not once or quiet, (case, text)
         else:
-            assert text == whole, str(case)
+            assert text == whole, case
         if all(name in MARKERS for name in names) or (
             len(failed) == 1 and failed[0][1] is FULL
         ):
-            assert text == whole, str(case)
+            assert text == whole, case
         lasting = any(
             name == "get" and failure in DOWNLOAD_LASTING for name, failure in failed
         )
         if lasting and raised is None:
-            assert text == REPLY_FAILURE_TEXT, (str(case), text)
+            assert text == REPLY_FAILURE_TEXT, (case, text)
         # The model is never asked without the files it was meant to see.
         for request in model.requests:
-            assert (image in request) == bool(files), str(case)
+            assert (image in request) == bool(files), case
         for key, content in s3.objects.items():
-            assert copies.get(key) == content, (str(case), key)
+            assert copies.get(key) == content, (case, key)
     assert checked >= len(happy.calls)
 
 

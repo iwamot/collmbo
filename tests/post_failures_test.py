@@ -107,8 +107,8 @@ def test_a_post_the_bot_cannot_tell_is_for_it_leaves_nothing(
     for case in runs:
         checked += 1
         # The read failed for the first post only: the second reads again.
-        assert case.failed_at == 0, str(case)
-        assert answered == (POSTS[1:] if bots else []), str(case)
-        assert slack.text() == "", str(case)
-        assert not slack.reacted, str(case)
+        assert case.failed_at == 0, case
+        assert answered == (POSTS[1:] if bots else []), case
+        assert slack.text() == "", case
+        assert not slack.reacted, case
     assert checked == len(ANY_SLACK_CALL)
