@@ -164,7 +164,6 @@ def test_only_a_refused_token_ends_the_session(signed_in: list[Starlette]):
             Boundary(
                 httpx2.ASGITransport,
                 "handle_async_request",
-                answer=httpx2.ASGITransport.handle_async_request,
                 failures=[*ANY_REQUEST, REFUSED],
             )
         ],

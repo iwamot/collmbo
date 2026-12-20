@@ -147,13 +147,8 @@ def test_one_failed_request_leaves_no_tools_or_one_answer_or_a_raise(
         )
 
     boundaries = [
-        Boundary(
-            httpx2.AsyncClient,
-            "send",
-            answer=httpx2.AsyncClient.send,
-            failures=ANY_REQUEST,
-        ),
-        Boundary(clock, "read", answer=clock.read, failures=[TOOL_FAILURE]),
+        Boundary(httpx2.AsyncClient, "send", failures=ANY_REQUEST),
+        Boundary(clock, "read", failures=[TOOL_FAILURE]),
     ]
     runs = cases(lambda: asyncio.run(load_and_call()), boundaries, before=before)
     happy = next(runs)

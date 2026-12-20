@@ -69,7 +69,6 @@ from tests.reply_failures_test import (
     UNREACHABLE,
     FakeS3,
     FakeSlack,
-    inline,
     response,
 )
 
@@ -213,18 +212,18 @@ DELETE_FAILURE = raises(lambda: PermissionError("read-only"))
 
 
 def boundaries(slack: AskingSlack, model: Model, s3: FakeS3) -> list[Boundary]:
-    def boundary(name: str, failures: list[Failure]) -> Boundary:
-        return Boundary(slack, name, answer=getattr(slack, name), failures=failures)
-
+    slack_calls = (
+        "conversations_replies",
+        "users_info",
+        "chat_startStream",
+        "chat_appendStream",
+        "chat_stopStream",
+        "chat_postMessage",
+        "chat_update",
+        *MARKERS,
+    )
     return [
-        boundary("conversations_replies", ANY_SLACK_CALL),
-        boundary("users_info", ANY_SLACK_CALL),
-        boundary("chat_startStream", ANY_SLACK_CALL),
-        boundary("chat_appendStream", ANY_SLACK_CALL),
-        boundary("chat_stopStream", ANY_SLACK_CALL),
-        boundary("chat_postMessage", ANY_SLACK_CALL),
-        boundary("chat_update", ANY_SLACK_CALL),
-        *(boundary(name, ANY_SLACK_CALL) for name in MARKERS),
+        *(Boundary(slack, name, failures=ANY_SLACK_CALL) for name in slack_calls),
         Boundary(
             litellm,
             "acompletion",
@@ -234,18 +233,12 @@ def boundaries(slack: AskingSlack, model: Model, s3: FakeS3) -> list[Boundary]:
         Boundary(
             litellm.main,
             "async_mock_completion_streaming_obj",
-            answer=litellm.main.async_mock_completion_streaming_obj,
             failures=[READ_QUIET, CUT_OFF],
         ),
-        Boundary(
-            httpx2.AsyncClient,
-            "send",
-            answer=httpx2.AsyncClient.send,
-            failures=ANY_REQUEST,
-        ),
-        Boundary(desk, "delete", answer=desk.delete, failures=[DELETE_FAILURE]),
-        Boundary(s3, "get_object", answer=s3.get_object, failures=S3_FAILURES),
-        Boundary(s3, "put_object", answer=s3.put_object, failures=S3_FAILURES),
+        Boundary(httpx2.AsyncClient, "send", failures=ANY_REQUEST),
+        Boundary(desk, "delete", failures=[DELETE_FAILURE]),
+        Boundary(s3, "get_object", failures=S3_FAILURES),
+        Boundary(s3, "put_object", failures=S3_FAILURES),
     ]
 
 
@@ -286,9 +279,6 @@ def setting(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> 
     # Every append reaches Slack on its own, so the reply can fail between
     # its parts.
     monkeypatch.setattr(bolt_listeners, "SLACK_STREAM_BUFFER_SIZE", 1)
-    # The calls are made in one order every run, so each run fails the call
-    # the run with no failure made at the same position.
-    monkeypatch.setattr(asyncio, "to_thread", inline)
     config = {"servers": [{"name": "desk", "url": URL, "auth_type": "none"}]}
     monkeypatch.setattr(config_service, "mcp_config", normalize_mcp_config(config))
     monkeypatch.setattr(shared_tools_service, "_loaded", {})
