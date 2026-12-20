@@ -76,9 +76,7 @@ class Outcome(NamedTuple):
 
 
 def failures(case: Case) -> list[Failure]:
-    return [
-        failure for failure in (case.failure, case.then_failure) if failure is not None
-    ]
+    return [call.failure for call in case.calls if call.failure is not None]
 
 
 @pytest.fixture
@@ -179,19 +177,19 @@ def test_only_a_refused_token_ends_the_session(signed_in: list[Starlette]):
     ended = 0
     for case in runs:
         outcome = case.result
-        assert isinstance(outcome, Outcome), str(case)
+        assert isinstance(outcome, Outcome), case
         if isinstance(outcome.raised, UserFacingError):
             # Refused while opening, after a fallback that was refused too
             # when the first request was.
-            assert outcome.session == {}, str(case)
-            assert all(failure is REFUSED for failure in failures(case)), str(case)
+            assert outcome.session == {}, case
+            assert all(failure is REFUSED for failure in failures(case)), case
             ended += 1
             continue
-        assert outcome.session == signed_in_session, str(case)
+        assert outcome.session == signed_in_session, case
         if outcome.raised is None:
-            assert len(outcome.messages) == 1, (str(case), outcome.messages)
+            assert len(outcome.messages) == 1, (case, outcome.messages)
         else:
-            assert outcome.messages == [], str(case)
+            assert outcome.messages == [], case
     assert ended
 
 

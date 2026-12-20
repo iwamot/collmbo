@@ -68,8 +68,8 @@ def test_one_failed_search_leaves_the_other_stores_texts_or_says_it_failed(
         answered = [store for store in stores if store != failed]
         content = str(case.result)
         if not answered:
-            assert content == SEARCH_FAILED_MESSAGE, str(case)
+            assert content == SEARCH_FAILED_MESSAGE, case
         for store in answered:
-            assert f"what {store} holds" in content, str(case)
-        assert f"what {failed} holds" not in content, str(case)
+            assert f"what {store} holds" in content, case
+        assert f"what {failed} holds" not in content, case
     assert checked == len(stores) * len(FAILURES)
