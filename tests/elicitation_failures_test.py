@@ -46,7 +46,7 @@ from starlette.applications import Starlette
 
 from app import bolt_listeners, paused_run_service
 from app.bolt_listeners import answer_elicitation, answer_in_thread
-from app.elicitation_logic import read_paused_metadata
+from app.elicitation_logic import FIELD_ACTION_ID, read_paused_metadata
 from app.mcp import client_service, config_service, shared_tools_service
 from app.mcp.config_logic import normalize_mcp_config
 from app.paused_run_service import load_paused_run
@@ -112,7 +112,10 @@ def serve() -> Starlette:
                             message=f"Delete {name}?",
                             requested_schema={
                                 "type": "object",
-                                "properties": {"note": {"type": "string"}},
+                                "properties": {
+                                    "note": {"type": "string"},
+                                    "times": {"type": "number", "title": "Times"},
+                                },
                             },
                         )
                     )
@@ -509,3 +512,86 @@ def test_pressing_send_goes_on_once_or_leaves_the_question_to_press_again(
             )
         else:
             assert len(notes) <= 1, (case, slack.text())
+
+
+@pytest.mark.parametrize("setting", KEPT, indirect=True)
+def test_sending_an_answer_with_problems_shows_them_or_a_note_and_does_nothing(
+    setting: Setting, monkeypatch: pytest.MonkeyPatch
+):
+    """Send under a question whose answer does not fit it, here a number
+    that is not one, goes on with nothing: the question shows what is wrong,
+    for the person to send again. When it cannot be shown, a failure note
+    says so in the thread instead, and the question is left as it was."""
+    slack, model, s3 = setting.slack, setting.model, setting.s3
+    assert asyncio.run(asking(setting)()) == Outcome(0, None)
+    [ts] = slack.asked()
+    sent = slack.posted[ts]
+    slack.question = {
+        "ts": ts,
+        "thread_ts": POST,
+        "text": sent["text"],
+        "blocks": sent["blocks"],
+        "metadata": sent["metadata"],
+    }
+    kept = dict(s3.objects)
+    times = {FIELD_ACTION_ID: {"type": "plain_text_input", "value": "x"}}
+    body = {
+        "container": {"channel_id": CHANNEL, "message_ts": ts},
+        "message": {"thread_ts": POST},
+        "user": {"id": PERSON},
+        "actions": [{"action_id": "collmbo_elicitation_accept"}],
+        "state": {"values": {"q0.1": times}},
+    }
+    context = AsyncBoltContext(
+        {"bot_user_id": BOT, "team_id": TEAM, "bot_token": BOT_AUTH}
+    )
+
+    async def press() -> Outcome:
+        raised = None
+        try:
+            await answer_elicitation(context=context, body=body, client=slack)
+        except SLACK_FAILURES as error:
+            raised = error
+        return Outcome(model.open_streams(), raised)
+
+    def before() -> None:
+        slack.reset()
+        model.streams.clear()
+        desk.deleted.clear()
+        s3.objects = dict(kept)
+        _open_streams.clear()
+        monkeypatch.setattr(bolt_listeners, "_names", DisplayNames())
+
+    runs = cases(
+        lambda: on_a_server(setting.servers, press),
+        boundaries(slack, model, s3),
+        before=before,
+        second_failures=True,
+    )
+    happy = next(runs)
+    assert happy.result == Outcome(0, None)
+    assert desk.deleted == []
+    # The question shows the problem, under the field it is in.
+    assert "Times: " not in str(sent["blocks"])
+    assert "Times: " in str(slack.updated[ts]["blocks"])
+    shown = slack.text()
+    assert not notes_in(slack)
+    assert not model.streams
+
+    checked = 0
+    for case in runs:
+        checked += 1
+        outcome = check_left_nothing_open(case, slack)
+        assert desk.deleted == [], case
+        assert not model.streams, case
+        assert not bolt_listeners._answering, case
+        notes = notes_in(slack)
+        if outcome.raised is not None:
+            continue
+        if not notes:
+            assert slack.text() == shown, case
+            assert ts in slack.updated, case
+            continue
+        assert notes == [REPLY_FAILURE_TEXT], (case, slack.text())
+        assert ts not in slack.updated, case
+    assert checked >= len(happy.calls)
