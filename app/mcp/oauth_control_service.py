@@ -111,12 +111,13 @@ def create_token_callback(
                 server_url=server_url,
                 token=token,
             )
-            await on_update(client, user_id)
         except Exception:
-            # If tool fetching fails, clear the session to return to disabled state
+            # A session whose tools cannot be listed returns to disabled.
             clear_user_oauth_session(user_id, server_name)
-            # Re-raise the exception to maintain error logging and debugging capability
             raise
+        # The session holds its tools from here: showing them failing does
+        # not end it.
+        await on_update(client, user_id)
 
     return on_token_callback
 
