@@ -32,7 +32,7 @@ import httpx2
 import litellm
 import litellm.main
 import pytest
-from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, S3PausedRuns
+from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, DisplayNames, S3PausedRuns
 from cobito._stream import _open_streams
 from footfault import Boundary, Case, Failure, cases, raises
 from litellm import CustomStreamWrapper, ModelResponse
@@ -392,7 +392,7 @@ def notes_in(slack: AskingSlack) -> list[str]:
 
 @pytest.mark.parametrize("setting", KEPT, indirect=True)
 def test_asking_posts_a_question_its_press_can_read_or_leaves_a_note(
-    setting: Setting,
+    setting: Setting, monkeypatch: pytest.MonkeyPatch
 ):
     slack, model, s3 = setting.slack, setting.model, setting.s3
 
@@ -402,6 +402,9 @@ def test_asking_posts_a_question_its_press_can_read_or_leaves_a_note(
         desk.deleted.clear()
         s3.objects = {}
         _open_streams.clear()
+        # The names are kept for the life of the process; every run reads
+        # them again, so its calls line up with the first run's.
+        monkeypatch.setattr(bolt_listeners, "_names", DisplayNames())
 
     runs = cases(
         asking(setting),
@@ -443,7 +446,7 @@ def test_asking_posts_a_question_its_press_can_read_or_leaves_a_note(
 
 @pytest.mark.parametrize("setting", KEPT, indirect=True)
 def test_pressing_send_goes_on_once_or_leaves_the_question_to_press_again(
-    setting: Setting,
+    setting: Setting, monkeypatch: pytest.MonkeyPatch
 ):
     slack, model, s3 = setting.slack, setting.model, setting.s3
     # The question pressed here is the one asking posts with nothing failing.
@@ -483,6 +486,7 @@ def test_pressing_send_goes_on_once_or_leaves_the_question_to_press_again(
         desk.deleted.clear()
         s3.objects = dict(kept)
         _open_streams.clear()
+        monkeypatch.setattr(bolt_listeners, "_names", DisplayNames())
 
     runs = cases(
         lambda: on_a_server(setting.servers, press),
