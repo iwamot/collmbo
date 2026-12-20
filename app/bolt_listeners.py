@@ -155,9 +155,15 @@ async def respond_to_new_post(
             parent_mentions=_parent_mentions,
         )
     except Exception:
-        logger.exception("Failed to reply")
-        await report_reply_failure(
-            client, channel_id=channel_id, thread_ts=reply_thread_ts, streamer=None
+        # Only a post that neither mentions the bot nor is in a DM gets
+        # here, so it may well be in a thread among people, where a note
+        # would be noise. In the bot's own thread, a person can mention the
+        # bot to be answered.
+        logger.exception(
+            "Could not tell whether a post is meant for the bot, so it is "
+            "left unanswered (channel: %s, thread: %s)",
+            channel_id,
+            reply_thread_ts,
         )
         return
     if not addressed:
