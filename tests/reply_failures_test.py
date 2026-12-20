@@ -29,9 +29,7 @@ downloaded.
 
 from __future__ import annotations
 
-import asyncio
 import base64
-from collections.abc import Callable
 from typing import Self
 
 import aiohttp
@@ -323,22 +321,15 @@ S3_FAILURES = [
 ]
 
 
-async def inline[T](call: Callable[..., T], /, *args: object, **kwargs: object) -> T:
-    return call(*args, **kwargs)
-
-
 def boundaries(slack: FakeSlack, model: Model, s3: FakeS3) -> list[Boundary]:
-    def boundary(name: str, failures: list[Failure]) -> Boundary:
-        return Boundary(slack, name, answer=getattr(slack, name), failures=failures)
-
     return [
-        boundary("conversations_replies", ANY_SLACK_CALL),
-        boundary("users_info", ANY_SLACK_CALL),
-        boundary("chat_startStream", ANY_SLACK_CALL),
-        boundary("chat_appendStream", [*ANY_SLACK_CALL, FULL]),
-        boundary("chat_stopStream", [*ANY_SLACK_CALL, FULL]),
-        boundary("chat_postMessage", ANY_SLACK_CALL),
-        *(boundary(name, ANY_SLACK_CALL) for name in MARKERS),
+        Boundary(slack, "conversations_replies", failures=ANY_SLACK_CALL),
+        Boundary(slack, "users_info", failures=ANY_SLACK_CALL),
+        Boundary(slack, "chat_startStream", failures=ANY_SLACK_CALL),
+        Boundary(slack, "chat_appendStream", failures=[*ANY_SLACK_CALL, FULL]),
+        Boundary(slack, "chat_stopStream", failures=[*ANY_SLACK_CALL, FULL]),
+        Boundary(slack, "chat_postMessage", failures=ANY_SLACK_CALL),
+        *(Boundary(slack, name, failures=ANY_SLACK_CALL) for name in MARKERS),
         Boundary(
             litellm,
             "acompletion",
@@ -348,7 +339,6 @@ def boundaries(slack: FakeSlack, model: Model, s3: FakeS3) -> list[Boundary]:
         Boundary(
             litellm.main,
             "async_mock_completion_streaming_obj",
-            answer=litellm.main.async_mock_completion_streaming_obj,
             failures=[READ_QUIET, CUT_OFF],
         ),
         Boundary(
@@ -357,8 +347,8 @@ def boundaries(slack: FakeSlack, model: Model, s3: FakeS3) -> list[Boundary]:
             answer=download,
             failures=[*DOWNLOAD_PASSING, *DOWNLOAD_LASTING],
         ),
-        Boundary(s3, "get_object", answer=s3.get_object, failures=S3_FAILURES),
-        Boundary(s3, "put_object", answer=s3.put_object, failures=S3_FAILURES),
+        Boundary(s3, "get_object", failures=S3_FAILURES),
+        Boundary(s3, "put_object", failures=S3_FAILURES),
     ]
 
 
@@ -371,9 +361,6 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
     # its parts.
     monkeypatch.setattr(bolt_listeners, "SLACK_STREAM_BUFFER_SIZE", 1)
     monkeypatch.setattr(bolt_listeners, "FILE_INPUT_MODALITIES", ("image",))
-    # The calls are made in one order every run, so each run fails the call
-    # the run with no failure made at the same position.
-    monkeypatch.setattr(asyncio, "to_thread", inline)
     monkeypatch.setattr(_files, "retry_delay_seconds", lambda _: 0)
     slack = FakeSlack()
     slack.files = files
