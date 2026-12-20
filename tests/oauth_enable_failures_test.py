@@ -10,7 +10,9 @@ Once the server's tools are listed, the person is signed in: a later
 failure, such as updating the Home tab, does not end the session. When
 listing the tools fails, there is no session. An enabling that fails
 leaves nothing waiting for the person to sign in: no "please wait", no
-sign-in link and no code, so the Home tab offers Enable again.
+sign-in link and no code, so the Home tab offers Enable again. Nor does
+one that waited for the person past its time. One that was cancelled
+leaves no session; clearing what it showed is the cancel's part.
 """
 
 from __future__ import annotations
@@ -28,6 +30,9 @@ from app.mcp.config_logic import normalize_mcp_config
 PERSON = "U0AAA0001"
 SERVER = "notes"
 TOOLS = [{"type": "function", "function": {"name": "read_note"}}]
+# Waiting for the person to sign in ends past its time, or is cancelled.
+TIMED_OUT = raises(TimeoutError)
+CANCELLED = raises(agentcore_service.OAuthPollingCancelled)
 
 
 class Identity:
@@ -100,7 +105,11 @@ def test_a_listed_server_stays_enabled_whatever_fails_after():
             answer=lambda **_: "identity-token",
             failures=failing,
         ),
-        Boundary(Identity, "get_token", failures=failing),
+        Boundary(
+            Identity,
+            "get_token",
+            failures=[*failing, TIMED_OUT, CANCELLED],
+        ),
         Boundary(control, "fetch_mcp_oauth_tools", answer=list_tools, failures=failing),
         Boundary(HomeTab, "update", failures=failing),
     ]
@@ -114,6 +123,15 @@ def test_a_listed_server_stays_enabled_whatever_fails_after():
         checked += 1
         names = [call.boundary.name for call in case.calls]
         session = oauth_tools_service.get_user_oauth_session_for_server(PERSON, SERVER)
+        if case.failure in (TIMED_OUT, CANCELLED):
+            assert case.result is None, case
+            assert session == {}, case
+            if case.failure is TIMED_OUT:
+                assert SERVER not in control.get_user_oauth_urls(PERSON), case
+                assert SERVER not in control.get_user_oauth_verification_codes(
+                    PERSON
+                ), case
+            continue
         if case.result is not None:
             assert SERVER not in control.get_user_oauth_urls(PERSON), case
             assert SERVER not in control.get_user_oauth_verification_codes(PERSON), case
