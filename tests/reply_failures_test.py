@@ -40,7 +40,7 @@ import pytest
 from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, DisplayNames, S3FileCache, _files
 from cobito._file_cache import GetObjectResponse
 from cobito._stream import _open_streams
-from footfault import Boundary, Failure, cases, raises, returns
+from footfault import Boundary, Case, Failure, cases, raises, returns
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
@@ -210,6 +210,22 @@ ANY_SLACK_CALL = [
 # A message that is full refuses what would make it longer.
 FULL = raises(lambda: slack_error("msg_too_long"))
 MARKERS = ("reactions_add", "reactions_remove")
+# Slack does the call, and its answer is lost on the way back.
+LOST = raises(TimeoutError, answered=True)
+
+
+def notes_left(case: Case) -> tuple[int, ...]:
+    """How many notes a failed reply may leave: one, or two once two of its
+    closes got no answer, since either may be the one that went through,
+    and the note is posted rather than left out."""
+    answered = (None, ANY_SLACK_CALL[0], FULL)
+    unanswered = [
+        call
+        for call in case.calls
+        if call.boundary.name == "chat_stopStream" and call.failure not in answered
+    ]
+    return (1, 2) if len(unanswered) >= 2 else (1,)
+
 
 # How the model fails to start a reply: it does not answer in time, it is
 # rate-limited, it cannot be reached, it fails, or the conversation is longer
@@ -327,9 +343,9 @@ def boundaries(slack: FakeSlack, model: Model, s3: FakeS3) -> list[Boundary]:
         Boundary(slack, "users_info", failures=ANY_SLACK_CALL),
         Boundary(slack, "chat_startStream", failures=ANY_SLACK_CALL),
         Boundary(slack, "chat_appendStream", failures=[*ANY_SLACK_CALL, FULL]),
-        Boundary(slack, "chat_stopStream", failures=[*ANY_SLACK_CALL, FULL]),
-        Boundary(slack, "chat_postMessage", failures=ANY_SLACK_CALL),
-        *(Boundary(slack, name, failures=ANY_SLACK_CALL) for name in MARKERS),
+        Boundary(slack, "chat_stopStream", failures=[*ANY_SLACK_CALL, FULL, LOST]),
+        Boundary(slack, "chat_postMessage", failures=[*ANY_SLACK_CALL, LOST]),
+        *(Boundary(slack, name, failures=[*ANY_SLACK_CALL, LOST]) for name in MARKERS),
         Boundary(
             litellm,
             "acompletion",
@@ -450,12 +466,16 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
             # Only a note that could not be posted fails the reply itself.
             assert case.then_call is not None, case
             assert case.then_call.boundary.name == "chat_postMessage", case
-            assert not notes, (case, text)
-            assert whole.startswith(text), (case, text)
+            # A note whose answer was lost is in the thread all the same.
+            assert len(notes) == (case.then_failure is LOST), (case, text)
+            arrived = text
+            for note in notes:
+                arrived = arrived.replace(f"\n\n{note}", "").replace(note, "")
+            assert whole.startswith(arrived), (case, text)
         elif quiet or notes:
             expected = TIMEOUT_TEXT if quiet else REPLY_FAILURE_TEXT
             assert notes == [expected], (case, text)
-            assert text.count(expected) == 1, (case, text)
+            assert text.count(expected) in notes_left(case), (case, text)
             arrived = text.replace(f"\n\n{expected}", "").replace(expected, "")
             assert whole.startswith(arrived), (case, text)
             # One other failure of the model is sent again, and something
