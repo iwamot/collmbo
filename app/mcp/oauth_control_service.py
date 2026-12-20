@@ -168,44 +168,51 @@ async def enable_user_oauth_session(
     server_name = server["name"]
 
     set_user_oauth_url_as_processing(user_id, server_name)
-    await on_update(client, user_id)
+    try:
+        await on_update(client, user_id)
 
-    on_auth_url_callback = create_auth_url_callback(
-        client=client,
-        user_id=user_id,
-        server_name=server_name,
-        on_update=on_update,
-    )
-    on_token_callback = create_token_callback(
-        client=client,
-        user_id=user_id,
-        server_name=server_name,
-        server_url=server["url"],
-        on_update=on_update,
-    )
-    on_timeout_callback = create_timeout_callback(
-        client=client,
-        user_id=user_id,
-        server_name=server_name,
-        on_update=on_update,
-    )
+        on_auth_url_callback = create_auth_url_callback(
+            client=client,
+            user_id=user_id,
+            server_name=server_name,
+            on_update=on_update,
+        )
+        on_token_callback = create_token_callback(
+            client=client,
+            user_id=user_id,
+            server_name=server_name,
+            server_url=server["url"],
+            on_update=on_update,
+        )
+        on_timeout_callback = create_timeout_callback(
+            client=client,
+            user_id=user_id,
+            server_name=server_name,
+            on_update=on_update,
+        )
 
-    provider_name = server.get("agentcore_provider")
-    if not provider_name:
-        raise ValueError(f"Invalid AgentCore provider for server: {server_name}")
+        provider_name = server.get("agentcore_provider")
+        if not provider_name:
+            raise ValueError(f"Invalid AgentCore provider for server: {server_name}")
 
-    await initiate_oauth_flow_with_callback(
-        region=get_agentcore_region(),
-        workload_name=get_workload_name(),
-        user_id=user_id,
-        server_name=server_name,
-        provider_name=provider_name,
-        scopes=server.get("scopes", []),
-        callback_url=get_oauth_callback_url(),
-        on_auth_url_callback=on_auth_url_callback,
-        on_token_callback=on_token_callback,
-        on_timeout_callback=on_timeout_callback,
-    )
+        await initiate_oauth_flow_with_callback(
+            region=get_agentcore_region(),
+            workload_name=get_workload_name(),
+            user_id=user_id,
+            server_name=server_name,
+            provider_name=provider_name,
+            scopes=server.get("scopes", []),
+            callback_url=get_oauth_callback_url(),
+            on_auth_url_callback=on_auth_url_callback,
+            on_token_callback=on_token_callback,
+            on_timeout_callback=on_timeout_callback,
+        )
+    except Exception:
+        # Nothing waits for the person to sign in any more: the Home tab
+        # offers Enable again, with the error.
+        clear_user_oauth_url(user_id, server_name)
+        clear_user_oauth_oauth_verification_code(user_id, server_name)
+        raise
 
 
 async def disable_user_oauth_session(
