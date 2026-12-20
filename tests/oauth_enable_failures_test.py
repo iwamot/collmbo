@@ -8,7 +8,9 @@ every position.
 
 Once the server's tools are listed, the person is signed in: a later
 failure, such as updating the Home tab, does not end the session. When
-listing the tools fails, there is no session.
+listing the tools fails, there is no session. An enabling that fails
+leaves nothing waiting for the person to sign in: no "please wait", no
+sign-in link and no code, so the Home tab offers Enable again.
 """
 
 from __future__ import annotations
@@ -112,6 +114,9 @@ def test_a_listed_server_stays_enabled_whatever_fails_after():
         checked += 1
         names = [call.boundary.name for call in case.calls]
         session = oauth_tools_service.get_user_oauth_session_for_server(PERSON, SERVER)
+        if case.result is not None:
+            assert SERVER not in control.get_user_oauth_urls(PERSON), case
+            assert SERVER not in control.get_user_oauth_verification_codes(PERSON), case
         if "fetch_mcp_oauth_tools" not in names:
             continue
         listed = case.failed_call is None or (
