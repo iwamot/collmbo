@@ -24,7 +24,7 @@ dependencies = [
 # excluded from the container by `uv sync --no-dev`.
 [dependency-groups]
 dev = [
-    "footfault==0.7.1",
+    "footfault==0.8.0",
     "pip-licenses==6.0.2",
     "pytest==9.2.0",
     "pytest-cov==7.1.0",
