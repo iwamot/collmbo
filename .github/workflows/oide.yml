@@ -16,7 +16,7 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-${{ github.job }}-${{ github.ref }}
       cancel-in-progress: false
-    uses: iwamot/workflows/.github/workflows/oide.yml@4b90de580feb8572d7c58f6a4c5401450bf3e7b7 # v8.25.0
+    uses: iwamot/workflows/.github/workflows/oide.yml@dcd8f2960110c81d3d646e4fa3da32c9e93830fa # v8.25.1
     with:
       SOURCES: |
         # renovate: datasource=github-tags depName=iwamot/repo-template
