@@ -13,4 +13,4 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-${{ github.job }}-${{ github.event.pull_request.number }}
       cancel-in-progress: true
-    uses: iwamot/workflows/.github/workflows/dependency-review.yml@4b90de580feb8572d7c58f6a4c5401450bf3e7b7 # v8.25.0
+    uses: iwamot/workflows/.github/workflows/dependency-review.yml@dcd8f2960110c81d3d646e4fa3da32c9e93830fa # v8.25.1
