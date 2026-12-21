@@ -2,16 +2,14 @@
 
 `run_vector_store_search` searches each configured store through LiteLLM,
 here answered by a fake that gives each store a text of its own. Each run
-fails exactly one of the searches, in every way it can fail.
+fails one or both of the searches, in every way they can fail.
 
 The search never fails the tool call. The stores that answer give all
-their texts, the one that failed gives none, and when no store could be
+their texts, those that failed give none, and when no store could be
 searched the model is told so rather than that nothing was found.
 """
 
 from __future__ import annotations
-
-import asyncio
 
 import litellm
 import litellm.vector_stores
@@ -44,9 +42,11 @@ FAILURES = [
 ]
 
 
-@pytest.mark.parametrize("stores", [["vs_aaa"], ["vs_aaa", "vs_bbb"]])
-def test_one_failed_search_leaves_the_other_stores_texts_or_says_it_failed(
-    stores: list[str], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("stores", "runs_failing"), [(["vs_aaa"], 3), (["vs_aaa", "vs_bbb"], 15)]
+)
+def test_failed_searches_leave_the_other_stores_texts_or_say_so(
+    stores: list[str], runs_failing: int, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setattr(vector_store_service, "VECTOR_STORE_IDS", ",".join(stores))
     monkeypatch.setattr(vector_store_service, "VECTOR_STORE_PROVIDER", PROVIDER)
@@ -55,7 +55,9 @@ def test_one_failed_search_leaves_the_other_stores_texts_or_says_it_failed(
     )
 
     runs = cases(
-        lambda: asyncio.run(run_vector_store_search("opening hours")), [boundary]
+        lambda: run_vector_store_search("opening hours"),
+        [boundary],
+        second_failures="all",
     )
     happy = next(runs)
     assert all(f"what {store} holds" in str(happy.result) for store in stores)
@@ -63,13 +65,13 @@ def test_one_failed_search_leaves_the_other_stores_texts_or_says_it_failed(
     checked = 0
     for case in runs:
         checked += 1
-        assert case.failed_call is not None
-        failed = case.failed_call.kwargs["vector_store_id"]
-        answered = [store for store in stores if store != failed]
+        failed = [str(call.kwargs["vector_store_id"]) for call in case.failed_calls]
+        assert failed, case
         content = str(case.result)
-        if not answered:
+        if set(failed) == set(stores):
             assert content == SEARCH_FAILED_MESSAGE, case
-        for store in answered:
-            assert f"what {store} holds" in content, case
-        assert f"what {failed} holds" not in content, case
-    assert checked == len(stores) * len(FAILURES)
+            continue
+        for store in stores:
+            assert (f"what {store} holds" in content) == (store not in failed), case
+    # Each search alone, in each way, and with two stores both in each pair.
+    assert checked == runs_failing
