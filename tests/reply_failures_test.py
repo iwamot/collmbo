@@ -443,11 +443,7 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
     for case in runs:
         checked += 1
         text = slack.text()
-        failed = [
-            (call.boundary.name, call.failure)
-            for call in case.calls
-            if call.failure is not None
-        ]
+        failed = [(call.boundary.name, call.failure) for call in case.failed_calls]
         assert failed, case
         names = [name for name, _ in failed]
         # A message whose closing Slack refused twice has nothing left to
@@ -457,7 +453,6 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
         assert not _open_streams, case
         if "reactions_remove" not in names:
             assert not slack.reacted, case
-        assert isinstance(case.result, tuple), case
         open_streams, raised = case.result
         assert open_streams == 0, case
         notes = [note for note in NOTES if note in text]
