@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Awaitable, Callable
 from typing import NamedTuple
 
 import httpx2
@@ -110,7 +111,9 @@ def signed_in(monkeypatch: pytest.MonkeyPatch) -> list[Starlette]:
     return servers
 
 
-async def on_a_server[T](servers: list[Starlette], run) -> T:
+async def on_a_server[T](
+    servers: list[Starlette], run: Callable[[], Awaitable[T]]
+) -> T:
     """Run with a server of its own: a server's sessions run only once."""
     servers.append(serve())
     async with servers[-1].router.lifespan_context(servers[-1]):
@@ -169,7 +172,6 @@ def test_only_a_refused_token_ends_the_session(signed_in: list[Starlette]):
         second_failures=True,
     )
     happy = next(runs)
-    assert isinstance(happy.result, Outcome)
     assert [m["content"] for m in happy.result.messages] == ["09:30"]
     assert happy.result.session == signed_in_session
     assert happy.result.raised is None
@@ -177,7 +179,6 @@ def test_only_a_refused_token_ends_the_session(signed_in: list[Starlette]):
     ended = 0
     for case in runs:
         outcome = case.result
-        assert isinstance(outcome, Outcome), case
         if isinstance(outcome.raised, UserFacingError):
             # Refused while opening, after a fallback that was refused too
             # when the first request was.

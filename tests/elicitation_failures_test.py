@@ -24,7 +24,7 @@ on, and ends whole or with a failure note.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from typing import NamedTuple
 
 import aiohttp
@@ -324,7 +324,7 @@ async def on_a_server[T](
         return await run()
 
 
-def asking(setting: Setting) -> Callable[[], Awaitable[Outcome]]:
+def asking(setting: Setting) -> Callable[[], Coroutine[object, object, Outcome]]:
     slack, model = setting.slack, setting.model
 
     async def read_replies() -> list[dict]:
@@ -358,9 +358,8 @@ def asking(setting: Setting) -> Callable[[], Awaitable[Outcome]]:
     return lambda: on_a_server(setting.servers, ask)
 
 
-def check_left_nothing_open(case: Case, slack: AskingSlack) -> Outcome:
+def check_left_nothing_open(case: Case[Outcome], slack: AskingSlack) -> Outcome:
     names = [name for name, _ in failed(case)]
-    assert isinstance(case.result, Outcome), case
     assert case.result.open_streams == 0, case
     # A message whose closing Slack refused twice has nothing left to close
     # it.

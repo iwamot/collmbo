@@ -152,7 +152,6 @@ def test_one_failed_request_leaves_no_tools_or_one_answer_or_a_raise(
     ]
     runs = cases(lambda: asyncio.run(load_and_call()), boundaries, before=before)
     happy = next(runs)
-    assert isinstance(happy.result, Outcome)
     names, messages, raised = happy.result
     assert raised is None
     assert len(names) == 1
@@ -174,7 +173,6 @@ def test_one_failed_request_leaves_no_tools_or_one_answer_or_a_raise(
     for case in runs:
         checked += 1
         assert case.failed_at is not None
-        assert isinstance(case.result, Outcome), case
         names, messages, raised = case.result
         if case.failed_at < second_session and not names:
             # The listing failed: the server gives no tools for now.

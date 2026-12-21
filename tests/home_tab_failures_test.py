@@ -97,7 +97,7 @@ def test_opening_home_shows_the_servers_or_an_error(monkeypatch: pytest.MonkeyPa
     checked = 0
     for case in runs:
         checked += 1
-        failed = [call.boundary.name for call in case.calls if call.failure]
+        failed = [call.boundary.name for call in case.failed_calls]
         publishes = failed.count("views_publish")
         view = slack.view
         if publishes == 2:
