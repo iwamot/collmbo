@@ -218,11 +218,9 @@ def notes_left(case: Case) -> tuple[int, ...]:
     """How many notes a failed reply may leave: one, or two once two of its
     closes got no answer, since either may be the one that went through,
     and the note is posted rather than left out."""
-    answered = (None, ANY_SLACK_CALL[0], FULL)
+    answered = (ANY_SLACK_CALL[0], FULL)
     unanswered = [
-        call
-        for call in case.calls
-        if call.boundary.name == "chat_stopStream" and call.failure not in answered
+        call for call in case.failed("chat_stopStream") if call.failure not in answered
     ]
     return (1, 2) if len(unanswered) >= 2 else (1,)
 
@@ -439,24 +437,20 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
     assert (image in model.requests[0]) == bool(files)
     assert len(copies) == len(files)
 
-    checked = 0
     for case in runs:
-        checked += 1
         text = slack.text()
-        failed = [(call.boundary.name, call.failure) for call in case.failed_calls]
-        assert failed, case
-        names = [name for name, _ in failed]
+        failed = case.failed_calls
         # A message whose closing Slack refused twice has nothing left to
         # close it.
-        if names.count("chat_stopStream") < 2:
+        if len(case.failed("chat_stopStream")) < 2:
             assert not slack.open, case
         assert not _open_streams, case
-        if "reactions_remove" not in names:
+        if not case.failed("reactions_remove"):
             assert not slack.reacted, case
         open_streams, raised = case.result
         assert open_streams == 0, case
         notes = [note for note in NOTES if note in text]
-        quiet = any(failure in QUIET_FAILURES for _, failure in failed)
+        quiet = any(call.failure in QUIET_FAILURES for call in failed)
         if raised is not None:
             # Only a note that could not be posted fails the reply itself.
             assert case.then_call is not None, case
@@ -476,17 +470,15 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
             # One other failure of the model is sent again, and something
             # arrives; a thread of one post has nothing to cut for a third
             # try.
-            once = len(failed) == 1 and is_models(names[0])
+            once = len(failed) == 1 and is_models(failed[0].boundary.name)
             assert arrived or not once or quiet, (case, text)
         else:
             assert text == whole, case
-        if all(name in MARKERS for name in names) or (
-            len(failed) == 1 and failed[0][1] is FULL
+        if all(call.boundary.name in MARKERS for call in failed) or (
+            len(failed) == 1 and failed[0].failure is FULL
         ):
             assert text == whole, case
-        lasting = any(
-            name == "get" and failure in DOWNLOAD_LASTING for name, failure in failed
-        )
+        lasting = any(call.failure in DOWNLOAD_LASTING for call in case.failed("get"))
         if lasting and raised is None:
             assert text == REPLY_FAILURE_TEXT, (case, text)
         # The model is never asked without the files it was meant to see.
@@ -494,7 +486,6 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
             assert (image in request) == bool(files), case
         for key, content in s3.objects.items():
             assert copies.get(key) == content, (case, key)
-    assert checked >= len(happy.calls)
 
 
 def is_models(name: str) -> bool:

@@ -25,7 +25,7 @@ from typing import NamedTuple
 
 import httpx2
 import pytest
-from footfault import Boundary, Case, Failure, cases, raises, returns
+from footfault import Boundary, cases, raises, returns
 from litellm.types.utils import ChatCompletionMessageToolCall, Function
 from mcp.server.mcpserver import MCPServer
 from starlette.applications import Starlette
@@ -74,10 +74,6 @@ class Outcome(NamedTuple):
     messages: list[dict]
     session: dict
     raised: UserFacingError | MCPConnectionError | None
-
-
-def failures(case: Case) -> list[Failure]:
-    return [call.failure for call in case.calls if call.failure is not None]
 
 
 @pytest.fixture
@@ -183,7 +179,7 @@ def test_only_a_refused_token_ends_the_session(signed_in: list[Starlette]):
             # Refused while opening, after a fallback that was refused too
             # when the first request was.
             assert outcome.session == {}, case
-            assert all(failure is REFUSED for failure in failures(case)), case
+            assert all(call.failure is REFUSED for call in case.failed_calls), case
             ended += 1
             continue
         assert outcome.session == signed_in_session, case

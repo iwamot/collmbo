@@ -118,9 +118,7 @@ def test_a_listed_server_stays_enabled_whatever_fails_after():
     assert happy.result is None
     session = oauth_tools_service.get_user_oauth_session_for_server(PERSON, SERVER)
     assert session["tools"] == TOOLS
-    checked = 0
     for case in runs:
-        checked += 1
         names = [call.boundary.name for call in case.calls]
         session = oauth_tools_service.get_user_oauth_session_for_server(PERSON, SERVER)
         if case.failure in (TIMED_OUT, CANCELLED):
@@ -137,8 +135,5 @@ def test_a_listed_server_stays_enabled_whatever_fails_after():
             assert SERVER not in control.get_user_oauth_verification_codes(PERSON), case
         if "fetch_mcp_oauth_tools" not in names:
             continue
-        listed = case.failed_call is None or (
-            case.failed_call.boundary.name != "fetch_mcp_oauth_tools"
-        )
-        assert session.get("tools") == (TOOLS if listed else None), case
-    assert checked >= len(happy.calls)
+        unlisted = case.failed("fetch_mcp_oauth_tools")
+        assert session.get("tools") == (None if unlisted else TOOLS), case

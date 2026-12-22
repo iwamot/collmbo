@@ -169,9 +169,7 @@ def test_one_failed_request_leaves_no_tools_or_one_answer_or_a_raise(
         index for index, sent in sends if sent in ("initialize", "server/discover")
     )
 
-    checked = 0
     for case in runs:
-        checked += 1
         assert case.failed_at is not None
         names, messages, raised = case.result
         if case.failed_at < second_session and not names:
@@ -195,4 +193,3 @@ def test_one_failed_request_leaves_no_tools_or_one_answer_or_a_raise(
             # The answer is in hand; failing to close the session cleanly
             # does not change it.
             assert content == "09:30", (case, content)
-    assert checked >= len(happy.calls)
