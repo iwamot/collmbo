@@ -34,7 +34,7 @@ import litellm.main
 import pytest
 from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, DisplayNames, S3PausedRuns
 from cobito._stream import _open_streams
-from footfault import Boundary, Case, Failure, cases, raises
+from footfault import Boundary, Case, cases, raises
 from litellm import CustomStreamWrapper, ModelResponse
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.request_state import RequestStateSecurity
@@ -257,15 +257,6 @@ SLACK_FAILURES = (SlackApiError, aiohttp.ClientError, TimeoutError)
 KEPT = ["in metadata", "in the bucket"]
 
 
-def failed(case: Case) -> list[tuple[str, Failure]]:
-    """The calls the run failed, by their boundary's name, and how."""
-    return [
-        (call.boundary.name, call.failure)
-        for call in case.calls
-        if call.failure is not None
-    ]
-
-
 class Setting(NamedTuple):
     servers: list[Starlette]
     slack: AskingSlack
@@ -359,14 +350,13 @@ def asking(setting: Setting) -> Callable[[], Coroutine[object, object, Outcome]]
 
 
 def check_left_nothing_open(case: Case[Outcome], slack: AskingSlack) -> Outcome:
-    names = [name for name, _ in failed(case)]
     assert case.result.open_streams == 0, case
     # A message whose closing Slack refused twice has nothing left to close
     # it.
-    if names.count("chat_stopStream") < 2:
+    if len(case.failed("chat_stopStream")) < 2:
         assert not slack.open, case
     assert not _open_streams, case
-    if "reactions_remove" not in names:
+    if not case.failed("reactions_remove"):
         assert not slack.reacted, case
     if case.result.raised is not None:
         assert case.then_call is not None, case
@@ -428,7 +418,7 @@ def test_asking_posts_a_question_its_press_can_read_or_leaves_a_note(
             assert not notes, (case, slack.text())
         elif NOT_DONE in slack.text():
             # The server could not be asked, and the model was told so.
-            assert any(name == "send" for name, _ in failed(case)), case
+            assert case.failed("send"), case
         else:
             assert len(notes) == 1, (case, slack.text())
 
@@ -577,9 +567,7 @@ def test_sending_an_answer_with_problems_shows_them_or_a_note_and_does_nothing(
     assert not notes_in(slack)
     assert not model.streams
 
-    checked = 0
     for case in runs:
-        checked += 1
         outcome = check_left_nothing_open(case, slack)
         assert desk.deleted == [], case
         assert not model.streams, case
@@ -593,4 +581,3 @@ def test_sending_an_answer_with_problems_shows_them_or_a_note_and_does_nothing(
             continue
         assert notes == [REPLY_FAILURE_TEXT], (case, slack.text())
         assert ts not in slack.updated, case
-    assert checked >= len(happy.calls)

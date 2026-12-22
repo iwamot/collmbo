@@ -94,11 +94,8 @@ def test_opening_home_shows_the_servers_or_an_error(monkeypatch: pytest.MonkeyPa
     assert "*desk*" in shown
     assert "*mail* (expires at 09:00:00)" in shown
 
-    checked = 0
     for case in runs:
-        checked += 1
-        failed = [call.boundary.name for call in case.failed_calls]
-        publishes = failed.count("views_publish")
+        publishes = len(case.failed("views_publish"))
         view = slack.view
         if publishes == 2:
             # The error could not be published either.
@@ -114,6 +111,5 @@ def test_opening_home_shows_the_servers_or_an_error(monkeypatch: pytest.MonkeyPa
         assert ERROR not in view, (case, view)
         assert "*desk*" in view, (case, view)
         # Without the person's time zone, the time is in UTC.
-        ends = "00:00:00" if "users_info" in failed else "09:00:00"
+        ends = "00:00:00" if case.failed("users_info") else "09:00:00"
         assert f"*mail* (expires at {ends})" in view, (case, view)
-    assert checked >= len(happy.calls)

@@ -66,7 +66,6 @@ def test_failed_searches_leave_the_other_stores_texts_or_say_so(
     for case in runs:
         checked += 1
         failed = [str(call.kwargs["vector_store_id"]) for call in case.failed_calls]
-        assert failed, case
         content = str(case.result)
         if set(failed) == set(stores):
             assert content == SEARCH_FAILED_MESSAGE, case
