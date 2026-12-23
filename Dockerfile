@@ -1,4 +1,4 @@
-FROM dhi.io/python:3.14.11-debian13-dev@sha256:a01cac474f8cdba56e133a214029c56f764311d920bf8b8770b8d550e1010c8a AS builder
+FROM dhi.io/python:3.14.11-debian13-dev@sha256:5056e9369c13fb67d83fefdf45d80669b165dbe18648aa6e5ce05e8b4560a07d AS builder
 WORKDIR /build/
 COPY --from=dhi.io/uv:0.14.0-debian13-dev@sha256:885c342aab1551a05ea16e734783ae429bca0ccb8febe95017c2aef15aa292b8 /uv /usr/local/bin/uv
 COPY pyproject.toml uv.lock /build/
