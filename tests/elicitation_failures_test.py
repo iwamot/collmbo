@@ -366,11 +366,7 @@ def check_left_nothing_open(case: Case[Outcome], slack: AskingSlack) -> Outcome:
 
 def asked_as(case: Case[Outcome]) -> set[object]:
     """Who the model was told it is answering."""
-    return {
-        call.kwargs.get("user")
-        for call in case.calls
-        if call.boundary.name == "acompletion"
-    }
+    return {call.kwargs.get("user") for call in case.calls_to("acompletion")}
 
 
 def notes_in(slack: AskingSlack) -> list[str]:
