@@ -78,6 +78,8 @@ URL = "http://127.0.0.1:8000/mcp"
 BUCKET = "paused"
 REPLY = "Deleted it."
 NOT_DONE = "Could not delete it."
+# Someone else in the channel, who may answer for the person too.
+COLLEAGUE = "U0AAA0002"
 NOTES = (REPLY_FAILURE_TEXT, TIMEOUT_TEXT)
 # Every server built here seals the state it asks with under the same key,
 # as one server would across its restarts.
@@ -362,6 +364,15 @@ def check_left_nothing_open(case: Case[Outcome], slack: AskingSlack) -> Outcome:
     return case.result
 
 
+def asked_as(case: Case[Outcome]) -> set[object]:
+    """Who the model was told it is answering."""
+    return {
+        call.kwargs.get("user")
+        for call in case.calls
+        if call.boundary.name == "acompletion"
+    }
+
+
 def notes_in(slack: AskingSlack) -> list[str]:
     text = slack.text()
     return [note for note in NOTES if note in text]
@@ -431,7 +442,7 @@ def test_pressing_send_goes_on_once_or_leaves_the_question_to_press_again(
     body = {
         "container": {"channel_id": CHANNEL, "message_ts": ts},
         "message": {"thread_ts": POST},
-        "user": {"id": PERSON},
+        "user": {"id": COLLEAGUE},
         "actions": [{"action_id": "collmbo_elicitation_accept"}],
         "state": {"values": {}},
     }
@@ -456,12 +467,16 @@ def test_pressing_send_goes_on_once_or_leaves_the_question_to_press_again(
     happy = next(runs)
     assert happy.result == Outcome(0, None)
     assert desk.deleted == [model.file]
-    assert ts in slack.updated
+    # The question says who answered it, and the reply goes on as the one who
+    # asked.
+    assert COLLEAGUE in str(slack.updated[ts]["blocks"])
+    assert asked_as(happy) == {PERSON}
     assert REPLY in slack.text()
     assert not notes_in(slack)
 
     for case in runs:
         outcome = check_left_nothing_open(case, slack)
+        assert asked_as(case) <= {PERSON}, case
         # The file is deleted once at most, whatever fails.
         assert len(desk.deleted) <= 1, case
         assert not bolt_listeners._answering, case
