@@ -30,6 +30,7 @@ downloaded.
 from __future__ import annotations
 
 import base64
+from collections.abc import Callable
 from typing import Self
 
 import aiohttp
@@ -40,7 +41,7 @@ import pytest
 from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, DisplayNames, S3FileCache, _files
 from cobito._file_cache import GetObjectResponse
 from cobito._stream import _open_streams
-from footfault import Boundary, Case, Failure, cases, raises, returns
+from footfault import Boundary, Case, Failure, cases, raises, restores, returns
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
@@ -100,11 +101,6 @@ class FakeSlack(AsyncWebClient):
         self.open: set[str] = set()
         self.reacted = False
         self.files: list[dict[str, object]] = []
-
-    def reset(self) -> None:
-        self.messages.clear()
-        self.open.clear()
-        self.reacted = False
 
     def text(self) -> str:
         """What the bot's messages in the thread say, oldest first."""
@@ -366,6 +362,23 @@ def boundaries(slack: FakeSlack, model: Model, s3: FakeS3) -> list[Boundary]:
     ]
 
 
+def starts_over(
+    monkeypatch: pytest.MonkeyPatch, fake: object, *more: object
+) -> Callable[[], None]:
+    """Make a `before` that leaves the fakes as they are now, and Collmbo as if
+    it had just started."""
+    put_back = restores(fake, *more)
+
+    def before() -> None:
+        put_back()
+        _open_streams.clear()
+        # The names are kept for the life of the process; every run reads
+        # them again, so its calls line up with the first run's.
+        monkeypatch.setattr(bolt_listeners, "_names", DisplayNames())
+
+    return before
+
+
 @pytest.mark.parametrize("files", [[], [IMAGE_FILE]], ids=["no file", "an image"])
 @pytest.mark.parametrize("reply", ["It is half past nine.", "Hi."])
 def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
@@ -415,18 +428,11 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
         # was left open.
         return model.open_streams(), raised
 
-    def before() -> None:
-        slack.reset()
-        model.streams.clear()
-        model.requests.clear()
-        s3.objects = {}
-        _open_streams.clear()
-        # The names are kept for the life of the process; every run reads
-        # them again, so its calls line up with the first run's.
-        monkeypatch.setattr(bolt_listeners, "_names", DisplayNames())
-
     runs = cases(
-        answer, boundaries(slack, model, s3), before=before, second_failures=True
+        answer,
+        boundaries(slack, model, s3),
+        before=starts_over(monkeypatch, slack, model, s3),
+        second_failures=True,
     )
     happy = next(runs)
     whole = slack.text()

@@ -32,7 +32,7 @@ import httpx2
 import litellm
 import litellm.main
 import pytest
-from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, DisplayNames, S3PausedRuns
+from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, S3PausedRuns
 from cobito._stream import _open_streams
 from footfault import Boundary, Case, cases, raises
 from litellm import CustomStreamWrapper, ModelResponse
@@ -70,6 +70,7 @@ from tests.reply_failures_test import (
     FakeS3,
     FakeSlack,
     response,
+    starts_over,
 )
 
 # A server's own address, which its guard against DNS rebinding accepts.
@@ -136,11 +137,6 @@ class AskingSlack(FakeSlack):
         self.posted: dict[str, dict[str, object]] = {}
         self.updated: dict[str, dict[str, object]] = {}
         self.question: dict[str, object] | None = None
-
-    def reset(self) -> None:
-        super().reset()
-        self.posted.clear()
-        self.updated.clear()
 
     async def conversations_replies(self, **kwargs: object) -> AsyncSlackResponse:
         if self.question is not None and kwargs.get("ts") == self.question["ts"]:
@@ -274,6 +270,8 @@ def setting(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(config_service, "mcp_config", normalize_mcp_config(config))
     monkeypatch.setattr(shared_tools_service, "_loaded", {})
     monkeypatch.setattr(client_service, "_LISTINGS", type(client_service._LISTINGS)())
+    # The desk is one for every test.
+    desk.deleted.clear()
     s3 = FakeS3()
     monkeypatch.setattr(paused_run_service, "PAUSED_RUN_BUCKET", BUCKET)
     monkeypatch.setattr(
@@ -375,20 +373,10 @@ def test_asking_posts_a_question_its_press_can_read_or_leaves_a_note(
 ):
     slack, model, s3 = setting.slack, setting.model, setting.s3
 
-    def before() -> None:
-        slack.reset()
-        model.streams.clear()
-        desk.deleted.clear()
-        s3.objects = {}
-        _open_streams.clear()
-        # The names are kept for the life of the process; every run reads
-        # them again, so its calls line up with the first run's.
-        monkeypatch.setattr(bolt_listeners, "_names", DisplayNames())
-
     runs = cases(
         asking(setting),
         boundaries(slack, model, s3),
-        before=before,
+        before=starts_over(monkeypatch, slack, model, desk, s3),
         second_failures=True,
     )
     happy = next(runs)
@@ -430,6 +418,7 @@ def test_pressing_send_goes_on_once_or_leaves_the_question_to_press_again(
     slack, model, s3 = setting.slack, setting.model, setting.s3
     # The question pressed here is the one asking posts with nothing failing.
     assert asyncio.run(asking(setting)()) == Outcome(0, None)
+    model.streams.clear()
     [ts] = slack.asked()
     sent = slack.posted[ts]
     slack.question = {
@@ -439,7 +428,6 @@ def test_pressing_send_goes_on_once_or_leaves_the_question_to_press_again(
         "blocks": sent["blocks"],
         "metadata": sent["metadata"],
     }
-    kept = dict(s3.objects)
     body = {
         "container": {"channel_id": CHANNEL, "message_ts": ts},
         "message": {"thread_ts": POST},
@@ -459,18 +447,10 @@ def test_pressing_send_goes_on_once_or_leaves_the_question_to_press_again(
             raised = error
         return Outcome(model.open_streams(), raised)
 
-    def before() -> None:
-        slack.reset()
-        model.streams.clear()
-        desk.deleted.clear()
-        s3.objects = dict(kept)
-        _open_streams.clear()
-        monkeypatch.setattr(bolt_listeners, "_names", DisplayNames())
-
     runs = cases(
         lambda: on_a_server(setting.servers, press),
         boundaries(slack, model, s3),
-        before=before,
+        before=starts_over(monkeypatch, slack, model, desk, s3),
         second_failures=True,
     )
     happy = next(runs)
@@ -513,6 +493,7 @@ def test_sending_an_answer_with_problems_shows_them_or_a_note_and_does_nothing(
     says so in the thread instead, and the question is left as it was."""
     slack, model, s3 = setting.slack, setting.model, setting.s3
     assert asyncio.run(asking(setting)()) == Outcome(0, None)
+    model.streams.clear()
     [ts] = slack.asked()
     sent = slack.posted[ts]
     slack.question = {
@@ -522,7 +503,6 @@ def test_sending_an_answer_with_problems_shows_them_or_a_note_and_does_nothing(
         "blocks": sent["blocks"],
         "metadata": sent["metadata"],
     }
-    kept = dict(s3.objects)
     times = {FIELD_ACTION_ID: {"type": "plain_text_input", "value": "x"}}
     body = {
         "container": {"channel_id": CHANNEL, "message_ts": ts},
@@ -543,18 +523,10 @@ def test_sending_an_answer_with_problems_shows_them_or_a_note_and_does_nothing(
             raised = error
         return Outcome(model.open_streams(), raised)
 
-    def before() -> None:
-        slack.reset()
-        model.streams.clear()
-        desk.deleted.clear()
-        s3.objects = dict(kept)
-        _open_streams.clear()
-        monkeypatch.setattr(bolt_listeners, "_names", DisplayNames())
-
     runs = cases(
         lambda: on_a_server(setting.servers, press),
         boundaries(slack, model, s3),
-        before=before,
+        before=starts_over(monkeypatch, slack, model, desk, s3),
         second_failures=True,
     )
     happy = next(runs)
