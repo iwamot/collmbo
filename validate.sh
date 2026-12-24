@@ -18,9 +18,9 @@ ruff check --fix
 ruff format
 ty check --error-on-warning
 if [[ -n "$CI" ]]; then
-  uv run pytest --cov --cov-report=term --cov-report=xml
+  uv run pytest -n auto --cov --cov-report=term --cov-report=xml
 else
-  uv run pytest --cov --cov-report=term
+  uv run pytest -n auto --cov --cov-report=term
 fi
 
 # Shared lint tasks
