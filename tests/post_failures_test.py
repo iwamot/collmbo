@@ -23,7 +23,7 @@ from collections.abc import Mapping
 
 import pytest
 from cobito import ParentMentions
-from footfault import Boundary, cases
+from footfault import Boundary, cases, restores
 from slack_bolt.context.async_context import AsyncBoltContext
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
@@ -88,9 +88,10 @@ def test_a_post_the_bot_cannot_tell_is_for_it_leaves_nothing(
             }
             await respond_to_new_post(context=context, payload=payload, client=slack)
 
+    put_back = restores(slack, answered)
+
     def before() -> None:
-        slack.reset()
-        answered.clear()
+        put_back()
         monkeypatch.setattr(bolt_listeners, "_parent_mentions", ParentMentions())
 
     boundaries = [

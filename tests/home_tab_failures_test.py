@@ -16,7 +16,7 @@ import asyncio
 
 import aiohttp
 import pytest
-from footfault import Boundary, cases
+from footfault import Boundary, cases, restores
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
@@ -75,16 +75,13 @@ def test_opening_home_shows_the_servers_or_an_error(monkeypatch: pytest.MonkeyPa
             return error
         return None
 
-    def before() -> None:
-        slack.view = None
-
     runs = cases(
         lambda: asyncio.run(open_home()),
         [
             Boundary(slack, "users_info", failures=ANY_SLACK_CALL),
             Boundary(slack, "views_publish", failures=[*ANY_SLACK_CALL, LOST]),
         ],
-        before=before,
+        before=restores(slack),
         second_failures=True,
     )
     happy = next(runs)
