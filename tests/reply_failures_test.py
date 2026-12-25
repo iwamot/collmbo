@@ -41,7 +41,17 @@ import pytest
 from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, DisplayNames, S3FileCache, _files
 from cobito._file_cache import GetObjectResponse
 from cobito._stream import _open_streams
-from footfault import Boundary, Case, Failure, cases, raises, restores, returns
+from footfault import (
+    Boundary,
+    Case,
+    Failure,
+    cases,
+    check,
+    only_when,
+    raises,
+    restores,
+    returns,
+)
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
@@ -443,55 +453,137 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
     assert (image in model.requests[0]) == bool(files)
     assert len(copies) == len(files)
 
-    for case in runs:
+    def notes() -> list[str]:
+        """The notes the thread holds."""
         text = slack.text()
+        return [note for note in NOTES if note in text]
+
+    def quiet(case: Case) -> bool:
+        return any(call.failure in QUIET_FAILURES for call in case.failed_calls)
+
+    def raised(case: Case) -> bool:
+        return case.result[1] is not None
+
+    def noted(case: Case) -> bool:
+        """Whether the reply ended on a note, or was to."""
+        return not raised(case) and (quiet(case) or bool(notes()))
+
+    def expected(case: Case) -> str:
+        return TIMEOUT_TEXT if quiet(case) else REPLY_FAILURE_TEXT
+
+    def arrived(case: Case) -> str:
+        """What the thread holds of the reply, in a run that ended on a note."""
+        note = expected(case)
+        return slack.text().replace(f"\n\n{note}", "").replace(note, "")
+
+    # A message whose closing Slack refused twice has nothing left to close
+    # it.
+    def no_streamed_message_is_left_open(case: Case):
+        only_when(len(case.failed("chat_stopStream")) < 2)
+        assert not slack.open
+
+    def no_reply_is_left_for_a_shutdown_to_close(case: Case):
+        assert not _open_streams
+
+    def the_reaction_comes_off_unless_taking_it_off_failed(case: Case):
+        only_when(not case.failed("reactions_remove"))
+        assert not slack.reacted
+
+    def every_stream_from_the_model_is_closed(case: Case):
+        open_streams, _ = case.result
+        assert open_streams == 0
+
+    def only_a_note_that_could_not_be_posted_fails_the_reply(case: Case):
+        only_when(raised(case))
+        assert case.then_call is not None
+        assert case.then_call.boundary.name == "chat_postMessage"
+
+    # A note whose answer was lost is in the thread all the same.
+    def a_reply_that_fails_leaves_a_note_only_when_its_answer_was_lost(case: Case):
+        only_when(raised(case))
+        assert len(notes()) == (case.then_failure is LOST), slack.text()
+
+    def a_reply_that_fails_leaves_the_part_that_arrived(case: Case):
+        only_when(raised(case))
+        text = slack.text()
+        arrived = text
+        for note in notes():
+            arrived = arrived.replace(f"\n\n{note}", "").replace(note, "")
+        assert whole.startswith(arrived), text
+
+    def the_note_is_the_timeout_note_when_the_model_was_quiet_or_the_failure_note(
+        case: Case,
+    ):
+        only_when(noted(case))
+        assert notes() == [expected(case)], slack.text()
+
+    def the_note_is_left_once_or_twice_when_two_closes_got_no_answer(case: Case):
+        only_when(noted(case))
+        text = slack.text()
+        assert text.count(expected(case)) in notes_left(case), text
+
+    def the_note_follows_the_part_that_arrived(case: Case):
+        only_when(noted(case))
+        assert whole.startswith(arrived(case)), slack.text()
+
+    # One other failure of the model is sent again, and something arrives;
+    # a thread of one post has nothing to cut for a third try.
+    def one_failure_of_the_model_is_sent_again_unless_it_was_quiet(case: Case):
+        only_when(noted(case))
         failed = case.failed_calls
-        # A message whose closing Slack refused twice has nothing left to
-        # close it.
-        if len(case.failed("chat_stopStream")) < 2:
-            assert not slack.open, case
-        assert not _open_streams, case
-        if not case.failed("reactions_remove"):
-            assert not slack.reacted, case
-        open_streams, raised = case.result
-        assert open_streams == 0, case
-        notes = [note for note in NOTES if note in text]
-        quiet = any(call.failure in QUIET_FAILURES for call in failed)
-        if raised is not None:
-            # Only a note that could not be posted fails the reply itself.
-            assert case.then_call is not None, case
-            assert case.then_call.boundary.name == "chat_postMessage", case
-            # A note whose answer was lost is in the thread all the same.
-            assert len(notes) == (case.then_failure is LOST), (case, text)
-            arrived = text
-            for note in notes:
-                arrived = arrived.replace(f"\n\n{note}", "").replace(note, "")
-            assert whole.startswith(arrived), (case, text)
-        elif quiet or notes:
-            expected = TIMEOUT_TEXT if quiet else REPLY_FAILURE_TEXT
-            assert notes == [expected], (case, text)
-            assert text.count(expected) in notes_left(case), (case, text)
-            arrived = text.replace(f"\n\n{expected}", "").replace(expected, "")
-            assert whole.startswith(arrived), (case, text)
-            # One other failure of the model is sent again, and something
-            # arrives; a thread of one post has nothing to cut for a third
-            # try.
-            once = len(failed) == 1 and is_models(failed[0].boundary.name)
-            assert arrived or not once or quiet, (case, text)
-        else:
-            assert text == whole, case
-        if all(call.boundary.name in MARKERS for call in failed) or (
-            len(failed) == 1 and failed[0].failure is FULL
-        ):
-            assert text == whole, case
+        only_when(len(failed) == 1 and is_models(failed[0].boundary.name))
+        only_when(not quiet(case))
+        assert arrived(case), slack.text()
+
+    def a_reply_with_no_note_is_whole(case: Case):
+        only_when(not raised(case))
+        only_when(not noted(case))
+        assert slack.text() == whole
+
+    def failed_markers_leave_the_whole_reply(case: Case):
+        only_when(all(call.boundary.name in MARKERS for call in case.failed_calls))
+        assert slack.text() == whole
+
+    def one_full_message_leaves_the_whole_reply(case: Case):
+        failed = case.failed_calls
+        only_when(len(failed) == 1 and failed[0].failure is FULL)
+        assert slack.text() == whole
+
+    def a_download_that_fails_for_good_fails_the_reply_before_it_starts(case: Case):
         lasting = any(call.failure in DOWNLOAD_LASTING for call in case.failed("get"))
-        if lasting and raised is None:
-            assert text == REPLY_FAILURE_TEXT, (case, text)
-        # The model is never asked without the files it was meant to see.
+        text = slack.text()
+        if lasting and not raised(case):
+            assert text == REPLY_FAILURE_TEXT, text
+
+    # The model is never asked without the files it was meant to see.
+    def the_model_is_never_asked_without_the_image(case: Case):
         for request in model.requests:
-            assert (image in request) == bool(files), case
+            assert (image in request) == bool(files)
+
+    def the_bucket_keeps_only_the_image_as_downloaded(case: Case):
         for key, content in s3.objects.items():
-            assert copies.get(key) == content, (case, key)
+            assert copies.get(key) == content, key
+
+    check(
+        runs,
+        no_streamed_message_is_left_open,
+        no_reply_is_left_for_a_shutdown_to_close,
+        the_reaction_comes_off_unless_taking_it_off_failed,
+        every_stream_from_the_model_is_closed,
+        only_a_note_that_could_not_be_posted_fails_the_reply,
+        a_reply_that_fails_leaves_a_note_only_when_its_answer_was_lost,
+        a_reply_that_fails_leaves_the_part_that_arrived,
+        the_note_is_the_timeout_note_when_the_model_was_quiet_or_the_failure_note,
+        the_note_is_left_once_or_twice_when_two_closes_got_no_answer,
+        the_note_follows_the_part_that_arrived,
+        one_failure_of_the_model_is_sent_again_unless_it_was_quiet,
+        a_reply_with_no_note_is_whole,
+        failed_markers_leave_the_whole_reply,
+        one_full_message_leaves_the_whole_reply,
+        a_download_that_fails_for_good_fails_the_reply_before_it_starts,
+        the_model_is_never_asked_without_the_image,
+        the_bucket_keeps_only_the_image_as_downloaded,
+    )
 
 
 def is_models(name: str) -> bool:

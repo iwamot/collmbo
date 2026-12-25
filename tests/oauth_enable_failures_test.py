@@ -20,7 +20,7 @@ from __future__ import annotations
 import time
 
 import pytest
-from footfault import Boundary, cases, raises
+from footfault import Boundary, Case, cases, check, only_when, raises
 from slack_sdk.web.async_client import AsyncWebClient
 
 from app.mcp import agentcore_service, config_service, oauth_tools_service
@@ -77,6 +77,53 @@ def configured(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(agentcore_service, "active_oauth_pollers", {})
 
 
+def session_left() -> dict:
+    return oauth_tools_service.get_user_oauth_session_for_server(PERSON, SERVER)
+
+
+def waiting_ended(case: Case) -> bool:
+    return case.failure in (TIMED_OUT, CANCELLED)
+
+
+def nothing_waits_for_the_person() -> None:
+    assert SERVER not in control.get_user_oauth_urls(PERSON)
+    assert SERVER not in control.get_user_oauth_verification_codes(PERSON)
+
+
+def an_enabling_whose_waiting_ended_raises_nothing(case: Case):
+    only_when(waiting_ended(case))
+    assert case.result is None
+
+
+def an_enabling_whose_waiting_ended_leaves_no_session(case: Case):
+    only_when(waiting_ended(case))
+    assert session_left() == {}
+
+
+def an_enabling_that_waited_past_its_time_leaves_nothing_waiting(case: Case):
+    only_when(case.failure is TIMED_OUT)
+    nothing_waits_for_the_person()
+
+
+def an_enabling_that_fails_leaves_nothing_waiting(case: Case):
+    only_when(not waiting_ended(case))
+    only_when(case.result is not None)
+    nothing_waits_for_the_person()
+
+
+def once_the_tools_are_listed_the_person_is_signed_in(case: Case):
+    only_when(not waiting_ended(case))
+    only_when(case.calls_to("fetch_mcp_oauth_tools"))
+    only_when(not case.failed("fetch_mcp_oauth_tools"))
+    assert session_left().get("tools") == TOOLS
+
+
+def when_listing_the_tools_fails_there_is_no_session(case: Case):
+    only_when(not waiting_ended(case))
+    only_when(case.failed("fetch_mcp_oauth_tools"))
+    assert session_left().get("tools") is None
+
+
 def test_a_listed_server_stays_enabled_whatever_fails_after():
     home = HomeTab()
     # Only the Home tab is updated through it, and that is answered here.
@@ -118,22 +165,12 @@ def test_a_listed_server_stays_enabled_whatever_fails_after():
     assert happy.result is None
     session = oauth_tools_service.get_user_oauth_session_for_server(PERSON, SERVER)
     assert session["tools"] == TOOLS
-    for case in runs:
-        names = [call.boundary.name for call in case.calls]
-        session = oauth_tools_service.get_user_oauth_session_for_server(PERSON, SERVER)
-        if case.failure in (TIMED_OUT, CANCELLED):
-            assert case.result is None, case
-            assert session == {}, case
-            if case.failure is TIMED_OUT:
-                assert SERVER not in control.get_user_oauth_urls(PERSON), case
-                assert SERVER not in control.get_user_oauth_verification_codes(
-                    PERSON
-                ), case
-            continue
-        if case.result is not None:
-            assert SERVER not in control.get_user_oauth_urls(PERSON), case
-            assert SERVER not in control.get_user_oauth_verification_codes(PERSON), case
-        if "fetch_mcp_oauth_tools" not in names:
-            continue
-        unlisted = case.failed("fetch_mcp_oauth_tools")
-        assert session.get("tools") == (None if unlisted else TOOLS), case
+    check(
+        runs,
+        an_enabling_whose_waiting_ended_raises_nothing,
+        an_enabling_whose_waiting_ended_leaves_no_session,
+        an_enabling_that_waited_past_its_time_leaves_nothing_waiting,
+        an_enabling_that_fails_leaves_nothing_waiting,
+        once_the_tools_are_listed_the_person_is_signed_in,
+        when_listing_the_tools_fails_there_is_no_session,
+    )
