@@ -22,7 +22,7 @@ from typing import NamedTuple
 
 import httpx2
 import pytest
-from footfault import Boundary, cases, raises
+from footfault import Boundary, Case, cases, check, only_when, raises
 from litellm.types.utils import ChatCompletionMessageToolCall, Function
 from mcp.server.mcpserver import MCPServer
 from starlette.applications import Starlette
@@ -169,27 +169,69 @@ def test_one_failed_request_leaves_no_tools_or_one_answer_or_a_raise(
         index for index, sent in sends if sent in ("initialize", "server/discover")
     )
 
-    for case in runs:
+    def failed_at(case: Case[Outcome]) -> int:
         assert case.failed_at is not None
-        names, messages, raised = case.result
-        if case.failed_at < second_session and not names:
-            # The listing failed: the server gives no tools for now.
-            assert messages == [] and raised is None, case
-            continue
-        assert names, case
-        # Only a session that could not be opened fails the call.
-        opening = case.failed_at == second_session
-        assert (raised is not None) == opening, case
-        if opening:
-            continue
-        assert len(messages) == 1, (case, messages)
-        content = messages[0]["content"]
-        if case.failure is TOOL_FAILURE:
-            assert "Error executing tool" in content, (case, content)
-        elif case.failed_at <= calls_at[0]:
+        return case.failed_at
+
+    def listing_failed(case: Case[Outcome]) -> bool:
+        return failed_at(case) < second_session and not case.result.names
+
+    def session_opened(case: Case[Outcome]) -> bool:
+        return not listing_failed(case) and failed_at(case) != second_session
+
+    def answer(case: Case[Outcome]) -> str:
+        messages = case.result.messages
+        assert len(messages) == 1, messages
+        return messages[0]["content"]
+
+    # The listing failed: the server gives no tools for now.
+    def a_server_whose_tools_cannot_be_loaded_adds_nothing_and_nothing_raises(
+        case: Case[Outcome],
+    ):
+        only_when(listing_failed(case))
+        assert case.result.messages == [] and case.result.raised is None
+
+    def only_a_failed_listing_leaves_no_tools(case: Case[Outcome]):
+        only_when(not listing_failed(case))
+        assert case.result.names
+
+    def the_call_raises_only_when_its_session_cannot_be_opened(case: Case[Outcome]):
+        only_when(not listing_failed(case))
+        opening = failed_at(case) == second_session
+        assert (case.result.raised is not None) == opening
+
+    def once_its_session_opened_the_model_is_answered_exactly_once(
+        case: Case[Outcome],
+    ):
+        only_when(session_opened(case))
+        assert len(case.result.messages) == 1, case.result.messages
+
+    def a_tool_that_failed_answers_with_the_failure(case: Case[Outcome]):
+        only_when(session_opened(case))
+        only_when(case.failure is TOOL_FAILURE)
+        content = answer(case)
+        assert "Error executing tool" in content, content
+
+    def a_request_that_failed_answers_with_the_failure_unless_the_answer_had_come(
+        case: Case[Outcome],
+    ):
+        only_when(session_opened(case))
+        only_when(case.failure is not TOOL_FAILURE)
+        content = answer(case)
+        if failed_at(case) <= calls_at[0]:
             # A request on the open session failed before the answer came.
-            assert "Tool execution failed" in content, (case, content)
+            assert "Tool execution failed" in content, content
         else:
             # The answer is in hand; failing to close the session cleanly
             # does not change it.
-            assert content == "09:30", (case, content)
+            assert content == "09:30", content
+
+    check(
+        runs,
+        a_server_whose_tools_cannot_be_loaded_adds_nothing_and_nothing_raises,
+        only_a_failed_listing_leaves_no_tools,
+        the_call_raises_only_when_its_session_cannot_be_opened,
+        once_its_session_opened_the_model_is_answered_exactly_once,
+        a_tool_that_failed_answers_with_the_failure,
+        a_request_that_failed_answers_with_the_failure_unless_the_answer_had_come,
+    )

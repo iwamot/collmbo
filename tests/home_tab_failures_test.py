@@ -16,7 +16,7 @@ import asyncio
 
 import aiohttp
 import pytest
-from footfault import Boundary, cases, restores
+from footfault import Boundary, Case, cases, check, only_when, restores
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
@@ -91,22 +91,44 @@ def test_opening_home_shows_the_servers_or_an_error(monkeypatch: pytest.MonkeyPa
     assert "*desk*" in shown
     assert "*mail* (expires at 09:00:00)" in shown
 
-    for case in runs:
-        publishes = len(case.failed("views_publish"))
+    def publishes_failed(case: Case) -> int:
+        return len(case.failed("views_publish"))
+
+    def opening_fails_when_the_error_could_not_be_published_either(case: Case):
+        only_when(publishes_failed(case) == 2)
+        assert isinstance(case.result, SLACK_FAILURES)
+
+    def opening_does_not_fail_otherwise(case: Case):
+        only_when(publishes_failed(case) != 2)
+        assert case.result is None
+
+    def when_publishing_the_servers_failed_an_error_is_in_their_place(case: Case):
+        only_when(publishes_failed(case) == 1)
         view = slack.view
-        if publishes == 2:
-            # The error could not be published either.
-            assert isinstance(case.result, SLACK_FAILURES), case
-            continue
-        assert case.result is None, case
-        assert view is not None, case
-        if publishes == 1:
-            # The servers did not reach the tab: an error is in their place.
-            assert ERROR in view, (case, view)
-            assert "desk" not in view, (case, view)
-            continue
-        assert ERROR not in view, (case, view)
-        assert "*desk*" in view, (case, view)
-        # Without the person's time zone, the time is in UTC.
+        assert view is not None
+        # The servers did not reach the tab.
+        assert ERROR in view, view
+        assert "desk" not in view, view
+
+    def when_no_publishing_failed_the_tab_shows_the_servers(case: Case):
+        only_when(publishes_failed(case) == 0)
+        view = slack.view
+        assert view is not None
+        assert ERROR not in view, view
+        assert "*desk*" in view, view
+
+    def the_time_is_in_utc_when_the_time_zone_could_not_be_read(case: Case):
+        only_when(publishes_failed(case) == 0)
+        view = slack.view
+        assert view is not None
         ends = "00:00:00" if case.failed("users_info") else "09:00:00"
-        assert f"*mail* (expires at {ends})" in view, (case, view)
+        assert f"*mail* (expires at {ends})" in view, view
+
+    check(
+        runs,
+        opening_fails_when_the_error_could_not_be_published_either,
+        opening_does_not_fail_otherwise,
+        when_publishing_the_servers_failed_an_error_is_in_their_place,
+        when_no_publishing_failed_the_tab_shows_the_servers,
+        the_time_is_in_utc_when_the_time_zone_could_not_be_read,
+    )

@@ -23,7 +23,7 @@ from collections.abc import Mapping
 
 import pytest
 from cobito import ParentMentions
-from footfault import Boundary, cases, restores
+from footfault import Boundary, Case, cases, check, restores
 from slack_bolt.context.async_context import AsyncBoltContext
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
@@ -104,12 +104,21 @@ def test_a_post_the_bot_cannot_tell_is_for_it_leaves_nothing(
     assert answered == (POSTS if bots else [])
     assert slack.text() == ""
 
-    checked = 0
-    for case in runs:
-        checked += 1
-        # The read failed for the first post only: the second reads again.
-        assert case.failed_at == 0, case
-        assert answered == (POSTS[1:] if bots else []), case
-        assert slack.text() == "", case
-        assert not slack.reacted, case
+    # The read failed for the first post only: the second reads again.
+    def the_read_fails_for_the_first_post_only(case: Case[None]):
+        assert case.failed_at == 0
+
+    def only_the_next_post_is_answered_and_only_in_the_bots_thread(case: Case[None]):
+        assert answered == (POSTS[1:] if bots else [])
+
+    def nothing_is_left_in_slack(case: Case[None]):
+        assert slack.text() == ""
+        assert not slack.reacted
+
+    checked = check(
+        runs,
+        the_read_fails_for_the_first_post_only,
+        only_the_next_post_is_answered_and_only_in_the_bots_thread,
+        nothing_is_left_in_slack,
+    )
     assert checked == len(ANY_SLACK_CALL)

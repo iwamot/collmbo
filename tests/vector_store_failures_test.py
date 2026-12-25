@@ -14,7 +14,7 @@ from __future__ import annotations
 import litellm
 import litellm.vector_stores
 import pytest
-from footfault import Boundary, cases, raises
+from footfault import Boundary, Case, cases, check, only_when, raises
 
 from app import vector_store_service
 from app.vector_store_logic import SEARCH_FAILED_MESSAGE
@@ -62,15 +62,26 @@ def test_failed_searches_leave_the_other_stores_texts_or_say_so(
     happy = next(runs)
     assert all(f"what {store} holds" in str(happy.result) for store in stores)
 
-    checked = 0
-    for case in runs:
-        checked += 1
-        failed = [str(call.kwargs["vector_store_id"]) for call in case.failed_calls]
-        content = str(case.result)
-        if set(failed) == set(stores):
-            assert content == SEARCH_FAILED_MESSAGE, case
-            continue
-        for store in stores:
-            assert (f"what {store} holds" in content) == (store not in failed), case
+    def failed(case: Case[str]) -> set[str]:
+        return {str(call.kwargs["vector_store_id"]) for call in case.failed_calls}
+
+    def a_store_that_answered_gives_its_text(case: Case[str]):
+        for store in set(stores) - failed(case):
+            assert f"what {store} holds" in str(case.result), store
+
+    def a_store_that_failed_gives_no_text(case: Case[str]):
+        for store in failed(case):
+            assert f"what {store} holds" not in str(case.result), store
+
+    def with_no_store_searched_the_model_is_told_the_search_failed(case: Case[str]):
+        only_when(failed(case) == set(stores))
+        assert str(case.result) == SEARCH_FAILED_MESSAGE
+
+    checked = check(
+        runs,
+        a_store_that_answered_gives_its_text,
+        a_store_that_failed_gives_no_text,
+        with_no_store_searched_the_model_is_told_the_search_failed,
+    )
     # Each search alone, in each way, and with two stores both in each pair.
     assert checked == runs_failing

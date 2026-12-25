@@ -25,7 +25,7 @@ from copy import deepcopy
 
 import httpx2
 import pytest
-from footfault import Boundary, Call, cases, raises, returns
+from footfault import Boundary, Call, Case, cases, check, raises, returns
 from mcp.server.mcpserver import MCPServer
 from starlette.applications import Starlette
 
@@ -108,7 +108,7 @@ def listed() -> dict[str, list[str]]:
     return {name: [d for d in does if name in d] for name in PORTS}
 
 
-async def check() -> None:
+async def check_listings() -> None:
     await shared_tools_service.load_shared_mcp_tools()
     await oauth_tools_service.refresh_oauth_mcp_tools()
 
@@ -155,7 +155,7 @@ def test_a_failed_listing_costs_only_its_server_until_the_next_check(
                 )
             after = []
             for _ in range(checks):
-                await check()
+                await check_listings()
                 after.append(listed())
                 clock.now += SHORTEST_LISTING_SECONDS
             return after
@@ -193,15 +193,38 @@ def test_a_failed_listing_costs_only_its_server_until_the_next_check(
     happy = next(runs)
     assert happy.result == [new, new]
 
-    for case in runs:
-        first, second = case.result
-        hit = {server_of(call) for call in case.failed_calls}
+    def hit(case: Case) -> set[str]:
+        return {server_of(call) for call in case.failed_calls}
+
+    def a_failure_costs_only_the_server_it_hit(case: Case):
+        first, _ = case.result
         for name in PORTS:
+            if name not in hit(case):
+                assert first[name] == new[name], name
+
+    def a_server_that_was_hit_gives_its_new_tools_or_those_it_has_meanwhile(
+        case: Case,
+    ):
+        first, _ = case.result
+        for name in PORTS:
+            # A server a person signed in to keeps the tools it had; one
+            # Collmbo authenticates itself gives none.
             meanwhile = [] if name in SHARED else old[name]
-            if name not in hit:
-                assert first[name] == new[name], (case, name)
-            else:
-                assert first[name] in (meanwhile, new[name]), (case, name)
+            if name in hit(case):
+                assert first[name] in (meanwhile, new[name]), name
+
+    def the_person_stays_signed_in(case: Case):
         signed_in = oauth_tools_service.get_user_oauth_sessions(PERSON)
-        assert set(signed_in) == set(SIGNED_IN), case
-        assert second == new, case
+        assert set(signed_in) == set(SIGNED_IN)
+
+    def the_next_check_brings_the_new_tools_of_every_server(case: Case):
+        _, second = case.result
+        assert second == new
+
+    check(
+        runs,
+        a_failure_costs_only_the_server_it_hit,
+        a_server_that_was_hit_gives_its_new_tools_or_those_it_has_meanwhile,
+        the_person_stays_signed_in,
+        the_next_check_brings_the_new_tools_of_every_server,
+    )

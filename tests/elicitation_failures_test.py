@@ -34,7 +34,7 @@ import litellm.main
 import pytest
 from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, S3PausedRuns
 from cobito._stream import _open_streams
-from footfault import Boundary, Case, cases, raises
+from footfault import Boundary, Case, cases, check, only_when, raises
 from litellm import CustomStreamWrapper, ModelResponse
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.request_state import RequestStateSecurity
@@ -349,19 +349,44 @@ def asking(setting: Setting) -> Callable[[], Coroutine[object, object, Outcome]]
     return lambda: on_a_server(setting.servers, ask)
 
 
-def check_left_nothing_open(case: Case[Outcome], slack: AskingSlack) -> Outcome:
-    assert case.result.open_streams == 0, case
+Promise = Callable[[Case[Outcome]], None]
+
+
+def nothing_is_left_open(slack: AskingSlack) -> tuple[Promise, ...]:
+    """The promises every handler keeps, whatever it was doing."""
+
+    def every_stream_from_the_model_is_closed(case: Case[Outcome]):
+        assert case.result.open_streams == 0
+
     # A message whose closing Slack refused twice has nothing left to close
     # it.
-    if len(case.failed("chat_stopStream")) < 2:
-        assert not slack.open, case
-    assert not _open_streams, case
-    if not case.failed("reactions_remove"):
-        assert not slack.reacted, case
-    if case.result.raised is not None:
-        assert case.then_call is not None, case
-        assert case.then_call.boundary.name == "chat_postMessage", case
-    return case.result
+    def no_streamed_message_is_left_open(case: Case[Outcome]):
+        only_when(len(case.failed("chat_stopStream")) < 2)
+        assert not slack.open
+
+    def no_reply_is_left_for_a_shutdown_to_close(case: Case[Outcome]):
+        assert not _open_streams
+
+    def the_reaction_comes_off_unless_taking_it_off_failed(case: Case[Outcome]):
+        only_when(not case.failed("reactions_remove"))
+        assert not slack.reacted
+
+    def only_a_note_that_could_not_be_posted_fails_the_handler(case: Case[Outcome]):
+        only_when(case.result.raised is not None)
+        assert case.then_call is not None
+        assert case.then_call.boundary.name == "chat_postMessage"
+
+    return (
+        every_stream_from_the_model_is_closed,
+        no_streamed_message_is_left_open,
+        no_reply_is_left_for_a_shutdown_to_close,
+        the_reaction_comes_off_unless_taking_it_off_failed,
+        only_a_note_that_could_not_be_posted_fails_the_handler,
+    )
+
+
+def no_press_is_left_being_handled(case: Case[Outcome]):
+    assert not bolt_listeners._answering
 
 
 def asked_as(case: Case[Outcome]) -> set[object]:
@@ -393,29 +418,59 @@ def test_asking_posts_a_question_its_press_can_read_or_leaves_a_note(
     assert desk.deleted == []
     assert len(s3.objects) == (model.file != "report.txt")
 
-    for case in runs:
-        outcome = check_left_nothing_open(case, slack)
-        # Nothing is deleted before the person answers.
-        assert desk.deleted == [], case
-        notes = notes_in(slack)
+    def nothing_is_deleted_before_the_person_answers(case: Case[Outcome]):
+        assert desk.deleted == []
+
+    def the_question_is_posted_once_at_most(case: Case[Outcome]):
+        assert len(slack.asked()) <= 1
+
+    def an_asking_that_fails_leaves_no_note(case: Case[Outcome]):
+        only_when(case.result.raised is not None)
+        assert not notes_in(slack)
+
+    # The press finds the paused reply the question keeps.
+    def the_press_of_a_question_can_read_back_the_paused_reply(case: Case[Outcome]):
+        only_when(case.result.raised is None)
         asked = slack.asked()
-        assert len(asked) <= 1, case
-        if outcome.raised is not None:
-            assert not notes, case
-            continue
-        if asked:
-            # The press finds the paused reply the question keeps.
-            [ts] = asked
-            payload = read_paused_metadata({"metadata": slack.posted[ts]["metadata"]})
-            assert payload is not None, case
-            run = asyncio.run(load_paused_run(payload))
-            assert run["thread_ts"] == POST, case
-            assert not notes, (case, slack.text())
-        elif NOT_DONE in slack.text():
-            # The server could not be asked, and the model was told so.
-            assert case.failed("send"), case
-        else:
-            assert len(notes) == 1, (case, slack.text())
+        only_when(asked)
+        assert len(asked) == 1
+        [ts] = asked
+        payload = read_paused_metadata({"metadata": slack.posted[ts]["metadata"]})
+        assert payload is not None
+        run = asyncio.run(load_paused_run(payload))
+        assert run["thread_ts"] == POST
+
+    def a_question_comes_with_no_failure_note(case: Case[Outcome]):
+        only_when(case.result.raised is None)
+        only_when(slack.asked())
+        assert not notes_in(slack), slack.text()
+
+    # The server could not be asked, and the model was told so.
+    def the_model_says_it_is_not_done_only_when_the_server_could_not_be_asked(
+        case: Case[Outcome],
+    ):
+        only_when(case.result.raised is None)
+        only_when(not slack.asked())
+        only_when(NOT_DONE in slack.text())
+        assert case.failed("send")
+
+    def with_no_question_and_no_reply_one_failure_note_is_left(case: Case[Outcome]):
+        only_when(case.result.raised is None)
+        only_when(not slack.asked())
+        only_when(NOT_DONE not in slack.text())
+        assert len(notes_in(slack)) == 1, slack.text()
+
+    check(
+        runs,
+        *nothing_is_left_open(slack),
+        nothing_is_deleted_before_the_person_answers,
+        the_question_is_posted_once_at_most,
+        an_asking_that_fails_leaves_no_note,
+        the_press_of_a_question_can_read_back_the_paused_reply,
+        a_question_comes_with_no_failure_note,
+        the_model_says_it_is_not_done_only_when_the_server_could_not_be_asked,
+        with_no_question_and_no_reply_one_failure_note_is_left,
+    )
 
 
 @pytest.mark.parametrize("setting", KEPT, indirect=True)
@@ -470,28 +525,52 @@ def test_pressing_send_goes_on_once_or_leaves_the_question_to_press_again(
     assert REPLY in slack.text()
     assert not notes_in(slack)
 
-    for case in runs:
-        outcome = check_left_nothing_open(case, slack)
-        assert asked_as(case) <= {PERSON}, case
-        # The file is deleted once at most, whatever fails.
-        assert len(desk.deleted) <= 1, case
-        assert not bolt_listeners._answering, case
+    def recorded() -> bool:
+        return ts in slack.updated
+
+    def ended_without_a_note(case: Case[Outcome]) -> bool:
+        return case.result.raised is None and not notes_in(slack)
+
+    def the_reply_goes_on_as_the_one_who_asked(case: Case[Outcome]):
+        assert asked_as(case) <= {PERSON}
+
+    def the_file_is_deleted_once_at_most(case: Case[Outcome]):
+        assert len(desk.deleted) <= 1
+
+    # The answer was not recorded: the question is left as it was, to be
+    # pressed again, and nothing was done.
+    def an_answer_that_was_not_recorded_deletes_nothing(case: Case[Outcome]):
+        only_when(not recorded())
+        assert desk.deleted == []
+
+    def an_answer_that_was_not_recorded_leaves_a_failure_note_unless_posting_it_failed(
+        case: Case[Outcome],
+    ):
+        only_when(not recorded())
         notes = notes_in(slack)
-        if ts not in slack.updated:
-            # The answer was not recorded: the question is left as it was,
-            # to be pressed again, and nothing was done.
-            assert desk.deleted == [], case
-            assert len(notes) == 1 or outcome.raised is not None, (
-                case,
-                slack.text(),
-            )
-        elif outcome.raised is None and not notes:
-            assert REPLY in slack.text() or NOT_DONE in slack.text(), (
-                case,
-                slack.text(),
-            )
-        else:
-            assert len(notes) <= 1, (case, slack.text())
+        assert len(notes) == 1 or case.result.raised is not None, slack.text()
+
+    def a_reply_that_goes_on_and_leaves_no_note_ends_whole(case: Case[Outcome]):
+        only_when(recorded())
+        only_when(ended_without_a_note(case))
+        assert REPLY in slack.text() or NOT_DONE in slack.text(), slack.text()
+
+    def a_reply_that_goes_on_and_fails_leaves_one_note_at_most(case: Case[Outcome]):
+        only_when(recorded())
+        only_when(not ended_without_a_note(case))
+        assert len(notes_in(slack)) <= 1, slack.text()
+
+    check(
+        runs,
+        *nothing_is_left_open(slack),
+        the_reply_goes_on_as_the_one_who_asked,
+        the_file_is_deleted_once_at_most,
+        no_press_is_left_being_handled,
+        an_answer_that_was_not_recorded_deletes_nothing,
+        an_answer_that_was_not_recorded_leaves_a_failure_note_unless_posting_it_failed,
+        a_reply_that_goes_on_and_leaves_no_note_ends_whole,
+        a_reply_that_goes_on_and_fails_leaves_one_note_at_most,
+    )
 
 
 @pytest.mark.parametrize("setting", KEPT, indirect=True)
@@ -550,17 +629,31 @@ def test_sending_an_answer_with_problems_shows_them_or_a_note_and_does_nothing(
     assert not notes_in(slack)
     assert not model.streams
 
-    for case in runs:
-        outcome = check_left_nothing_open(case, slack)
-        assert desk.deleted == [], case
-        assert not model.streams, case
-        assert not bolt_listeners._answering, case
+    def nothing_is_deleted(case: Case[Outcome]):
+        assert desk.deleted == []
+
+    def the_model_is_not_asked(case: Case[Outcome]):
+        assert not model.streams
+
+    def with_no_note_the_question_shows_what_is_wrong(case: Case[Outcome]):
+        only_when(case.result.raised is None)
+        only_when(not notes_in(slack))
+        assert slack.text() == shown
+        assert ts in slack.updated
+
+    def with_a_failure_note_the_question_is_left_as_it_was(case: Case[Outcome]):
+        only_when(case.result.raised is None)
         notes = notes_in(slack)
-        if outcome.raised is not None:
-            continue
-        if not notes:
-            assert slack.text() == shown, case
-            assert ts in slack.updated, case
-            continue
-        assert notes == [REPLY_FAILURE_TEXT], (case, slack.text())
-        assert ts not in slack.updated, case
+        only_when(notes)
+        assert notes == [REPLY_FAILURE_TEXT], slack.text()
+        assert ts not in slack.updated
+
+    check(
+        runs,
+        *nothing_is_left_open(slack),
+        nothing_is_deleted,
+        the_model_is_not_asked,
+        no_press_is_left_being_handled,
+        with_no_note_the_question_shows_what_is_wrong,
+        with_a_failure_note_the_question_is_left_as_it_was,
+    )
