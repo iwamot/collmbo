@@ -180,6 +180,9 @@ def test_one_failed_request_leaves_no_tools_or_one_answer_or_a_raise(
     # was told the tool is still working.
     calls_at = [index for index, sent in sends if sent == "tools/call"]
     assert len(calls_at) == (2 if works_first else 1)
+    # Nothing is sent once the answer has come, so no request fails with the
+    # answer in hand.
+    assert sends[-1][0] == calls_at[-1]
     second_session = max(
         index for index, sent in sends if sent in ("initialize", "server/discover")
     )
@@ -227,19 +230,15 @@ def test_one_failed_request_leaves_no_tools_or_one_answer_or_a_raise(
         content = answer(case)
         assert "Error executing tool" in content, content
 
-    def a_request_that_failed_answers_with_the_failure_unless_the_answer_had_come(
-        case: Case[Outcome],
-    ):
+    # Every request that can fail does so before the answer comes. The client
+    # keeps an answer it has when closing the session fails (`call_tool`),
+    # which no run here reaches: a request that came to fail there would
+    # break this promise, and that case would need a promise of its own.
+    def a_request_that_failed_answers_with_the_failure(case: Case[Outcome]):
         only_when(session_opened(case))
         only_when(case.failure is not TOOL_FAILURE)
         content = answer(case)
-        if failed_at(case) <= calls_at[-1]:
-            # A request on the open session failed before the answer came.
-            assert "Tool execution failed" in content, content
-        else:
-            # The answer is in hand; failing to close the session cleanly
-            # does not change it.
-            assert content == "09:30", content
+        assert "Tool execution failed" in content, content
 
     check(
         runs,
@@ -248,5 +247,5 @@ def test_one_failed_request_leaves_no_tools_or_one_answer_or_a_raise(
         the_call_raises_only_when_its_session_cannot_be_opened,
         once_its_session_opened_the_model_is_answered_exactly_once,
         a_tool_that_failed_answers_with_the_failure,
-        a_request_that_failed_answers_with_the_failure_unless_the_answer_had_come,
+        a_request_that_failed_answers_with_the_failure,
     )
