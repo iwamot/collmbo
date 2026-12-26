@@ -551,9 +551,9 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
 
     def a_download_that_fails_for_good_fails_the_reply_before_it_starts(case: Case):
         lasting = any(call.failure in DOWNLOAD_LASTING for call in case.failed("get"))
+        only_when(lasting and not raised(case))
         text = slack.text()
-        if lasting and not raised(case):
-            assert text == REPLY_FAILURE_TEXT, text
+        assert text == REPLY_FAILURE_TEXT, text
 
     # The model is never asked without the files it was meant to see.
     def the_model_is_never_asked_without_the_image(case: Case):
@@ -580,7 +580,12 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
         a_reply_with_no_note_is_whole,
         failed_markers_leave_the_whole_reply,
         one_full_message_leaves_the_whole_reply,
-        a_download_that_fails_for_good_fails_the_reply_before_it_starts,
+        # With no file, nothing is downloaded.
+        *(
+            [a_download_that_fails_for_good_fails_the_reply_before_it_starts]
+            if files
+            else []
+        ),
         the_model_is_never_asked_without_the_image,
         the_bucket_keeps_only_the_image_as_downloaded,
     )

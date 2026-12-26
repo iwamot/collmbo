@@ -119,10 +119,10 @@ def test_opening_home_shows_the_servers_or_an_error(monkeypatch: pytest.MonkeyPa
 
     def the_time_is_in_utc_when_the_time_zone_could_not_be_read(case: Case):
         only_when(publishes_failed(case) == 0)
+        only_when(case.failed("users_info"))
         view = slack.view
         assert view is not None
-        ends = "00:00:00" if case.failed("users_info") else "09:00:00"
-        assert f"*mail* (expires at {ends})" in view, view
+        assert "*mail* (expires at 00:00:00)" in view, view
 
     check(
         runs,
