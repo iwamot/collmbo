@@ -18,7 +18,6 @@ again, and is answered when the thread is the bot's.
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Mapping
 
 import pytest
@@ -98,7 +97,7 @@ def test_a_post_the_bot_cannot_tell_is_for_it_leaves_nothing(
         Boundary(slack, "conversations_history", failures=ANY_SLACK_CALL),
         Boundary(bolt_listeners, "answer_in_thread", answer=answer),
     ]
-    runs = cases(lambda: asyncio.run(post_twice()), boundaries, before=before)
+    runs = cases(post_twice, boundaries, before=before)
     happy = next(runs)
     assert happy.result is None
     assert answered == (POSTS if bots else [])

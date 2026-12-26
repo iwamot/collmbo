@@ -20,7 +20,6 @@ call is sent again.
 
 from __future__ import annotations
 
-import asyncio
 import json
 from collections.abc import Callable
 from typing import Annotated, NamedTuple
@@ -207,7 +206,7 @@ def test_one_failed_request_leaves_no_tools_or_one_answer_or_a_raise(
         Boundary(httpx2.AsyncClient, "send", failures=ANY_REQUEST),
         Boundary(clock, "read", failures=[TOOL_FAILURE]),
     ]
-    runs = cases(lambda: asyncio.run(load_and_call()), boundaries, before=before)
+    runs = cases(load_and_call, boundaries, before=before)
     happy = next(runs)
     names, messages, raised = happy.result
     assert raised is None

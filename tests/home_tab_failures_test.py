@@ -12,8 +12,6 @@ when the error could not be published either.
 
 from __future__ import annotations
 
-import asyncio
-
 import aiohttp
 import pytest
 from footfault import Boundary, Case, cases, check, only_when, restores
@@ -76,7 +74,7 @@ def test_opening_home_shows_the_servers_or_an_error(monkeypatch: pytest.MonkeyPa
         return None
 
     runs = cases(
-        lambda: asyncio.run(open_home()),
+        open_home,
         [
             Boundary(slack, "users_info", failures=ANY_SLACK_CALL),
             Boundary(slack, "views_publish", failures=[*ANY_SLACK_CALL, LOST]),
