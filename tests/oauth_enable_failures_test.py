@@ -55,9 +55,11 @@ class Identity:
         self, name: str, allowed_resource_oauth_2_return_urls: list[str]
     ) -> dict[str, str]:
         if name in workloads:
+            # As the service answers: a validation error, told apart from
+            # the others by its message alone.
             error = {
-                "Code": "ConflictException",
-                "Message": f"WorkloadIdentity with name {name} already exists",
+                "Code": "ValidationException",
+                "Message": f"WorkloadIdentity with name '{name}' already exists.",
             }
             raise ClientError({"Error": error}, "CreateWorkloadIdentity")
         workloads[name] = list(allowed_resource_oauth_2_return_urls)
