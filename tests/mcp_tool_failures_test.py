@@ -11,7 +11,8 @@ A server whose tools cannot be loaded gives no tools, and nothing raises.
 Once the tools are loaded, the call raises only when its session cannot be
 opened. Otherwise the model is answered exactly once: with the tool's
 answer, or with the failure when the tool failed or a request after the
-session opened did.
+session opened did. This holds too for a tool that first answers that it is
+still working, which has the call sent again.
 """
 
 from __future__ import annotations
@@ -24,7 +25,9 @@ import httpx2
 import pytest
 from footfault import Boundary, Case, cases, check, only_when, raises
 from litellm.types.utils import ChatCompletionMessageToolCall, Function
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.request_state import RequestStateSecurity
+from mcp_types import InputRequiredResult
 from starlette.applications import Starlette
 
 from app.mcp import client_service, config_service, shared_tools_service
@@ -45,13 +48,19 @@ class Clock:
 clock = Clock()
 
 
-def serve() -> Starlette:
+SEALED = RequestStateSecurity(keys=[b"k" * 32])
+
+
+def serve(works_first: bool) -> Starlette:
     """A server with one tool, as an ASGI app; each runs only once."""
-    server = MCPServer("clock")
+    server = MCPServer("clock", request_state_security=SEALED)
 
     @server.tool()
-    def now() -> str:
+    def now(ctx: Context) -> str | InputRequiredResult:
         """Tell the time."""
+        if works_first and not ctx.request_state:
+            # It asks for nothing, so the client is to call again.
+            return InputRequiredResult(request_state="working")
         return clock.read()
 
     return server.streamable_http_app(json_response=True, stateless_http=True)
@@ -97,11 +106,16 @@ def one_server(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.usefixtures("one_server")
+@pytest.mark.parametrize(
+    "works_first", [False, True], ids=["answers at once", "works first"]
+)
 def test_one_failed_request_leaves_no_tools_or_one_answer_or_a_raise(
-    monkeypatch: pytest.MonkeyPatch,
+    works_first: bool, monkeypatch: pytest.MonkeyPatch
 ):
+    monkeypatch.setattr(client_service, "STATE_ONLY_WAIT_SECONDS", 0)
+
     async def load_and_call() -> Outcome:
-        app = serve()
+        app = serve(works_first)
 
         def local_client(
             headers: dict[str, str] | None = None, **_: object
@@ -162,9 +176,10 @@ def test_one_failed_request_leaves_no_tools_or_one_answer_or_a_raise(
         if call.boundary.name == "send"
     ]
     # The tools are loaded in a session of their own, then the call opens
-    # another, lists the tools in it, and calls the tool.
+    # another, lists the tools in it, and calls the tool: once more when it
+    # was told the tool is still working.
     calls_at = [index for index, sent in sends if sent == "tools/call"]
-    assert len(calls_at) == 1
+    assert len(calls_at) == (2 if works_first else 1)
     second_session = max(
         index for index, sent in sends if sent in ("initialize", "server/discover")
     )
@@ -218,7 +233,7 @@ def test_one_failed_request_leaves_no_tools_or_one_answer_or_a_raise(
         only_when(session_opened(case))
         only_when(case.failure is not TOOL_FAILURE)
         content = answer(case)
-        if failed_at(case) <= calls_at[0]:
+        if failed_at(case) <= calls_at[-1]:
             # A request on the open session failed before the answer came.
             assert "Tool execution failed" in content, content
         else:

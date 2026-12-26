@@ -299,9 +299,10 @@ async def call_tool(
                     ):
                         break
                     await anyio.sleep(STATE_ONLY_WAIT_SECONDS)
-                    result = await _send_call(
-                        client, name, arguments, None, result.request_state
-                    )
+                    # What is in hand is not the answer; a call that fails
+                    # from here on must not be taken to have given it.
+                    state, result = result.request_state, None
+                    result = await _send_call(client, name, arguments, None, state)
             except Exception as err:
                 logger.warning("MCP tool %s failed", name, exc_info=True)
                 result = _failed(err)
