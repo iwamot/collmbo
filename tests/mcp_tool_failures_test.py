@@ -12,22 +12,28 @@ Once the tools are loaded, the call raises only when its session cannot be
 opened. Otherwise the model is answered exactly once: with the tool's
 answer, or with the failure when the tool failed or a request after the
 session opened did. This holds too for a tool that first answers that it is
-still working, which has the call sent again.
+still working, which has the call sent again, and for a tool whose
+arguments the server came to route by after its tools were loaded: the call
+is refused for the headers it lacks, the tools are listed again, and the
+call is sent again.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-from typing import NamedTuple
+from collections.abc import Callable
+from typing import Annotated, NamedTuple
 
 import httpx2
 import pytest
 from footfault import Boundary, Case, cases, check, only_when, raises
 from litellm.types.utils import ChatCompletionMessageToolCall, Function
+from mcp.server.caching import CacheHint
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.request_state import RequestStateSecurity
 from mcp_types import InputRequiredResult
+from pydantic import Field
 from starlette.applications import Starlette
 
 from app.mcp import client_service, config_service, shared_tools_service
@@ -51,19 +57,56 @@ clock = Clock()
 SEALED = RequestStateSecurity(keys=[b"k" * 32])
 
 
-def serve(works_first: bool) -> Starlette:
-    """A server with one tool, as an ASGI app; each runs only once."""
+AT_ONCE = "answers at once"
+WORKS_FIRST = "works first"
+STALE = "refused for a stale listing"
+
+
+def serve(mode: str) -> tuple[Starlette, Callable[[], None]]:
+    """
+    A server with one tool, as an ASGI app; each runs only once.
+
+    It comes with what the server changes once its tools are loaded.
+    """
+    if mode == STALE:
+        return serve_rerouted()
     server = MCPServer("clock", request_state_security=SEALED)
 
     @server.tool()
     def now(ctx: Context) -> str | InputRequiredResult:
         """Tell the time."""
-        if works_first and not ctx.request_state:
+        if mode == WORKS_FIRST and not ctx.request_state:
             # It asks for nothing, so the client is to call again.
             return InputRequiredResult(request_state="working")
         return clock.read()
 
-    return server.streamable_http_app(json_response=True, stateless_http=True)
+    app = server.streamable_http_app(json_response=True, stateless_http=True)
+    return app, lambda: None
+
+
+def serve_rerouted() -> tuple[Starlette, Callable[[], None]]:
+    """A server that comes to route calls by the tool's one argument."""
+    # The listing is kept, so the call is made with the one loaded.
+    kept = CacheHint(ttl_ms=600_000)
+    server = MCPServer("clock", cache_hints={"tools/list": kept})
+
+    def now(zone: str) -> str:
+        """Tell the time."""
+        return clock.read()
+
+    def now_routed(
+        zone: Annotated[str, Field(json_schema_extra={"x-mcp-header": "Zone"})],
+    ) -> str:
+        """Tell the time."""
+        return clock.read()
+
+    def reroute() -> None:
+        server.remove_tool("now")
+        server.add_tool(now_routed, name="now")
+
+    server.add_tool(now)
+    app = server.streamable_http_app(json_response=True, stateless_http=True)
+    return app, reroute
 
 
 # How a request fails: it cannot connect, the answer does not come in time,
@@ -106,16 +149,14 @@ def one_server(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.usefixtures("one_server")
-@pytest.mark.parametrize(
-    "works_first", [False, True], ids=["answers at once", "works first"]
-)
+@pytest.mark.parametrize("mode", [AT_ONCE, WORKS_FIRST, STALE])
 def test_one_failed_request_leaves_no_tools_or_one_answer_or_a_raise(
-    works_first: bool, monkeypatch: pytest.MonkeyPatch
+    mode: str, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setattr(client_service, "STATE_ONLY_WAIT_SECONDS", 0)
 
     async def load_and_call() -> Outcome:
-        app = serve(works_first)
+        app, change = serve(mode)
 
         def local_client(
             headers: dict[str, str] | None = None, **_: object
@@ -134,9 +175,11 @@ def test_one_failed_request_leaves_no_tools_or_one_answer_or_a_raise(
             ]
             if not names:
                 return Outcome(names, [], None)
+            change()
             messages: list[dict] = []
+            arguments = '{"zone": "JST"}' if mode == STALE else "{}"
             call = ChatCompletionMessageToolCall(
-                id="call-1", function=Function(name=names[0], arguments="{}")
+                id="call-1", function=Function(name=names[0], arguments=arguments)
             )
             try:
                 async for _ in process_tool_calls(
@@ -177,9 +220,13 @@ def test_one_failed_request_leaves_no_tools_or_one_answer_or_a_raise(
     ]
     # The tools are loaded in a session of their own, then the call opens
     # another, lists the tools in it, and calls the tool: once more when it
-    # was told the tool is still working.
+    # was told the tool is still working, or when the call was refused and
+    # the tools were listed again.
     calls_at = [index for index, sent in sends if sent == "tools/call"]
-    assert len(calls_at) == (2 if works_first else 1)
+    assert len(calls_at) == (1 if mode == AT_ONCE else 2)
+    if mode == STALE:
+        relisted = [sent for index, sent in sends if index > calls_at[0]]
+        assert relisted == ["tools/list", "tools/call"]
     # Nothing is sent once the answer has come, so no request fails with the
     # answer in hand.
     assert sends[-1][0] == calls_at[-1]
