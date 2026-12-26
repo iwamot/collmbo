@@ -60,7 +60,7 @@ def test_the_polling_times_out_when_no_token_arrives(
 
     poller = CancellableTokenPoller(lambda: None)
 
-    with pytest.raises(TimeoutError):
+    with pytest.raises(agentcore_service.OAuthPollingTimedOut):
         asyncio.run(poller.poll_for_token())
 
 
