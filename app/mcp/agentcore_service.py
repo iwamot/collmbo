@@ -32,6 +32,10 @@ class OAuthPollingCancelled(Exception):
     """The authorization was cancelled before its token arrived."""
 
 
+class OAuthPollingTimedOut(Exception):
+    """The person did not authorize in time."""
+
+
 class CancellableTokenPoller(TokenPoller):
     """
     Polls for a token until it arrives, the time runs out, or it is cancelled.
@@ -67,7 +71,8 @@ class CancellableTokenPoller(TokenPoller):
 
         Raises:
             OAuthPollingCancelled: If the polling was cancelled.
-            TimeoutError: If no token arrived in OAUTH_POLLING_TIMEOUT_SECONDS.
+            OAuthPollingTimedOut: If no token arrived in
+                OAUTH_POLLING_TIMEOUT_SECONDS.
         """
         try:
             async with asyncio.timeout(OAUTH_POLLING_TIMEOUT_SECONDS):
@@ -79,12 +84,14 @@ class CancellableTokenPoller(TokenPoller):
                     if token is not None:
                         logger.info("Token is ready")
                         return token
-        except TimeoutError:
+        except TimeoutError as error:
             logger.info(
                 "Authorization timed out after %d seconds",
                 OAUTH_POLLING_TIMEOUT_SECONDS,
             )
-            raise
+            # Named apart from a call that timed out, such as showing the
+            # sign-in link, which is a failure and not the person's delay.
+            raise OAuthPollingTimedOut from error
 
     async def _cancelled_within(self, seconds: float) -> bool:
         try:
@@ -268,8 +275,8 @@ async def initiate_oauth_flow_with_callback(
         )
     except OAuthPollingCancelled:
         return
-    except TimeoutError:
-        # Timeout occurred - reset UI state
+    except OAuthPollingTimedOut:
+        # The person did not sign in: what was shown for them is cleared.
         if on_timeout_callback:
             await on_timeout_callback()
         return

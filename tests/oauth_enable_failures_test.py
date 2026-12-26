@@ -39,7 +39,7 @@ CALLBACK = "https://collmbo.example/oauth/callback"
 # The addresses each workload allows people to come back to.
 workloads: dict[str, list[str]] = {}
 # Waiting for the person to sign in ends past its time, or is cancelled.
-TIMED_OUT = raises(TimeoutError)
+TIMED_OUT = raises(agentcore_service.OAuthPollingTimedOut)
 CANCELLED = raises(agentcore_service.OAuthPollingCancelled)
 LOST = raises(RuntimeError, answered=True)
 
