@@ -19,6 +19,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 
 import pytest
+from botocore.exceptions import NoCredentialsError
 from footfault import Boundary, Case, cases, check, only_when, raises, restores
 
 from app.bolt_listeners import (
@@ -35,8 +36,8 @@ from tests.reply_failures_test import ANY_SLACK_CALL, LOST, PERSON
 
 SERVER = "mail"
 LINK = "https://auth.example/authorize"
-# AgentCore Identity cannot be reached.
-UNREACHABLE = raises(RuntimeError)
+# AgentCore Identity cannot be used: there are no credentials for it.
+NO_CREDENTIALS = raises(NoCredentialsError)
 
 
 @pytest.fixture(autouse=True)
@@ -230,7 +231,7 @@ def test_a_press_of_enable_signs_the_person_in_or_says_what_failed():
                 agentcore_service,
                 "IdentityClient",
                 answer=Identity,
-                failures=[UNREACHABLE],
+                failures=[NO_CREDENTIALS],
             ),
             Boundary(
                 agentcore_service,

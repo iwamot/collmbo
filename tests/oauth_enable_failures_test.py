@@ -5,14 +5,17 @@ Enable button. AgentCore Identity keeps the workload Collmbo signs people
 in as, which is created the first time and found there after; it answers at
 once, showing the sign-in link and then giving the token; the server's
 tools are listed and the Home tab is updated as each step ends. Each run
-fails one of these calls, at every position.
+fails one of these calls, at every position and in every way its library
+fails.
 
 Once the server's tools are listed, the person is signed in: a later
 failure, such as updating the Home tab, does not end the session. When
 listing the tools fails, there is no session. An enabling that fails
 leaves nothing waiting for the person to sign in: no "please wait", no
 sign-in link and no code, so the Home tab offers Enable again. Nor does
-one that waited for the person past its time. One that was cancelled
+one that waited for the person past its time. Only waiting that ends so, or
+is cancelled, ends an enabling quietly: a call that fails fails it, however
+the call fails, a time-out among them. One that was cancelled
 leaves no session; clearing what it showed is the cancel's part. By the
 time the sign-in link is shown, the workload allows the address the person
 comes back to, whether it was just created or already there.
@@ -23,13 +26,22 @@ from __future__ import annotations
 import time
 
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import (
+    BotoCoreError,
+    ClientError,
+    EndpointConnectionError,
+    NoCredentialsError,
+    ReadTimeoutError,
+)
 from footfault import Boundary, Case, cases, check, only_when, raises
 from slack_sdk.web.async_client import AsyncWebClient
 
 from app.mcp import agentcore_service, config_service, oauth_tools_service
 from app.mcp import oauth_control_service as control
+from app.mcp.client_service import MCPAuthorizationError, MCPConnectionError
 from app.mcp.config_logic import normalize_mcp_config
+from tests.home_tab_failures_test import SLACK_FAILURES
+from tests.reply_failures_test import ANY_SLACK_CALL
 
 PERSON = "U0AAA0001"
 SERVER = "notes"
@@ -41,7 +53,30 @@ workloads: dict[str, list[str]] = {}
 # Waiting for the person to sign in ends past its time, or is cancelled.
 TIMED_OUT = raises(agentcore_service.OAuthPollingTimedOut)
 CANCELLED = raises(agentcore_service.OAuthPollingCancelled)
-LOST = raises(RuntimeError, answered=True)
+ENDPOINT = "https://bedrock-agentcore.us-east-1.amazonaws.com"
+
+
+def throttled() -> ClientError:
+    error = {"Code": "ThrottlingException", "Message": "Rate exceeded"}
+    return ClientError({"Error": error}, "AgentCoreIdentity")
+
+
+# How a call to AgentCore Identity fails: the service refuses it, it cannot
+# be reached, or its answer does not come in time.
+ANY_AWS_CALL = [
+    raises(throttled),
+    raises(lambda: EndpointConnectionError(endpoint_url=ENDPOINT)),
+    raises(lambda: ReadTimeoutError(endpoint_url=ENDPOINT)),
+]
+# The service does the call, and its answer is lost on the way back.
+LOST = raises(lambda: ReadTimeoutError(endpoint_url=ENDPOINT), answered=True)
+# How listing the server's tools fails: it cannot be reached, or it refuses
+# the token.
+FAILURES = (ClientError, BotoCoreError, MCPConnectionError, *SLACK_FAILURES)
+ANY_LISTING = [
+    raises(lambda: MCPConnectionError("Could not list the tools")),
+    raises(lambda: MCPAuthorizationError("refused the credential")),
+]
 
 
 class Identity:
@@ -144,6 +179,11 @@ def an_enabling_that_waited_past_its_time_leaves_nothing_waiting(case: Case):
     nothing_waits_for_the_person()
 
 
+def a_call_that_fails_fails_the_enabling(case: Case):
+    only_when(not waiting_ended(case))
+    assert case.result is not None
+
+
 def an_enabling_that_fails_leaves_nothing_waiting(case: Case):
     only_when(not waiting_ended(case))
     only_when(case.result is not None)
@@ -178,10 +218,10 @@ def test_a_listed_server_stays_enabled_whatever_fails_after(there: list[str] | N
     # Only the Home tab is updated through it, and that is answered here.
     slack = AsyncWebClient()
 
-    async def enable() -> RuntimeError | None:
+    async def enable() -> Exception | None:
         try:
             await control.enable_user_oauth_session(slack, PERSON, 0, home.update)
-        except RuntimeError as error:
+        except FAILURES as error:
             return error
         return None
 
@@ -193,23 +233,32 @@ def test_a_listed_server_stays_enabled_whatever_fails_after(there: list[str] | N
         if there is not None:
             workloads[WORKLOAD] = list(there)
 
-    failing = [raises(RuntimeError)]
     boundaries = [
         Boundary(
-            agentcore_service, "IdentityClient", answer=Identity, failures=failing
+            agentcore_service,
+            "IdentityClient",
+            answer=Identity,
+            failures=[raises(NoCredentialsError)],
         ),
         # A workload that is created or updated stays so when the answer
-        # is lost.
-        Boundary(Identity, "create_workload_identity", failures=[*failing, LOST]),
-        Boundary(Identity, "update_workload_identity", failures=[*failing, LOST]),
-        Boundary(Identity, "get_workload_access_token", failures=failing),
+        # is lost. Creating one already there is answered with a refusal,
+        # which leaves no answer to lose.
+        Boundary(
+            Identity,
+            "create_workload_identity",
+            failures=[*ANY_AWS_CALL, *([LOST] if there is None else [])],
+        ),
+        Boundary(Identity, "update_workload_identity", failures=[*ANY_AWS_CALL, LOST]),
+        Boundary(Identity, "get_workload_access_token", failures=ANY_AWS_CALL),
         Boundary(
             Identity,
             "get_token",
-            failures=[*failing, TIMED_OUT, CANCELLED],
+            failures=[*ANY_AWS_CALL, TIMED_OUT, CANCELLED],
         ),
-        Boundary(control, "fetch_mcp_oauth_tools", answer=list_tools, failures=failing),
-        Boundary(HomeTab, "update", failures=failing),
+        Boundary(
+            control, "fetch_mcp_oauth_tools", answer=list_tools, failures=ANY_LISTING
+        ),
+        Boundary(HomeTab, "update", failures=ANY_SLACK_CALL),
     ]
     runs = cases(enable, boundaries, before=before)
     happy = next(runs)
@@ -221,6 +270,7 @@ def test_a_listed_server_stays_enabled_whatever_fails_after(there: list[str] | N
         an_enabling_whose_waiting_ended_raises_nothing,
         an_enabling_whose_waiting_ended_leaves_no_session,
         an_enabling_that_waited_past_its_time_leaves_nothing_waiting,
+        a_call_that_fails_fails_the_enabling,
         an_enabling_that_fails_leaves_nothing_waiting,
         once_the_tools_are_listed_the_person_is_signed_in,
         when_listing_the_tools_fails_there_is_no_session,
