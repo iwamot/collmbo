@@ -105,10 +105,7 @@ class CancellableTokenPoller(TokenPoller):
 def shutdown_all_oauth_pollers() -> None:
     """Cancel all active OAuth token pollers."""
     for poller in active_oauth_pollers.values():
-        try:
-            poller.cancel()
-        except Exception:
-            logger.debug("Failed to cancel OAuth poller", exc_info=True)
+        poller.cancel()
     active_oauth_pollers.clear()
 
 

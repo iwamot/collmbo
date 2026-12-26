@@ -11,6 +11,7 @@ from app.mcp.agentcore_service import (
     create_poller_key,
     forget_oauth_poller,
     get_oauth_polling_status,
+    shutdown_all_oauth_pollers,
 )
 
 
@@ -81,3 +82,27 @@ def test_a_cancelled_poller_finishing_leaves_the_one_that_replaced_it():
         assert key not in active_oauth_pollers
     finally:
         active_oauth_pollers.pop(key, None)
+
+
+def test_shutting_down_ends_every_polling_in_flight_and_lists_none(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # The next poll would be a minute away.
+    monkeypatch.setattr(agentcore_service, "OAUTH_POLLING_INTERVAL_SECONDS", 60)
+    monkeypatch.setattr(agentcore_service, "active_oauth_pollers", {})
+    pollers = [CancellableTokenPoller(lambda: None) for _ in range(2)]
+    for person, poller in zip(("U1", "U2"), pollers, strict=True):
+        key = create_poller_key(person, "mail")
+        agentcore_service.active_oauth_pollers[key] = poller
+
+    async def shut_down_while_polling() -> list[BaseException | str]:
+        pollings = [asyncio.create_task(poller.poll_for_token()) for poller in pollers]
+        await asyncio.sleep(0)
+        shutdown_all_oauth_pollers()
+        async with asyncio.timeout(1):
+            return await asyncio.gather(*pollings, return_exceptions=True)
+
+    ended = asyncio.run(shut_down_while_polling())
+
+    assert [type(end) for end in ended] == [OAuthPollingCancelled] * 2
+    assert agentcore_service.active_oauth_pollers == {}
