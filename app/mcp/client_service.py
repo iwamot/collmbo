@@ -315,8 +315,11 @@ async def call_tool(
             # session is closed, rather than where it was awaited.
             logger.warning("MCP tool %s failed", name, exc_info=True)
             return _failed(err)
-        # The result is in hand; failing to close the session cleanly does not
-        # change it.
+        # The result is in hand, so what failed is closing the session, and
+        # the answer stands: told of a failure, the model may call again a
+        # tool that has already run. No request that fails leads here, as
+        # none is sent once the answer has come and the SDK logs a close it
+        # could not make; this is for whatever else closing may raise.
         logger.debug("Failed to close the MCP session", exc_info=True)
         return result
 
