@@ -19,7 +19,7 @@ from app.env import (
 )
 from app.vector_store_logic import (
     build_tool_result_content,
-    build_vector_store_tool,
+    choose_vector_store_tools,
     parse_vector_store_ids,
 )
 
@@ -34,17 +34,13 @@ def get_vector_store_tools() -> list[dict]:
         list[dict]: A single-element list with the tool, or an empty list when the
         feature is unconfigured. A missing provider logs a warning and disables it.
     """
-    if not VECTOR_STORE_IDS or not parse_vector_store_ids(VECTOR_STORE_IDS):
+    tools = choose_vector_store_tools(
+        VECTOR_STORE_IDS, VECTOR_STORE_PROVIDER, VECTOR_STORE_TOOL_DESCRIPTION
+    )
+    if isinstance(tools, str):
+        logger.warning(tools)
         return []
-
-    if not VECTOR_STORE_PROVIDER:
-        logger.warning(
-            "VECTOR_STORE_IDS is set but VECTOR_STORE_PROVIDER is not; "
-            "the knowledge base search tool is disabled."
-        )
-        return []
-
-    return [build_vector_store_tool(VECTOR_STORE_TOOL_DESCRIPTION)]
+    return tools
 
 
 async def run_vector_store_search(query: str) -> str:

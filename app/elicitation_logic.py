@@ -30,6 +30,8 @@ from cobito import (
     replace_form_blocks,
     show_form_problems,
 )
+from litellm.types.utils import ChatCompletionMessageToolCall
+from mcp.types import InputRequiredResult
 
 # The message metadata event that holds a paused reply.
 ELICITATION_EVENT_TYPE = "collmbo_elicitation"
@@ -182,6 +184,47 @@ def build_question_blocks(
     if len(blocks) > _MAX_BLOCKS:
         return f"it has more fields than one Slack message can hold ({_MAX_BLOCKS})"
     return blocks
+
+
+def read_input_request(
+    result: InputRequiredResult,
+    *,
+    tool_call: ChatCompletionMessageToolCall,
+    server_name: str,
+) -> PausedCall | str:
+    """
+    Read a server's request for the user's input as a call to pause.
+
+    Args:
+        result (InputRequiredResult): The server's request.
+        tool_call (ChatCompletionMessageToolCall): The call it answers.
+        server_name (str): The server's name, to show who asks.
+
+    Returns:
+        PausedCall | str: The call to pause, or why Collmbo cannot ask for
+            the input in full.
+    """
+    # What a later call needs back; the result's `_meta` (the server's icons,
+    # say) would only take up the asking message's metadata.
+    dumped = result.model_dump(
+        mode="json",
+        by_alias=True,
+        exclude_none=True,
+        include={"input_requests", "request_state"},
+    )
+    questions = read_questions(dumped.get("inputRequests"))
+    if isinstance(questions, str):
+        return questions
+    blocks = build_question_blocks(server_name, questions)
+    if isinstance(blocks, str):
+        return blocks
+    return PausedCall(
+        tool_calls=(tool_call.model_dump(),),
+        server_name=server_name,
+        result=dumped,
+        questions=tuple(questions),
+        blocks=blocks,
+    )
 
 
 def _url_block(url: str, *, block_id: str) -> dict:

@@ -2,8 +2,9 @@
 This module contains logic related to LiteLLM.
 """
 
+import litellm
 from litellm.exceptions import MidStreamFallbackError, Timeout
-from litellm.types.utils import ModelResponse
+from litellm.types.utils import Choices, Message, ModelResponse
 
 
 def extract_delta_content(chunk: ModelResponse) -> str | None:
@@ -70,3 +71,24 @@ def is_model_timeout(error: BaseException) -> bool:
     if isinstance(error, MidStreamFallbackError):
         return isinstance(error.original_exception, Timeout)
     return isinstance(error, Timeout)
+
+
+def extract_message_from_chunks(chunks: list) -> Message | None:
+    """
+    Extracts the message from the chunks of the model response.
+
+    Args:
+        chunks (list): The list of chunks from the model response.
+
+    Returns:
+        Optional[Message]: The extracted message, or None if not found.
+    """
+    response = litellm.stream_chunk_builder(chunks)
+    if response is None:
+        raise RuntimeError(
+            "litellm.stream_chunk_builder returned None. "
+            "Check the stream data or API behavior."
+        )
+    if isinstance(response.choices[0], Choices):
+        return response.choices[0].message
+    return None

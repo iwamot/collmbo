@@ -35,8 +35,7 @@ from litellm.types.utils import ChatCompletionMessageToolCall, Function
 from app import tools_service, vector_store_service
 from app.mcp import config_service, oauth_tools_service, shared_tools_service
 from app.mcp.config_logic import normalize_mcp_config
-from app.tools_logic import load_classic_tools
-from app.tools_service import get_all_tools
+from app.tools_service import get_all_tools, load_classic_tools
 from app.vector_store_logic import SEARCH_FAILED_MESSAGE, VECTOR_STORE_TOOL_NAME
 from tests.vector_store_failures_test import FAILURES, PROVIDER, search
 

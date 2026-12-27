@@ -2,6 +2,12 @@ import json
 from copy import deepcopy
 from itertools import product
 
+from litellm.types.utils import (
+    ChatCompletionMessageCustomToolCall,
+    ChatCompletionMessageToolCall,
+    Message,
+)
+
 from app.tools_logic import (
     AbandonReply,
     ContinueReply,
@@ -14,9 +20,10 @@ from app.tools_logic import (
     is_mcp_tool_name,
     split_classic_tools_by_mcp_collision,
     split_classic_tools_by_reserved_name,
+    split_tool_calls,
     tool_display_name,
 )
-from tests.mcp.oauth_tools_logic_test import NAMES, read_by_hand
+from tests.mcp.tools_logic_test import NAMES, read_by_hand
 
 
 def test_a_name_is_an_mcp_tools_when_it_is_written_as_one():
@@ -187,3 +194,25 @@ def test_a_reply_is_abandoned_at_the_second_round_with_a_rejected_call():
             else:
                 assert isinstance(result, AbandonReply)
                 assert all(reason in result.message for reason in reasons)
+
+
+def test_the_function_calls_of_a_message_are_set_apart_in_order():
+    assert split_tool_calls(Message(content="hi")) == ([], [])
+    for size in range(1, 5):
+        for kinds in product(["function", "custom"], repeat=size):
+            calls = [
+                {"id": f"c{i}", "type": kind, kind: {"name": "f", rest: "{}"}}
+                for i, kind in enumerate(kinds)
+                for rest in ["arguments" if kind == "function" else "input"]
+            ]
+            message = Message(tool_calls=calls)
+            given = message.model_dump()
+            functions, others = split_tool_calls(message)
+            assert all(isinstance(c, ChatCompletionMessageToolCall) for c in functions)
+            assert all(
+                isinstance(c, ChatCompletionMessageCustomToolCall) for c in others
+            )
+            for parted, wanted in ((functions, "function"), (others, "custom")):
+                ids = [f"c{i}" for i, kind in enumerate(kinds) if kind == wanted]
+                assert [call.id for call in parted] == ids, kinds
+            assert message.model_dump() == given

@@ -41,6 +41,7 @@ from slack_sdk.web.async_client import AsyncWebClient
 
 from app.mcp import agentcore_service, config_service, oauth_tools_service
 from app.mcp import oauth_control_service as control
+from app.mcp.agentcore_logic import create_poller_key
 from app.mcp.client_service import MCPAuthorizationError, MCPConnectionError
 from app.mcp.config_logic import normalize_mcp_config
 from tests.reply_failures_test import ANY_SLACK_CALL
@@ -284,7 +285,7 @@ def test_what_the_person_ends_is_ended_even_if_the_home_tab_is_not_updated(
         if disables:
             oauth_tools_service.set_user_oauth_session(PERSON, SERVER, "token", 1)
         else:
-            key = agentcore_service.create_poller_key(PERSON, SERVER)
+            key = create_poller_key(PERSON, SERVER)
             agentcore_service.active_oauth_pollers[key] = (
                 agentcore_service.CancellableTokenPoller(lambda: None)
             )
@@ -336,7 +337,7 @@ def the_failure_comes_out(result: Result):
 
 
 def test_the_link_is_kept_to_be_shown_even_if_the_home_tab_is_not_updated():
-    key = agentcore_service.create_poller_key(PERSON, SERVER)
+    key = create_poller_key(PERSON, SERVER)
     agentcore_service.active_oauth_pollers[key] = (
         agentcore_service.CancellableTokenPoller(lambda: None)
     )

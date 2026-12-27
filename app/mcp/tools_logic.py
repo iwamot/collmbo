@@ -43,6 +43,36 @@ def build_mcp_tool_name(spec_name: str, auth_type: str, server_index: int) -> st
     return MCP_TOOL_NAME_SEPARATOR.join([auth_abbrev, str(server_index), spec_name])
 
 
+def parse_mcp_tool_name(tool_name: str) -> tuple[str, str, int]:
+    """
+    Parse a classic MCP tool name to extract its components.
+
+    Args:
+        tool_name (str): Classic tool name in format
+        "{auth_abbrev}_{server_index}_{spec_name}".
+
+    Only a name `build_mcp_tool_name` makes is read: the server index is
+    written as it does, in ASCII digits with no sign, padding, or leading
+    zero, so no two names read as the same tool.
+
+    Returns:
+        tuple[str, str, int]: Original spec name, auth type, and server index.
+        Returns ("", "", -1) if tool name format is invalid.
+    """
+    parts = tool_name.split(MCP_TOOL_NAME_SEPARATOR)
+    if len(parts) < 3:
+        return "", "", -1
+    abbreviation_to_auth_type = {v: k for k, v in AUTH_TYPE_ABBREVIATIONS.items()}
+    auth_type = abbreviation_to_auth_type.get(parts[0])
+    index = parts[1]
+    if auth_type is None or not (index.isascii() and index.isdigit()):
+        return "", "", -1
+    if index != str(int(index)):
+        return "", "", -1
+    # Everything after the server index is the original spec name.
+    return MCP_TOOL_NAME_SEPARATOR.join(parts[2:]), auth_type, int(index)
+
+
 def transform_mcp_spec_to_classic_tool(
     *,
     mcp_spec: Tool,

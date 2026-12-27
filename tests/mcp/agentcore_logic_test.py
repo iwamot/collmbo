@@ -2,9 +2,9 @@ from itertools import product
 
 from app.mcp.agentcore_logic import (
     create_agentcore_user_id,
+    create_poller_key,
     split_agentcore_user_id,
 )
-from app.mcp.agentcore_service import create_poller_key
 
 SLACK_USER_IDS = ["U12345678", "user123", "test_user", "", "日本"]
 # Random suffixes: secrets.token_hex() gives 64 hex characters, and shorter

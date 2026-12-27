@@ -33,3 +33,8 @@ def split_agentcore_user_id(agentcore_user_id: str) -> tuple[str, str]:
             characters as the verification code.
     """
     return agentcore_user_id[:-8], agentcore_user_id[-8:]
+
+
+def create_poller_key(user_id: str, server_name: str) -> str:
+    """Create a unique key for tracking pollers by user and server."""
+    return f"{user_id}:{server_name}"

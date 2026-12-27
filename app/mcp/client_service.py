@@ -45,11 +45,11 @@ from mcp.types import (
     ErrorData,
     InputRequiredResult,
     InputResponses,
-    TextContent,
     Tool,
 )
 
 from app.mcp.cache_logic import UNHINTED_LISTING_SECONDS, listing_lifetime_seconds
+from app.mcp.client_logic import failed_call_result
 
 logger = logging.getLogger(__name__)
 
@@ -305,7 +305,7 @@ async def call_tool(
                     result = await _send_call(client, name, arguments, None, state)
             except Exception as err:
                 logger.warning("MCP tool %s failed", name, exc_info=True)
-                result = _failed(err)
+                result = failed_call_result(err)
             return result
     except Exception as err:
         if not opened:
@@ -314,7 +314,7 @@ async def call_tool(
             # A request failing on the open session surfaces here, once the
             # session is closed, rather than where it was awaited.
             logger.warning("MCP tool %s failed", name, exc_info=True)
-            return _failed(err)
+            return failed_call_result(err)
         # The result is in hand, so what failed is closing the session, and
         # the answer stands: told of a failure, the model may call again a
         # tool that has already run. No request that fails leads here, as
@@ -322,14 +322,3 @@ async def call_tool(
         # could not make; this is for whatever else closing may raise.
         logger.debug("Failed to close the MCP session", exc_info=True)
         return result
-
-
-def _failed(error: BaseException) -> CallToolResult:
-    """The error result a call that failed gives the model."""
-    # The session's task group gathers the failure into a group of one.
-    while isinstance(error, BaseExceptionGroup) and error.exceptions:
-        error = error.exceptions[0]
-    return CallToolResult(
-        content=[TextContent(type="text", text=f"Tool execution failed: {error}")],
-        is_error=True,
-    )

@@ -12,10 +12,8 @@ from app.mcp.oauth_control_service import (
     get_user_oauth_urls,
     get_user_oauth_verification_codes,
 )
-from app.mcp.oauth_tools_service import (
-    get_user_oauth_mcp_tools,
-    get_user_oauth_sessions,
-)
+from app.mcp.oauth_tools_logic import session_tools_by_server
+from app.mcp.oauth_tools_service import get_user_oauth_sessions
 
 logger = logging.getLogger(__name__)
 
@@ -56,12 +54,13 @@ async def update_home_tab(
         error_message (str, optional): Error message to display.
     """
     user_tz = await get_user_timezone(client, user_id)
+    sessions = get_user_oauth_sessions(user_id)
     view = build_home_tab_view(
         mcp_config=get_mcp_config(),
         user_oauth_urls=get_user_oauth_urls(user_id),
         user_oauth_verification_codes=get_user_oauth_verification_codes(user_id),
-        user_oauth_sessions=get_user_oauth_sessions(user_id),
-        user_oauth_tools=get_user_oauth_mcp_tools(user_id),
+        user_oauth_sessions=sessions,
+        user_oauth_tools=session_tools_by_server(sessions),
         user_tz=user_tz,
         error_message=error_message,
     )

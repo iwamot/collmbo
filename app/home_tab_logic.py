@@ -22,7 +22,7 @@ from app.mcp.config_logic import (
     get_no_auth_servers_from_config,
     get_oauth_servers_from_config,
 )
-from app.mcp.oauth_control_service import OAUTH_URL_PROCESSING
+from app.mcp.oauth_tools_logic import OAUTH_URL_PROCESSING
 
 ENABLE_MCP_OAUTH_ACTION_PREFIX = "enable_mcp_oauth_"
 DISABLE_MCP_OAUTH_ACTION_PREFIX = "disable_mcp_oauth_"

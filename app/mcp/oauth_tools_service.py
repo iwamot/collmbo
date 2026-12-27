@@ -11,9 +11,13 @@ from mcp.types import InputRequiredResult, InputResponses
 from app.mcp.cache_logic import SHORTEST_LISTING_SECONDS, cache_partition
 from app.mcp.client_service import MCPAuthorizationError, call_tool, list_all_tools
 from app.mcp.config_service import get_oauth_server, get_oauth_server_index
-from app.mcp.oauth_tools_logic import create_bearer_auth_headers, is_session_not_expired
+from app.mcp.oauth_tools_logic import (
+    create_bearer_auth_headers,
+    expired_servers,
+    needs_tool_refresh,
+    reauthorization_required_error,
+)
 from app.mcp.tools_logic import render_tool_result, transform_mcp_spec_to_classic_tool
-from app.tools_logic import UserFacingError
 
 logger = logging.getLogger(__name__)
 
@@ -73,16 +77,6 @@ def get_user_oauth_sessions(user_id: str) -> dict[str, dict]:
     return user_oauth_sessions.get(user_id, {})
 
 
-def get_all_user_oauth_sessions() -> dict[str, dict[str, dict]]:
-    """
-    Get all user OAuth sessions.
-
-    Returns:
-        dict[str, dict[str, dict]]: All OAuth sessions indexed by user ID and server name.
-    """
-    return user_oauth_sessions
-
-
 def expire_old_oauth_sessions(user_id: str) -> None:
     """
     Remove expired OAuth sessions for a user.
@@ -90,11 +84,9 @@ def expire_old_oauth_sessions(user_id: str) -> None:
     Args:
         user_id (str): The user ID.
     """
-    all_sessions = get_user_oauth_sessions(user_id)
-    current_time = int(time.time())
-    for server_name, session in list(all_sessions.items()):
-        if not is_session_not_expired(session, current_time):
-            clear_user_oauth_session(user_id, server_name)
+    sessions = get_user_oauth_sessions(user_id)
+    for server_name in expired_servers(sessions, int(time.time())):
+        clear_user_oauth_session(user_id, server_name)
 
 
 def set_user_oauth_mcp_tools(
@@ -129,41 +121,6 @@ def get_user_oauth_session_for_server(user_id: str, server_name: str) -> dict:
     if user_id in user_oauth_sessions and server_name in user_oauth_sessions[user_id]:
         return user_oauth_sessions[user_id][server_name]
     return {}
-
-
-def get_user_oauth_mcp_tools(user_id: str) -> dict[str, list[dict]]:
-    """
-    Get all OAuth MCP tools for a user across all servers.
-
-    Args:
-        user_id (str): The user ID.
-
-    Returns:
-        dict: Tools grouped by server name.
-    """
-    sessions = get_user_oauth_sessions(user_id)
-    return {
-        server_name: session.get("tools", [])
-        for server_name, session in sessions.items()
-    }
-
-
-def get_flattened_user_oauth_mcp_tools(user_id: str) -> list[dict]:
-    """
-    Get flattened OAuth MCP tools for a user.
-    This function is only called for DM conversations.
-
-    Args:
-        user_id (str): User ID for authenticated tools.
-
-    Returns:
-        list[dict]: List of OAuth MCP tools in classic format.
-    """
-    result: list[dict] = []
-    oauth_tools_map = get_user_oauth_mcp_tools(user_id)
-    for tools in oauth_tools_map.values():
-        result.extend(tools)
-    return result
 
 
 async def fetch_mcp_oauth_tools(
@@ -226,9 +183,7 @@ async def refresh_oauth_mcp_tools() -> None:
     now = time.monotonic()
     for user_id, sessions in list(user_oauth_sessions.items()):
         for server_name, session in list(sessions.items()):
-            if not is_session_not_expired(session, int(time.time())):
-                continue
-            if session.get("tools_due_at", now) > now:
+            if not needs_tool_refresh(session, timestamp=int(time.time()), now=now):
                 continue
             server_index = get_oauth_server_index(server_name)
             if server_index is None:
@@ -303,20 +258,4 @@ async def process_oauth_mcp_tool_call(
         return result
     return render_tool_result(
         result, upload_files=server_config.get("upload_files") is True
-    )
-
-
-def reauthorization_required_error(server_name: str) -> UserFacingError:
-    """
-    Builds the error raised when a user has no usable OAuth session for a server.
-
-    Args:
-        server_name (str): The MCP server name.
-
-    Returns:
-        UserFacingError: The error telling the user how to re-authorize.
-    """
-    return UserFacingError(
-        f":warning: Authentication error for {server_name}. "
-        "Please visit the Home tab to re-authorize."
     )

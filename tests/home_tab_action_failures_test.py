@@ -28,6 +28,7 @@ from app.bolt_listeners import (
 )
 from app.mcp import agentcore_service, config_service, oauth_tools_service
 from app.mcp import oauth_control_service as control
+from app.mcp.agentcore_logic import create_poller_key
 from app.mcp.config_logic import normalize_mcp_config
 from tests.home_tab_failures_test import ENDS, ERROR, HomeSlack
 from tests.oauth_enable_failures_test import Identity, list_tools
@@ -75,7 +76,7 @@ def waiting() -> agentcore_service.CancellableTokenPoller:
     control.set_user_oauth_url(PERSON, SERVER, LINK)
     control.set_user_oauth_oauth_verification_code(PERSON, SERVER, "12345678")
     poller = agentcore_service.CancellableTokenPoller(lambda: None)
-    key = agentcore_service.create_poller_key(PERSON, SERVER)
+    key = create_poller_key(PERSON, SERVER)
     agentcore_service.active_oauth_pollers[key] = poller
     return poller
 

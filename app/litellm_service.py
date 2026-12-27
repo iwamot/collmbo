@@ -14,8 +14,6 @@ from cobito import ReplyEvent, TextDelta, Thinking
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
-    Choices,
-    Message,
     ModelResponse,
 )
 
@@ -30,6 +28,7 @@ from app.env import (
 )
 from app.litellm_logic import (
     extract_delta_content,
+    extract_message_from_chunks,
     is_final_chunk,
     is_reasoning_chunk,
 )
@@ -40,10 +39,10 @@ from app.tools_logic import (
     RejectedToolCallsError,
     collect_tool_names,
     decide_after_tool_calls,
+    split_tool_calls,
 )
 from app.tools_service import (
     PauseReply,
-    function_tool_calls,
     get_all_tools,
     process_tool_calls,
 )
@@ -228,7 +227,9 @@ async def stream_reply_events(
             assistant_message["tool_calls"] = response_message.model_dump()[
                 "tool_calls"
             ]
-            tool_calls = function_tool_calls(response_message)
+            tool_calls, skipped = split_tool_calls(response_message)
+            for skipped_call in skipped:
+                logger.warning("Skipped non-function tool call: %s", skipped_call)
 
         rejections: list[str] = []
         async with aclosing(
@@ -254,24 +255,3 @@ async def stream_reply_events(
                 raise RejectedToolCallsError(message)
             case ContinueReply(rejected_tool_rounds=rounds):
                 rejected_tool_rounds = rounds
-
-
-def extract_message_from_chunks(chunks: list) -> Message | None:
-    """
-    Extracts the message from the chunks of the model response.
-
-    Args:
-        chunks (list): The list of chunks from the model response.
-
-    Returns:
-        Optional[Message]: The extracted message, or None if not found.
-    """
-    response = litellm.stream_chunk_builder(chunks)
-    if response is None:
-        raise RuntimeError(
-            "litellm.stream_chunk_builder returned None. "
-            "Check the stream data or API behavior."
-        )
-    if isinstance(response.choices[0], Choices):
-        return response.choices[0].message
-    return None
