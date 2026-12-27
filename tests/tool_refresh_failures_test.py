@@ -19,13 +19,12 @@ check, with the failure over, brings the new tools of every server.
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 from contextlib import AsyncExitStack
 from copy import deepcopy
 
 import httpx2
 import pytest
-from footfault import Boundary, Call, Case, cases, check, raises, returns
+from footfault import Call, Failure, Patch, Result, check, run
 from mcp.server.mcpserver import MCPServer
 from starlette.applications import Starlette
 
@@ -44,14 +43,6 @@ SIGNED_IN = ("desk", "notes")
 # Each server at a port of its own, which its guard against DNS rebinding
 # accepts.
 PORTS = {name: 8000 + i for i, name in enumerate((*SHARED, *SIGNED_IN))}
-
-ONCE = [
-    raises(lambda: httpx2.ConnectError("connection refused")),
-    raises(lambda: httpx2.ReadTimeout("timed out")),
-    raises(lambda: httpx2.RemoteProtocolError("peer closed connection")),
-    returns("401", lambda: httpx2.Response(401)),
-    returns("503", lambda: httpx2.Response(503)),
-]
 
 
 class Clock:
@@ -76,9 +67,11 @@ def in_first_check(*_: object, **__: object) -> bool:
 
 # What fails a request is over by the next check.
 ANY_REQUEST = [
-    dataclasses.replace(failure, when=in_first_check, lasting=lasting)
-    for failure in ONCE
-    for lasting in (False, True)
+    Failure(httpx2.ConnectError("connection refused"), when=in_first_check),
+    Failure(httpx2.ReadTimeout("timed out"), when=in_first_check),
+    Failure(httpx2.RemoteProtocolError("peer closed connection"), when=in_first_check),
+    Failure(httpx2.Response(401), label="401", when=in_first_check),
+    Failure(httpx2.Response(503), label="503", when=in_first_check),
 ]
 
 
@@ -178,47 +171,47 @@ def test_a_failed_listing_costs_only_its_server_until_the_next_check(
     loaded = dict(shared_tools_service._loaded)
     sessions = deepcopy(oauth_tools_service.user_oauth_sessions[PERSON])
 
-    def before() -> None:
+    def go_stale() -> None:
         clock.now = LONGEST_LISTING_SECONDS
         monkeypatch.setattr(shared_tools_service, "_loaded", dict(loaded))
         oauth_tools_service.user_oauth_sessions[PERSON] = deepcopy(sessions)
         forget_listings()
 
-    runs = cases(
+    runs = run(
         lambda: asyncio.run(with_servers("new", 2)),
-        [Boundary(httpx2.ASGITransport, "handle_async_request", failures=ANY_REQUEST)],
-        before=before,
+        [Patch(httpx2.ASGITransport.handle_async_request, failures=ANY_REQUEST)],
+        reset=[go_stale],
     )
     new = {name: [f"{name}_new"] for name in PORTS}
     happy = next(runs)
-    assert happy.result == [new, new]
+    assert happy.return_value == [new, new]
 
-    def hit(case: Case) -> set[str]:
-        return {server_of(call) for call in case.failed_calls}
+    def hit(result: Result) -> set[str]:
+        return {server_of(call) for call in result.failed_calls()}
 
-    def a_failure_costs_only_the_server_it_hit(case: Case):
-        first, _ = case.result
+    def a_failure_costs_only_the_server_it_hit(result: Result):
+        first, _ = result.return_value
         for name in PORTS:
-            if name not in hit(case):
+            if name not in hit(result):
                 assert first[name] == new[name], name
 
     def a_server_that_was_hit_gives_its_new_tools_or_those_it_has_meanwhile(
-        case: Case,
+        result: Result,
     ):
-        first, _ = case.result
+        first, _ = result.return_value
         for name in PORTS:
             # A server a person signed in to keeps the tools it had; one
             # Collmbo authenticates itself gives none.
             meanwhile = [] if name in SHARED else old[name]
-            if name in hit(case):
+            if name in hit(result):
                 assert first[name] in (meanwhile, new[name]), name
 
-    def the_person_stays_signed_in(case: Case):
+    def the_person_stays_signed_in(result: Result):
         signed_in = oauth_tools_service.get_user_oauth_sessions(PERSON)
         assert set(signed_in) == set(SIGNED_IN)
 
-    def the_next_check_brings_the_new_tools_of_every_server(case: Case):
-        _, second = case.result
+    def the_next_check_brings_the_new_tools_of_every_server(result: Result):
+        _, second = result.return_value
         assert second == new
 
     check(

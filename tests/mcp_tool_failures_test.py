@@ -4,8 +4,9 @@ The tools of a server Collmbo authenticates itself are loaded, and the
 model's call to one is processed, as they are for a reply. The server is a
 real MCP server running in the test's own process, reached over HTTP
 through ASGI, so every request the client makes reaches it as it would over
-the network. Each run fails exactly one of the requests, or the server's
-clock its tool reads, at every position and in every way it can fail.
+the network. Each run fails one of the requests, at every position and in
+every way it can fail, or that one and every later one, or the server's
+clock its tool reads.
 
 A server whose tools cannot be loaded gives no tools, and nothing raises.
 Once the tools are loaded, the call raises only when its session cannot be
@@ -26,7 +27,7 @@ from typing import Annotated, NamedTuple
 
 import httpx2
 import pytest
-from footfault import Boundary, Case, cases, check, only_when, raises
+from footfault import Failure, Patch, Result, check, run
 from litellm.types.utils import ChatCompletionMessageToolCall, Function
 from mcp.server.caching import CacheHint
 from mcp.server.mcpserver import Context, MCPServer
@@ -111,12 +112,12 @@ def serve_rerouted() -> tuple[Starlette, Callable[[], None]]:
 # How a request fails: it cannot connect, the answer does not come in time,
 # or the connection is cut while it comes.
 ANY_REQUEST = [
-    raises(lambda: httpx2.ConnectError("connection refused")),
-    raises(lambda: httpx2.ReadTimeout("timed out")),
-    raises(lambda: httpx2.RemoteProtocolError("peer closed connection")),
+    Failure(httpx2.ConnectError("connection refused")),
+    Failure(httpx2.ReadTimeout("timed out")),
+    Failure(httpx2.RemoteProtocolError("peer closed connection")),
 ]
 # How the tool fails on the server.
-TOOL_FAILURE = raises(lambda: RuntimeError("the clock stopped"))
+TOOL_FAILURE = Failure(RuntimeError("the clock stopped"))
 
 
 def method(request: object) -> str | None:
@@ -194,7 +195,7 @@ def test_one_failed_request_leaves_no_tools_or_one_answer_or_a_raise(
                 return Outcome(names, messages, error)
             return Outcome(names, messages, None)
 
-    def before() -> None:
+    def forget_the_tools() -> None:
         # Every run loads the tools afresh, and lists them again for the
         # call, so its requests line up with the first run's.
         monkeypatch.setattr(shared_tools_service, "_loaded", {})
@@ -202,20 +203,20 @@ def test_one_failed_request_leaves_no_tools_or_one_answer_or_a_raise(
             client_service, "_LISTINGS", type(client_service._LISTINGS)()
         )
 
-    boundaries = [
-        Boundary(httpx2.AsyncClient, "send", failures=ANY_REQUEST),
-        Boundary(clock, "read", failures=[TOOL_FAILURE]),
+    patches = [
+        Patch(httpx2.AsyncClient.send, failures=ANY_REQUEST),
+        Patch(clock.read, failures=[TOOL_FAILURE]),
     ]
-    runs = cases(load_and_call, boundaries, before=before)
+    runs = run(load_and_call, patches, reset=[forget_the_tools])
     happy = next(runs)
-    names, messages, raised = happy.result
+    names, messages, raised = happy.return_value
     assert raised is None
     assert len(names) == 1
     assert [message["content"] for message in messages] == ["09:30"]
     sends = [
         (index, method(call.args[1]))
-        for index, call in enumerate(happy.calls)
-        if call.boundary.name == "send"
+        for index, call in enumerate(happy.calls())
+        if call.function == httpx2.AsyncClient.send
     ]
     # The tools are loaded in a session of their own, then the call opens
     # another, lists the tools in it, and calls the tool: once more when it
@@ -233,58 +234,58 @@ def test_one_failed_request_leaves_no_tools_or_one_answer_or_a_raise(
         index for index, sent in sends if sent in ("initialize", "server/discover")
     )
 
-    def failed_at(case: Case[Outcome]) -> int:
-        assert case.failed_at is not None
-        return case.failed_at
+    def failed_at(result: Result[Outcome]) -> int:
+        return next(i for i, call in enumerate(result.calls()) if call.failure)
 
-    def listing_failed(case: Case[Outcome]) -> bool:
-        return failed_at(case) < second_session and not case.result.names
+    def listing_failed(result: Result[Outcome]) -> bool:
+        return failed_at(result) < second_session and not result.return_value.names
 
-    def session_opened(case: Case[Outcome]) -> bool:
-        return not listing_failed(case) and failed_at(case) != second_session
+    def session_opened(result: Result[Outcome]) -> bool:
+        return not listing_failed(result) and failed_at(result) != second_session
 
-    def answer(case: Case[Outcome]) -> str:
-        messages = case.result.messages
+    def answer(result: Result[Outcome]) -> str:
+        messages = result.return_value.messages
         assert len(messages) == 1, messages
         return messages[0]["content"]
 
     # The listing failed: the server gives no tools for now.
     def a_server_whose_tools_cannot_be_loaded_adds_nothing_and_nothing_raises(
-        case: Case[Outcome],
+        result: Result[Outcome],
     ):
-        only_when(listing_failed(case))
-        assert case.result.messages == [] and case.result.raised is None
+        if listing_failed(result):
+            assert (
+                result.return_value.messages == []
+                and result.return_value.raised is None
+            )
 
-    def only_a_failed_listing_leaves_no_tools(case: Case[Outcome]):
-        only_when(not listing_failed(case))
-        assert case.result.names
+    def only_a_failed_listing_leaves_no_tools(result: Result[Outcome]):
+        if not listing_failed(result):
+            assert result.return_value.names
 
-    def the_call_raises_only_when_its_session_cannot_be_opened(case: Case[Outcome]):
-        only_when(not listing_failed(case))
-        opening = failed_at(case) == second_session
-        assert (case.result.raised is not None) == opening
+    def the_call_raises_only_when_its_session_cannot_be_opened(result: Result[Outcome]):
+        if not listing_failed(result):
+            opening = failed_at(result) == second_session
+            assert (result.return_value.raised is not None) == opening
 
     def once_its_session_opened_the_model_is_answered_exactly_once(
-        case: Case[Outcome],
+        result: Result[Outcome],
     ):
-        only_when(session_opened(case))
-        assert len(case.result.messages) == 1, case.result.messages
+        if session_opened(result):
+            assert len(result.return_value.messages) == 1, result.return_value.messages
 
-    def a_tool_that_failed_answers_with_the_failure(case: Case[Outcome]):
-        only_when(session_opened(case))
-        only_when(case.failure is TOOL_FAILURE)
-        content = answer(case)
-        assert "Error executing tool" in content, content
+    def a_tool_that_failed_answers_with_the_failure(result: Result[Outcome]):
+        if session_opened(result) and TOOL_FAILURE in result.failures():
+            content = answer(result)
+            assert "Error executing tool" in content, content
 
     # Every request that can fail does so before the answer comes. The client
     # keeps an answer it has when closing the session fails (`call_tool`),
     # which no run here reaches: a request that came to fail there would
     # break this promise, and that case would need a promise of its own.
-    def a_request_that_failed_answers_with_the_failure(case: Case[Outcome]):
-        only_when(session_opened(case))
-        only_when(case.failure is not TOOL_FAILURE)
-        content = answer(case)
-        assert "Tool execution failed" in content, content
+    def a_request_that_failed_answers_with_the_failure(result: Result[Outcome]):
+        if session_opened(result) and TOOL_FAILURE not in result.failures():
+            content = answer(result)
+            assert "Tool execution failed" in content, content
 
     check(
         runs,
