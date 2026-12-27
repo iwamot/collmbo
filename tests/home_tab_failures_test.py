@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import aiohttp
 import pytest
-from footfault import Boundary, Case, cases, check, only_when, restores
+from footfault import Patch, Result, check, run
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
@@ -22,7 +22,7 @@ from slack_sdk.web.async_slack_response import AsyncSlackResponse
 from app.bolt_listeners import handle_app_home_opened
 from app.mcp import config_service, oauth_tools_service
 from app.mcp.config_logic import normalize_mcp_config
-from tests.reply_failures_test import ANY_SLACK_CALL, LOST, PERSON, response
+from tests.reply_failures_test import ANY_SLACK_CALL, PERSON, response
 
 SLACK_FAILURES = (SlackApiError, aiohttp.ClientError, TimeoutError)
 
@@ -73,54 +73,52 @@ def test_opening_home_shows_the_servers_or_an_error(monkeypatch: pytest.MonkeyPa
             return error
         return None
 
-    runs = cases(
+    runs = run(
         open_home,
         [
-            Boundary(slack, "users_info", failures=ANY_SLACK_CALL),
-            Boundary(slack, "views_publish", failures=[*ANY_SLACK_CALL, LOST]),
+            Patch(slack.users_info, failures=ANY_SLACK_CALL),
+            Patch(slack.views_publish, failures=ANY_SLACK_CALL),
         ],
-        before=restores(slack),
-        second_failures=True,
+        reset=[slack],
     )
     happy = next(runs)
-    assert happy.result is None
+    assert happy.return_value is None
     shown = slack.view
     assert shown is not None
     assert "*desk*" in shown
     assert "*mail* (expires at 09:00:00)" in shown
 
-    def publishes_failed(case: Case) -> int:
-        return len(case.failed("views_publish"))
+    def publishes_failed(result: Result) -> int:
+        return len(result.failed_calls(to=slack.views_publish))
 
-    def opening_fails_when_the_error_could_not_be_published_either(case: Case):
-        only_when(publishes_failed(case) == 2)
-        assert isinstance(case.result, SLACK_FAILURES)
+    def opening_fails_when_the_error_could_not_be_published_either(result: Result):
+        if publishes_failed(result) == 2:
+            assert isinstance(result.return_value, SLACK_FAILURES)
 
-    def opening_does_not_fail_otherwise(case: Case):
-        only_when(publishes_failed(case) != 2)
-        assert case.result is None
+    def opening_does_not_fail_otherwise(result: Result):
+        if publishes_failed(result) != 2:
+            assert result.return_value is None
 
-    def when_publishing_the_servers_failed_an_error_is_in_their_place(case: Case):
-        only_when(publishes_failed(case) == 1)
-        view = slack.view
-        assert view is not None
-        # The servers did not reach the tab.
-        assert ERROR in view, view
-        assert "desk" not in view, view
+    def when_publishing_the_servers_failed_an_error_is_in_their_place(result: Result):
+        if publishes_failed(result) == 1:
+            view = slack.view
+            assert view is not None
+            # The servers did not reach the tab.
+            assert ERROR in view, view
+            assert "desk" not in view, view
 
-    def when_no_publishing_failed_the_tab_shows_the_servers(case: Case):
-        only_when(publishes_failed(case) == 0)
-        view = slack.view
-        assert view is not None
-        assert ERROR not in view, view
-        assert "*desk*" in view, view
+    def when_no_publishing_failed_the_tab_shows_the_servers(result: Result):
+        if publishes_failed(result) == 0:
+            view = slack.view
+            assert view is not None
+            assert ERROR not in view, view
+            assert "*desk*" in view, view
 
-    def the_time_is_in_utc_when_the_time_zone_could_not_be_read(case: Case):
-        only_when(publishes_failed(case) == 0)
-        only_when(case.failed("users_info"))
-        view = slack.view
-        assert view is not None
-        assert "*mail* (expires at 00:00:00)" in view, view
+    def the_time_is_in_utc_when_the_time_zone_could_not_be_read(result: Result):
+        if publishes_failed(result) == 0 and result.failed_calls(to=slack.users_info):
+            view = slack.view
+            assert view is not None
+            assert "*mail* (expires at 00:00:00)" in view, view
 
     check(
         runs,

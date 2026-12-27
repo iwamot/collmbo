@@ -22,7 +22,7 @@ from collections.abc import Mapping
 
 import pytest
 from cobito import ParentMentions
-from footfault import Boundary, Case, cases, check, restores
+from footfault import Patch, Result, check, run
 from slack_bolt.context.async_context import AsyncBoltContext
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
@@ -87,37 +87,36 @@ def test_a_post_the_bot_cannot_tell_is_for_it_leaves_nothing(
             }
             await respond_to_new_post(context=context, payload=payload, client=slack)
 
-    put_back = restores(slack, answered)
-
-    def before() -> None:
-        put_back()
+    def forget_the_thread() -> None:
         monkeypatch.setattr(bolt_listeners, "_parent_mentions", ParentMentions())
 
-    boundaries = [
-        Boundary(slack, "conversations_history", failures=ANY_SLACK_CALL),
-        Boundary(bolt_listeners, "answer_in_thread", answer=answer),
+    patches = [
+        Patch(slack.conversations_history, failures=ANY_SLACK_CALL),
+        Patch(bolt_listeners.answer_in_thread, fake=answer),
     ]
-    runs = cases(post_twice, boundaries, before=before)
+    runs = run(post_twice, patches, reset=[slack, answered, forget_the_thread])
     happy = next(runs)
-    assert happy.result is None
+    assert happy.return_value is None
     assert answered == (POSTS if bots else [])
     assert slack.text() == ""
 
-    # The read failed for the first post only: the second reads again.
-    def the_read_fails_for_the_first_post_only(case: Case[None]):
-        assert case.failed_at == 0
+    # Either the first read fails, or both do.
+    def a_failed_read_is_made_again_for_the_next_post(result: Result[None]):
+        assert len(result.calls(to=slack.conversations_history)) == len(POSTS)
 
-    def only_the_next_post_is_answered_and_only_in_the_bots_thread(case: Case[None]):
-        assert answered == (POSTS[1:] if bots else [])
+    def only_a_post_whose_parent_was_read_is_answered_and_only_in_the_bots_thread(
+        result: Result[None],
+    ):
+        assert answered == (POSTS[len(result.failed_calls()) :] if bots else [])
 
-    def nothing_is_left_in_slack(case: Case[None]):
+    def nothing_is_left_in_slack(result: Result[None]):
         assert slack.text() == ""
         assert not slack.reacted
 
     checked = check(
         runs,
-        the_read_fails_for_the_first_post_only,
-        only_the_next_post_is_answered_and_only_in_the_bots_thread,
+        a_failed_read_is_made_again_for_the_next_post,
+        only_a_post_whose_parent_was_read_is_answered_and_only_in_the_bots_thread,
         nothing_is_left_in_slack,
     )
-    assert checked == len(ANY_SLACK_CALL)
+    assert checked == 2 * len(ANY_SLACK_CALL)

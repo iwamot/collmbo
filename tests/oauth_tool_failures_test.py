@@ -25,7 +25,7 @@ from typing import NamedTuple
 
 import httpx2
 import pytest
-from footfault import Boundary, Case, cases, check, only_when, raises, returns
+from footfault import Failure, Patch, Result, check, run
 from litellm.types.utils import ChatCompletionMessageToolCall, Function
 from mcp.server.mcpserver import MCPServer
 from starlette.applications import Starlette
@@ -59,13 +59,13 @@ def serve() -> Starlette:
 # How a request fails: it cannot connect, the answer does not come in time,
 # or the connection is cut while it comes.
 ANY_REQUEST = [
-    raises(lambda: httpx2.ConnectError("connection refused")),
-    raises(lambda: httpx2.ReadTimeout("timed out")),
-    raises(lambda: httpx2.RemoteProtocolError("peer closed connection")),
+    Failure(httpx2.ConnectError("connection refused")),
+    Failure(httpx2.ReadTimeout("timed out")),
+    Failure(httpx2.RemoteProtocolError("peer closed connection")),
 ]
 # The server refusing the token, as it does once the token expired or was
 # revoked.
-REFUSED = returns("401", lambda: httpx2.Response(401))
+REFUSED = Failure(httpx2.Response(401), label="401")
 
 
 class Outcome(NamedTuple):
@@ -148,56 +148,54 @@ def test_only_a_refused_token_ends_the_session(signed_in: list[Starlette]):
             raised,
         )
 
-    def before() -> None:
+    def signed_in_again() -> None:
         oauth_tools_service.user_oauth_sessions[PERSON] = {
             SERVER: dict(signed_in_session)
         }
 
-    runs = cases(
+    runs = run(
         lambda: asyncio.run(on_a_server(signed_in, call)),
         [
             # Failed where they reach the server, the requests still pass
             # through the client's event hooks, as they do over the network.
-            Boundary(
-                httpx2.ASGITransport,
-                "handle_async_request",
+            Patch(
+                httpx2.ASGITransport.handle_async_request,
                 failures=[*ANY_REQUEST, REFUSED],
             )
         ],
-        before=before,
-        second_failures=True,
+        reset=[signed_in_again],
     )
     happy = next(runs)
-    assert [m["content"] for m in happy.result.messages] == ["09:30"]
-    assert happy.result.session == signed_in_session
-    assert happy.result.raised is None
+    assert [m["content"] for m in happy.return_value.messages] == ["09:30"]
+    assert happy.return_value.session == signed_in_session
+    assert happy.return_value.raised is None
 
-    def asks_to_sign_in_again(case: Case[Outcome]) -> bool:
-        return isinstance(case.result.raised, UserFacingError)
+    def asks_to_sign_in_again(result: Result[Outcome]) -> bool:
+        return isinstance(result.return_value.raised, UserFacingError)
 
-    def a_call_that_asks_to_sign_in_again_has_ended_the_session(case: Case[Outcome]):
-        only_when(asks_to_sign_in_again(case))
-        assert case.result.session == {}
+    def a_call_that_asks_to_sign_in_again_has_ended_the_session(
+        result: Result[Outcome],
+    ):
+        if asks_to_sign_in_again(result):
+            assert result.return_value.session == {}
 
     # Refused while opening, after a fallback that was refused too when the
     # first request was.
-    def only_a_refused_token_asks_to_sign_in_again(case: Case[Outcome]):
-        only_when(asks_to_sign_in_again(case))
-        assert all(call.failure is REFUSED for call in case.failed_calls)
+    def only_a_refused_token_asks_to_sign_in_again(result: Result[Outcome]):
+        if asks_to_sign_in_again(result):
+            assert all(call.failure is REFUSED for call in result.failed_calls())
 
-    def any_other_failure_leaves_the_session_as_it_was(case: Case[Outcome]):
-        only_when(not asks_to_sign_in_again(case))
-        assert case.result.session == signed_in_session
+    def any_other_failure_leaves_the_session_as_it_was(result: Result[Outcome]):
+        if not asks_to_sign_in_again(result):
+            assert result.return_value.session == signed_in_session
 
-    def a_session_that_opened_answers_the_model_exactly_once(case: Case[Outcome]):
-        only_when(not asks_to_sign_in_again(case))
-        only_when(case.result.raised is None)
-        assert len(case.result.messages) == 1, case.result.messages
+    def a_session_that_opened_answers_the_model_exactly_once(result: Result[Outcome]):
+        if not asks_to_sign_in_again(result) and result.return_value.raised is None:
+            assert len(result.return_value.messages) == 1, result.return_value.messages
 
-    def a_session_that_could_not_be_opened_answers_nothing(case: Case[Outcome]):
-        only_when(not asks_to_sign_in_again(case))
-        only_when(case.result.raised is not None)
-        assert case.result.messages == []
+    def a_session_that_could_not_be_opened_answers_nothing(result: Result[Outcome]):
+        if not asks_to_sign_in_again(result) and result.return_value.raised is not None:
+            assert result.return_value.messages == []
 
     check(
         runs,

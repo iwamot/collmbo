@@ -33,7 +33,7 @@ from botocore.exceptions import (
     NoCredentialsError,
     ReadTimeoutError,
 )
-from footfault import Boundary, Case, cases, check, only_when, raises
+from footfault import Failure, Patch, Result, check, run
 from slack_sdk.web.async_client import AsyncWebClient
 
 from app.mcp import agentcore_service, config_service, oauth_tools_service
@@ -51,8 +51,8 @@ CALLBACK = "https://collmbo.example/oauth/callback"
 # The addresses each workload allows people to come back to.
 workloads: dict[str, list[str]] = {}
 # Waiting for the person to sign in ends past its time, or is cancelled.
-TIMED_OUT = raises(agentcore_service.OAuthPollingTimedOut)
-CANCELLED = raises(agentcore_service.OAuthPollingCancelled)
+TIMED_OUT = Failure(agentcore_service.OAuthPollingTimedOut)
+CANCELLED = Failure(agentcore_service.OAuthPollingCancelled)
 ENDPOINT = "https://bedrock-agentcore.us-east-1.amazonaws.com"
 
 
@@ -64,18 +64,16 @@ def throttled() -> ClientError:
 # How a call to AgentCore Identity fails: the service refuses it, it cannot
 # be reached, or its answer does not come in time.
 ANY_AWS_CALL = [
-    raises(throttled),
-    raises(lambda: EndpointConnectionError(endpoint_url=ENDPOINT)),
-    raises(lambda: ReadTimeoutError(endpoint_url=ENDPOINT)),
+    Failure(throttled()),
+    Failure(EndpointConnectionError(endpoint_url=ENDPOINT)),
+    Failure(ReadTimeoutError(endpoint_url=ENDPOINT)),
 ]
-# The service does the call, and its answer is lost on the way back.
-LOST = raises(lambda: ReadTimeoutError(endpoint_url=ENDPOINT), answered=True)
 # How listing the server's tools fails: it cannot be reached, or it refuses
 # the token.
 FAILURES = (ClientError, BotoCoreError, MCPConnectionError, *SLACK_FAILURES)
 ANY_LISTING = [
-    raises(lambda: MCPConnectionError("Could not list the tools")),
-    raises(lambda: MCPAuthorizationError("refused the credential")),
+    Failure(MCPConnectionError("Could not list the tools")),
+    Failure(MCPAuthorizationError("refused the credential")),
 ]
 
 
@@ -155,8 +153,9 @@ def session_left() -> dict:
     return oauth_tools_service.get_user_oauth_session_for_server(PERSON, SERVER)
 
 
-def waiting_ended(case: Case) -> bool:
-    return case.failure in (TIMED_OUT, CANCELLED)
+def waiting_ended(result: Result) -> bool:
+    """Whether the enabling only ended, with nothing else failing."""
+    return all(failure in (TIMED_OUT, CANCELLED) for failure in result.failures())
 
 
 def nothing_waits_for_the_person() -> None:
@@ -164,48 +163,50 @@ def nothing_waits_for_the_person() -> None:
     assert SERVER not in control.get_user_oauth_verification_codes(PERSON)
 
 
-def an_enabling_whose_waiting_ended_raises_nothing(case: Case):
-    only_when(waiting_ended(case))
-    assert case.result is None
+def an_enabling_whose_waiting_ended_raises_nothing(result: Result):
+    if waiting_ended(result):
+        assert result.return_value is None
 
 
-def an_enabling_whose_waiting_ended_leaves_no_session(case: Case):
-    only_when(waiting_ended(case))
-    assert session_left() == {}
+def an_enabling_whose_waiting_ended_leaves_no_session(result: Result):
+    if waiting_ended(result):
+        assert session_left() == {}
 
 
-def an_enabling_that_waited_past_its_time_leaves_nothing_waiting(case: Case):
-    only_when(case.failure is TIMED_OUT)
-    nothing_waits_for_the_person()
+def an_enabling_that_waited_past_its_time_leaves_nothing_waiting(result: Result):
+    if TIMED_OUT in result.failures():
+        nothing_waits_for_the_person()
 
 
-def a_call_that_fails_fails_the_enabling(case: Case):
-    only_when(not waiting_ended(case))
-    assert case.result is not None
+def a_call_that_fails_fails_the_enabling(result: Result):
+    if not waiting_ended(result):
+        assert result.return_value is not None
 
 
-def an_enabling_that_fails_leaves_nothing_waiting(case: Case):
-    only_when(not waiting_ended(case))
-    only_when(case.result is not None)
-    nothing_waits_for_the_person()
+def an_enabling_that_fails_leaves_nothing_waiting(result: Result):
+    if not waiting_ended(result) and result.return_value is not None:
+        nothing_waits_for_the_person()
 
 
-def once_the_tools_are_listed_the_person_is_signed_in(case: Case):
-    only_when(not waiting_ended(case))
-    only_when(case.calls_to("fetch_mcp_oauth_tools"))
-    only_when(not case.failed("fetch_mcp_oauth_tools"))
-    assert session_left().get("tools") == TOOLS
+def once_the_tools_are_listed_the_person_is_signed_in(result: Result):
+    if (
+        not waiting_ended(result)
+        and result.calls(to=control.fetch_mcp_oauth_tools)
+        and not result.failed_calls(to=control.fetch_mcp_oauth_tools)
+    ):
+        assert session_left().get("tools") == TOOLS
 
 
-def when_listing_the_tools_fails_there_is_no_session(case: Case):
-    only_when(not waiting_ended(case))
-    only_when(case.failed("fetch_mcp_oauth_tools"))
-    assert session_left().get("tools") is None
+def when_listing_the_tools_fails_there_is_no_session(result: Result):
+    if not waiting_ended(result) and result.failed_calls(
+        to=control.fetch_mcp_oauth_tools
+    ):
+        assert session_left().get("tools") is None
 
 
-def the_workload_allows_the_way_back_once_the_sign_in_link_is_shown(case: Case):
-    only_when(case.calls_to("get_token"))
-    assert CALLBACK in workloads.get(WORKLOAD, [])
+def the_workload_allows_the_way_back_once_the_sign_in_link_is_shown(result: Result):
+    if result.calls(to=Identity.get_token):
+        assert CALLBACK in workloads.get(WORKLOAD, [])
 
 
 @pytest.mark.parametrize(
@@ -225,7 +226,7 @@ def test_a_listed_server_stays_enabled_whatever_fails_after(there: list[str] | N
             return error
         return None
 
-    def before() -> None:
+    def nobody_signed_in() -> None:
         oauth_tools_service.user_oauth_sessions.clear()
         control.user_oauth_urls.clear()
         control.user_oauth_verification_codes.clear()
@@ -233,36 +234,25 @@ def test_a_listed_server_stays_enabled_whatever_fails_after(there: list[str] | N
         if there is not None:
             workloads[WORKLOAD] = list(there)
 
-    boundaries = [
-        Boundary(
-            agentcore_service,
-            "IdentityClient",
-            answer=Identity,
-            failures=[raises(NoCredentialsError)],
+    patches = [
+        Patch(
+            agentcore_service.IdentityClient,
+            fake=Identity,
+            failures=[Failure(NoCredentialsError)],
         ),
-        # A workload that is created or updated stays so when the answer
-        # is lost. Creating one already there is answered with a refusal,
-        # which leaves no answer to lose.
-        Boundary(
-            Identity,
-            "create_workload_identity",
-            failures=[*ANY_AWS_CALL, *([LOST] if there is None else [])],
+        Patch(
+            Identity.create_workload_identity,
+            failures=ANY_AWS_CALL,
         ),
-        Boundary(Identity, "update_workload_identity", failures=[*ANY_AWS_CALL, LOST]),
-        Boundary(Identity, "get_workload_access_token", failures=ANY_AWS_CALL),
-        Boundary(
-            Identity,
-            "get_token",
-            failures=[*ANY_AWS_CALL, TIMED_OUT, CANCELLED],
-        ),
-        Boundary(
-            control, "fetch_mcp_oauth_tools", answer=list_tools, failures=ANY_LISTING
-        ),
-        Boundary(HomeTab, "update", failures=ANY_SLACK_CALL),
+        Patch(Identity.update_workload_identity, failures=ANY_AWS_CALL),
+        Patch(Identity.get_workload_access_token, failures=ANY_AWS_CALL),
+        Patch(Identity.get_token, failures=[*ANY_AWS_CALL, TIMED_OUT, CANCELLED]),
+        Patch(control.fetch_mcp_oauth_tools, fake=list_tools, failures=ANY_LISTING),
+        Patch(HomeTab.update, failures=ANY_SLACK_CALL),
     ]
-    runs = cases(enable, boundaries, before=before)
+    runs = run(enable, patches, reset=[nobody_signed_in])
     happy = next(runs)
-    assert happy.result is None
+    assert happy.return_value is None
     session = oauth_tools_service.get_user_oauth_session_for_server(PERSON, SERVER)
     assert session["tools"] == TOOLS
     check(

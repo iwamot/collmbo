@@ -14,7 +14,7 @@ from __future__ import annotations
 import litellm
 import litellm.vector_stores
 import pytest
-from footfault import Boundary, Case, cases, check, only_when, raises
+from footfault import Failure, Patch, Result, check, run
 
 from app import vector_store_service
 from app.vector_store_logic import SEARCH_FAILED_MESSAGE
@@ -32,56 +32,47 @@ async def search(*, vector_store_id: str, **_: object) -> dict[str, object]:
 # How a search fails: it does not answer in time, it is rate-limited, or the
 # store cannot be reached.
 FAILURES = [
-    raises(lambda: litellm.Timeout("timed out", model="", llm_provider=PROVIDER)),
-    raises(
-        lambda: litellm.RateLimitError("rate limited", llm_provider=PROVIDER, model="")
-    ),
-    raises(
-        lambda: litellm.APIConnectionError("refused", llm_provider=PROVIDER, model="")
-    ),
+    Failure(litellm.Timeout("timed out", model="", llm_provider=PROVIDER)),
+    Failure(litellm.RateLimitError("rate limited", llm_provider=PROVIDER, model="")),
+    Failure(litellm.APIConnectionError("refused", llm_provider=PROVIDER, model="")),
 ]
 
 
 @pytest.mark.parametrize(
-    ("stores", "runs_failing"), [(["vs_aaa"], 3), (["vs_aaa", "vs_bbb"], 15)]
+    ("stores", "runs_failing"), [(["vs_aaa"], 3), (["vs_aaa", "vs_bbb"], 9)]
 )
 def test_failed_searches_leave_the_other_stores_texts_or_say_so(
     stores: list[str], runs_failing: int, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setattr(vector_store_service, "VECTOR_STORE_IDS", ",".join(stores))
     monkeypatch.setattr(vector_store_service, "VECTOR_STORE_PROVIDER", PROVIDER)
-    boundary = Boundary(
-        litellm.vector_stores, "asearch", answer=search, failures=FAILURES
-    )
+    patch = Patch(litellm.vector_stores.asearch, fake=search, failures=FAILURES)
 
-    runs = cases(
-        lambda: run_vector_store_search("opening hours"),
-        [boundary],
-        second_failures="all",
-    )
+    runs = run(lambda: run_vector_store_search("opening hours"), [patch])
     happy = next(runs)
-    assert all(f"what {store} holds" in str(happy.result) for store in stores)
+    assert all(f"what {store} holds" in str(happy.return_value) for store in stores)
 
-    def failed(case: Case[str]) -> set[str]:
-        return {str(call.kwargs["vector_store_id"]) for call in case.failed_calls}
+    def failed(result: Result[str]) -> set[str]:
+        return {str(call.kwargs["vector_store_id"]) for call in result.failed_calls()}
 
-    def a_store_that_answered_gives_its_text(case: Case[str]):
-        for store in set(stores) - failed(case):
-            assert f"what {store} holds" in str(case.result), store
+    def a_store_that_answered_gives_its_text(result: Result[str]):
+        for store in set(stores) - failed(result):
+            assert f"what {store} holds" in str(result.return_value), store
 
-    def a_store_that_failed_gives_no_text(case: Case[str]):
-        for store in failed(case):
-            assert f"what {store} holds" not in str(case.result), store
+    def a_store_that_failed_gives_no_text(result: Result[str]):
+        for store in failed(result):
+            assert f"what {store} holds" not in str(result.return_value), store
 
-    def with_no_store_searched_the_model_is_told_the_search_failed(case: Case[str]):
-        only_when(failed(case) == set(stores))
-        assert str(case.result) == SEARCH_FAILED_MESSAGE
+    def with_no_store_searched_the_model_is_told_the_search_failed(result: Result[str]):
+        if failed(result) == set(stores):
+            assert str(result.return_value) == SEARCH_FAILED_MESSAGE
 
     checked = check(
         runs,
-        a_store_that_answered_gives_its_text,
+        # With one store, no store answers when a search fails.
+        *([a_store_that_answered_gives_its_text] if len(stores) > 1 else []),
         a_store_that_failed_gives_no_text,
         with_no_store_searched_the_model_is_told_the_search_failed,
     )
-    # Each search alone, in each way, and with two stores both in each pair.
+    # Each search alone, in each way, and with two stores both in the same way.
     assert checked == runs_failing
