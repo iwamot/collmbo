@@ -41,8 +41,13 @@ import litellm
 import litellm.main
 import pytest
 from botocore.exceptions import ProfileNotFound
-from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, DisplayNames, close_open_streams
-from cobito._file_cache import GetObjectResponse
+from cobito import (
+    REPLY_FAILURE_TEXT,
+    TIMEOUT_TEXT,
+    DisplayNames,
+    GetObjectResponse,
+    close_open_streams,
+)
 from footfault import Failure, Patch, Result, check, run
 from litellm import CustomStreamWrapper, ModelResponse
 from slack_sdk.errors import SlackApiError
