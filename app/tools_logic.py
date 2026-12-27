@@ -4,9 +4,14 @@ This module provides logical functions for tools.
 
 import json
 from dataclasses import dataclass
-from importlib import import_module
 
-from app.mcp.oauth_tools_logic import parse_mcp_tool_name
+from litellm.types.utils import (
+    ChatCompletionMessageCustomToolCall,
+    ChatCompletionMessageToolCall,
+    Message,
+)
+
+from app.mcp.tools_logic import parse_mcp_tool_name
 
 
 def is_mcp_tool_name(name: str) -> bool:
@@ -92,19 +97,6 @@ def split_classic_tools_by_reserved_name(
         else:
             usable.append(tool)
     return usable, colliding
-
-
-def load_classic_tools(module_name: str | None) -> list[dict]:
-    """
-    Load tools from a module.
-
-    Args:
-        module_name (Optional[str]): The name of the module to load tools from.
-
-    Returns:
-        list[dict]: The loaded tools, or an empty list if none.
-    """
-    return import_module(module_name).tools if module_name is not None else []
 
 
 @dataclass(frozen=True)
@@ -228,3 +220,32 @@ def decide_after_tool_calls(
     if rejected_tool_rounds > 0:
         return AbandonReply(message=format_rejected_tool_calls(rejections))
     return ContinueReply(rejected_tool_rounds=rejected_tool_rounds + 1)
+
+
+def split_tool_calls(
+    response_message: Message,
+) -> tuple[
+    list[ChatCompletionMessageToolCall], list[ChatCompletionMessageCustomToolCall]
+]:
+    """
+    Part the function calls of a model's message from its other tool calls.
+
+    Custom tool calls carry freeform text instead of a function payload;
+    Collmbo never registers custom tools, so none should ever arrive.
+
+    Args:
+        response_message (Message): The model's message.
+
+    Returns:
+        tuple[list[ChatCompletionMessageToolCall],
+        list[ChatCompletionMessageCustomToolCall]]: (function calls, other
+        calls), each in order.
+    """
+    functions: list[ChatCompletionMessageToolCall] = []
+    others: list[ChatCompletionMessageCustomToolCall] = []
+    for tool_call in response_message.tool_calls or []:
+        if isinstance(tool_call, ChatCompletionMessageToolCall):
+            functions.append(tool_call)
+        else:
+            others.append(tool_call)
+    return functions, others

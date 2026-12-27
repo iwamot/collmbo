@@ -3,7 +3,7 @@ This module contains the logic for responding to new Slack posts.
 """
 
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 from contextlib import aclosing
 from dataclasses import asdict
 from typing import cast
@@ -36,9 +36,7 @@ from cobito import (
 from slack_bolt.context.async_context import AsyncBoltContext
 from slack_sdk.web.async_client import AsyncWebClient
 
-from app.bolt_logic import (
-    extract_user_id_from_context,
-)
+from app.bolt_logic import extract_bot_scopes_from_context, extract_user_id_from_context
 from app.elicitation_logic import (
     BUTTON_ACTIONS,
     Paused,
@@ -86,10 +84,8 @@ from app.mcp.oauth_tools_service import expire_old_oauth_sessions
 from app.message_logic import (
     FILE_BLOCK_OVERHEAD_BYTES,
     FileBlock,
+    build_conversation_messages,
     build_file_block,
-    build_reply_messages,
-    build_system_message,
-    maybe_set_cache_points,
     redaction,
 )
 from app.paused_run_service import keep_paused_run, load_paused_run
@@ -180,11 +176,7 @@ async def respond_to_new_post(
         team_id=context.team_id,
         bot_user_id=context.bot_user_id,
         bot_token=context.bot_token,
-        bot_scopes=(
-            context.authorize_result.bot_scopes
-            if context.authorize_result is not None
-            else None
-        ),
+        bot_scopes=extract_bot_scopes_from_context(context),
         user_id=user_id,
         recipient_user_id=user_id,
         reply_thread_ts=reply_thread_ts,
@@ -360,11 +352,16 @@ async def answer_in_thread(
         async def send(
             sent: list[dict], metadata: dict | None, arrival: Arrival
         ) -> None:
-            messages = conversation_messages(
+            messages = build_conversation_messages(
                 sent,
                 bot_user_id=bot_user_id,
                 file_blocks=file_blocks,
                 display_names=display_names,
+                system_prompt_template=SYSTEM_PROMPT_TEMPLATE,
+                redact_patterns=REDACT_PATTERNS,
+                redaction_enabled=REDACTION_ENABLED,
+                prompt_caching_enabled=PROMPT_CACHING_ENABLED,
+                prompt_caching_ttl=PROMPT_CACHING_TTL,
             )
             turn_start = len(messages)
             messages.extend(turn or [])
@@ -566,11 +563,7 @@ async def _answer_elicitation(
         team_id=context.team_id,
         bot_user_id=bot_user_id,
         bot_token=context.bot_token,
-        bot_scopes=(
-            context.authorize_result.bot_scopes
-            if context.authorize_result is not None
-            else None
-        ),
+        bot_scopes=extract_bot_scopes_from_context(context),
         # The reply goes on as the one who asked: their own tools stay theirs.
         user_id=run["user_id"],
         recipient_user_id=presser,
@@ -645,47 +638,6 @@ async def gather_conversation(
         bot_token, selections, file_cache
     )
     return kept_replies, file_blocks, display_names
-
-
-def conversation_messages(
-    replies: list[dict],
-    *,
-    bot_user_id: str | None,
-    file_blocks: Mapping[str, FileBlock],
-    display_names: Mapping[str, str],
-) -> list[dict]:
-    """
-    Build the messages the model is given for these replies.
-
-    Args:
-        replies (list[dict]): The replies to send, in chronological order.
-        bot_user_id (str | None): The bot's user ID.
-        file_blocks (Mapping[str, FileBlock]): Downloaded files by Slack file ID.
-        display_names (Mapping[str, str]): Names by Slack ID.
-
-    Returns:
-        list[dict]: The system message followed by the conversation.
-    """
-    system_message = build_system_message(
-        system_prompt_template=SYSTEM_PROMPT_TEMPLATE,
-        bot_user_id=bot_user_id,
-        prompt_caching_enabled=PROMPT_CACHING_ENABLED,
-        prompt_caching_ttl=PROMPT_CACHING_TTL,
-    )
-    messages = [system_message] + build_reply_messages(
-        replies,
-        bot_user_id,
-        file_blocks_by_id=file_blocks,
-        redact_patterns=REDACT_PATTERNS,
-        redaction_enabled=REDACTION_ENABLED,
-        display_names=display_names,
-    )
-    maybe_set_cache_points(
-        messages=messages,
-        prompt_caching_enabled=PROMPT_CACHING_ENABLED,
-        prompt_caching_ttl=PROMPT_CACHING_TTL,
-    )
-    return messages
 
 
 async def fetch_file_blocks_for_selections(

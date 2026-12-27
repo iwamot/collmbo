@@ -2,8 +2,13 @@ from copy import deepcopy
 from itertools import product
 
 from slack_bolt import BoltContext
+from slack_bolt.authorization import AuthorizeResult
 
-from app.bolt_logic import extract_user_id_from_context, should_skip_event
+from app.bolt_logic import (
+    extract_bot_scopes_from_context,
+    extract_user_id_from_context,
+    should_skip_event,
+)
 
 
 def test_only_an_edit_or_a_deletion_of_a_message_is_skipped():
@@ -46,3 +51,13 @@ def test_whoever_acted_comes_before_the_user_of_the_event():
             BoltContext(actor_user_id=actor, user_id=user)
         )
         assert found == (user if actor in (None, "") else actor), (actor, user)
+
+
+def test_the_scopes_are_those_the_bot_was_authorized_with_if_it_was():
+    assert extract_bot_scopes_from_context(BoltContext()) is None
+    for scopes in (None, [], ["files:read"], ["files:read", "chat:write"]):
+        authorized = AuthorizeResult(
+            enterprise_id=None, team_id="T1", bot_scopes=scopes
+        )
+        context = BoltContext(authorize_result=authorized)
+        assert extract_bot_scopes_from_context(context) == scopes

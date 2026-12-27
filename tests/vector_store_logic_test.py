@@ -7,6 +7,7 @@ from app.vector_store_logic import (
     VECTOR_STORE_TOOL_NAME,
     build_tool_result_content,
     build_vector_store_tool,
+    choose_vector_store_tools,
     parse_vector_store_ids,
 )
 
@@ -39,6 +40,21 @@ def test_the_tool_takes_a_query_and_is_described_as_given():
         assert function["parameters"]["required"] == ["query"]
         assert list(function["parameters"]["properties"]) == ["query"]
         assert function["parameters"]["properties"]["query"]["type"] == "string"
+
+
+def test_the_tool_is_offered_when_a_store_and_its_provider_are_set():
+    for ids, provider in product(
+        [None, "", " , ", "kb-1", "kb-1, kb-2"], [None, "", "bedrock"]
+    ):
+        chosen = choose_vector_store_tools(ids, provider, "Search it.")
+        if ids not in ("kb-1", "kb-1, kb-2"):
+            assert chosen == [], (ids, provider)
+        elif provider:
+            assert chosen == [build_vector_store_tool("Search it.")], (ids, provider)
+        else:
+            # The operator is told which setting is missing.
+            assert isinstance(chosen, str)
+            assert "VECTOR_STORE_PROVIDER is not" in chosen
 
 
 # What one store may answer, with the texts it holds.

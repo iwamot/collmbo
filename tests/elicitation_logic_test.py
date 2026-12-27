@@ -9,8 +9,11 @@ from typing import Literal
 
 import pytest
 from cobito import Form, build_form_blocks, parse_form
+from litellm.types.utils import ChatCompletionMessageToolCall, Function
+from mcp.types import InputRequiredResult
 
 from app.elicitation_logic import (
+    PausedCall,
     Problems,
     Question,
     answered_blocks,
@@ -19,6 +22,7 @@ from app.elicitation_logic import (
     paused_metadata,
     question_text,
     read_answers,
+    read_input_request,
     read_paused_metadata,
     read_questions,
     replies_until,
@@ -316,6 +320,65 @@ def test_a_message_slack_would_refuse_is_cut_short_or_not_asked():
         else:
             assert len(shown) == 3000
             assert shown == message[:2999] + "…"
+
+
+CALL = ChatCompletionMessageToolCall(
+    id="c1", function=Function(name="n_0_delete", arguments='{"file": "a"}')
+)
+
+
+def _required(requests: dict | None, state: str | None) -> InputRequiredResult:
+    return InputRequiredResult.model_validate(
+        {
+            "resultType": "input_required",
+            "inputRequests": requests,
+            "requestState": state,
+            "_meta": {"icons": ["large"]},
+        }
+    )
+
+
+def test_a_call_that_asks_is_paused_with_what_it_takes_to_go_on():
+    for asks, (name, shown), state in product(_asks(2), SERVERS, (None, "s1")):
+        result = _required({ask.key: ask.request() for ask in asks}, state)
+        given = result.model_copy(deep=True)
+        paused = read_input_request(result, tool_call=CALL, server_name=name)
+        assert isinstance(paused, PausedCall)
+        assert paused.tool_calls == (CALL.model_dump(),)
+        assert paused.server_name == name
+        assert paused.questions == tuple(_questions(asks))
+        assert paused.blocks == _message(_parts(asks, shown))
+        # What is kept reads back as the same questions, and as JSON.
+        assert json.loads(json.dumps(paused.result)) == paused.result
+        assert read_questions(paused.result["inputRequests"]) == _questions(asks)
+        assert paused.result.get("requestState") == state
+        assert "_meta" not in paused.result
+        assert result == given
+
+
+def test_a_call_that_asks_what_cannot_be_asked_says_why():
+    unaskable = {
+        "method": "elicitation/create",
+        "params": {
+            "message": "",
+            "requestedSchema": _schema(
+                {f"f{i}": {"type": "string"} for i in range(49)}
+            ),
+        },
+    }
+    script = _opens("javascript:alert(1)")
+    script["params"]["message"] = ""
+    cases: list[tuple[dict | None, str]] = [
+        (None, "it asks for nothing Collmbo can show"),
+        ({"k": script}, NOT_WEB),
+        (
+            {"k": unaskable},
+            "it has more fields than one Slack message can hold (50)",
+        ),
+    ]
+    for (requests, reason), (name, _) in product(cases, SERVERS):
+        result = _required(requests, "s1")
+        assert read_input_request(result, tool_call=CALL, server_name=name) == reason
 
 
 def test_the_text_says_who_asks_and_everything_asked():

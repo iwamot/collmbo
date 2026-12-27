@@ -319,32 +319,6 @@ def _file_items_of(
     return documents, media
 
 
-def maybe_set_cache_points(
-    messages: list[dict],
-    prompt_caching_enabled: bool,
-    prompt_caching_ttl: str | None = None,
-) -> None:
-    """
-    Set cache points in user messages if certain conditions are met.
-
-    Args:
-        messages (list[dict]): The list of messages.
-        prompt_caching_enabled (bool): Flag indicating if prompt caching is enabled.
-        prompt_caching_ttl (Optional[str]): TTL for prompt caching (e.g., "5m", "1h").
-
-    Returns:
-        None
-    """
-    user_messages = [m for m in messages if m.get("role") == "user"]
-    if not (prompt_caching_enabled and len(user_messages) >= 2):
-        return
-    cache_control: dict[str, str] = {"type": "ephemeral"}
-    if prompt_caching_ttl:
-        cache_control["ttl"] = prompt_caching_ttl
-    for message in user_messages[-2:]:
-        message["content"][-1]["cache_control"] = cache_control
-
-
 def build_file_block(selection: FileToFetch, data_base64: str) -> FileBlock:
     """
     Shape a downloaded file into the content item its modality calls for.
@@ -374,3 +348,87 @@ def build_file_block(selection: FileToFetch, data_base64: str) -> FileBlock:
             },
         }
     return FileBlock(modality=selection.modality, item=item)
+
+
+def with_cache_points(
+    messages: list[dict],
+    *,
+    prompt_caching_enabled: bool,
+    prompt_caching_ttl: str | None = None,
+) -> list[dict]:
+    """
+    Put cache points on the last two user messages, when there are two.
+
+    Args:
+        messages (list[dict]): The messages.
+        prompt_caching_enabled (bool): Whether prompt caching is enabled.
+        prompt_caching_ttl (str | None): TTL for prompt caching (e.g., "5m", "1h").
+
+    Returns:
+        list[dict]: The messages, the last content item of each of the two
+            marked.
+    """
+    user_indexes = [i for i, m in enumerate(messages) if m.get("role") == "user"]
+    if not (prompt_caching_enabled and len(user_indexes) >= 2):
+        return list(messages)
+    cache_control: dict[str, str] = {"type": "ephemeral"}
+    if prompt_caching_ttl:
+        cache_control["ttl"] = prompt_caching_ttl
+    marked = list(messages)
+    for i in user_indexes[-2:]:
+        *others, last = messages[i]["content"]
+        marked[i] = {
+            **messages[i],
+            "content": [*others, {**last, "cache_control": cache_control}],
+        }
+    return marked
+
+
+def build_conversation_messages(
+    replies: list[dict],
+    *,
+    bot_user_id: str | None,
+    file_blocks: Mapping[str, FileBlock],
+    display_names: Mapping[str, str],
+    system_prompt_template: str,
+    redact_patterns: list[tuple[str, str]],
+    redaction_enabled: bool,
+    prompt_caching_enabled: bool,
+    prompt_caching_ttl: str | None,
+) -> list[dict]:
+    """
+    Build the messages the model is given for these replies.
+
+    Args:
+        replies (list[dict]): The replies to send, in chronological order.
+        bot_user_id (str | None): The bot's user ID.
+        file_blocks (Mapping[str, FileBlock]): Downloaded files by Slack file ID.
+        display_names (Mapping[str, str]): Names by Slack ID.
+        system_prompt_template (str): The template for the system prompt.
+        redact_patterns (list[tuple[str, str]]): (regex, replacement) pairs.
+        redaction_enabled (bool): Whether to apply the patterns.
+        prompt_caching_enabled (bool): Whether prompt caching is enabled.
+        prompt_caching_ttl (str | None): TTL for prompt caching (e.g., "5m", "1h").
+
+    Returns:
+        list[dict]: The system message followed by the conversation.
+    """
+    system_message = build_system_message(
+        system_prompt_template=system_prompt_template,
+        bot_user_id=bot_user_id,
+        prompt_caching_enabled=prompt_caching_enabled,
+        prompt_caching_ttl=prompt_caching_ttl,
+    )
+    reply_messages = build_reply_messages(
+        replies,
+        bot_user_id,
+        file_blocks_by_id=file_blocks,
+        redact_patterns=redact_patterns,
+        redaction_enabled=redaction_enabled,
+        display_names=display_names,
+    )
+    return with_cache_points(
+        [system_message, *reply_messages],
+        prompt_caching_enabled=prompt_caching_enabled,
+        prompt_caching_ttl=prompt_caching_ttl,
+    )

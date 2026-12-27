@@ -4,6 +4,7 @@ Tests for MCP tools logic module.
 
 import base64
 import itertools
+import re
 from copy import deepcopy
 
 from cobito import FileOutput
@@ -22,6 +23,7 @@ from mcp.types import (
 
 from app.mcp.tools_logic import (
     build_mcp_tool_name,
+    parse_mcp_tool_name,
     render_tool_result,
     transform_mcp_spec_to_classic_tool,
 )
@@ -29,9 +31,12 @@ from app.mcp.tools_logic import (
 SPEC_NAMES = [
     "",
     "tool1",
+    "get_weather",
     "get_user_info",
     "tool-with-multiple-hyphens-in-name",
     "_",
+    "__",
+    "0",
     "0_x",
     "n_0_x",
     "日本",
@@ -50,6 +55,63 @@ def test_a_name_says_whose_tool_it_is_and_no_two_tools_share_one():
         assert name.endswith(spec), name
         assert name not in built, (name, built[name])
         built[name] = (spec, auth_type, index)
+
+
+# What a name may start with, and what may stand where the index goes: the
+# indexes a name is built with, and what int() or str.isdigit() would also
+# take.
+PREFIXES = ["n", "u", "b", "x", "N", "", "unknown"]
+INDEX_TEXTS = [
+    "0",
+    "1",
+    "3",
+    "10",
+    "12",
+    "01",
+    "00",
+    "-1",
+    "+1",
+    " 1",
+    "1 ",
+    "²",
+    "١",
+    "1_0",
+    "a",
+    "invalidindex",
+    "",
+]
+NAMES = [
+    "search",
+    "x_0_y",
+    "n_x_y",
+    "tool1",
+    "get_weather",
+    "invalid",
+    "invalid_tool",
+    "tool1_n",
+    "n_0",
+    "",
+    *(
+        f"{prefix}_{index}_{spec}"
+        for prefix, index, spec in itertools.product(PREFIXES, INDEX_TEXTS, SPEC_NAMES)
+    ),
+]
+
+
+WRITTEN = {abbreviation: auth_type for auth_type, abbreviation in AUTH_TYPES.items()}
+
+
+def read_by_hand(name: str) -> tuple[str, str, int] | None:
+    """The tool, auth type, and server index a name is written for, if any."""
+    match = re.fullmatch(r"([nub])_(0|[1-9][0-9]*)_(.*)", name, re.DOTALL)
+    if match is None:
+        return None
+    return match[3], WRITTEN[match[1]], int(match[2])
+
+
+def test_a_name_reads_as_what_it_was_written_for_and_any_other_as_nothing():
+    for name in NAMES:
+        assert parse_mcp_tool_name(name) == (read_by_hand(name) or ("", "", -1)), name
 
 
 # What a schema may leave out, with what it is given then.

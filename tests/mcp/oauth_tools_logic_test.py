@@ -2,84 +2,21 @@
 Tests for the MCP OAuth logic module.
 """
 
-import re
+from collections.abc import Iterator
 from copy import deepcopy
-from itertools import product
+from itertools import permutations, product
 
 from app.mcp.oauth_tools_logic import (
     create_bearer_auth_headers,
+    expired_servers,
+    flatten_session_tools,
     is_session_not_expired,
-    parse_mcp_tool_name,
+    needs_tool_refresh,
+    reauthorization_required_error,
+    session_tools_by_server,
 )
-from app.mcp.oauth_tools_service import reauthorization_required_error
 
-AUTH_TYPES = {"n": "none", "u": "user_federation", "b": "bearer"}
-SPEC_NAMES = [
-    "",
-    "tool1",
-    "get_weather",
-    "get_user_info",
-    "my-complex-tool",
-    "_",
-    "__",
-    "0",
-    "0_x",
-    "n_0_x",
-    "日本",
-    "a_b_c",
-]
-# What a name may start with, and what may stand where the index goes: the
-# indexes a name is built with, and what int() or str.isdigit() would also
-# take.
-PREFIXES = ["n", "u", "b", "x", "N", "", "unknown"]
-INDEX_TEXTS = [
-    "0",
-    "1",
-    "3",
-    "10",
-    "12",
-    "01",
-    "00",
-    "-1",
-    "+1",
-    " 1",
-    "1 ",
-    "²",
-    "١",
-    "1_0",
-    "a",
-    "invalidindex",
-    "",
-]
-NAMES = [
-    "search",
-    "x_0_y",
-    "n_x_y",
-    "tool1",
-    "get_weather",
-    "invalid",
-    "invalid_tool",
-    "tool1_n",
-    "n_0",
-    "",
-    *(
-        f"{prefix}_{index}_{spec}"
-        for prefix, index, spec in product(PREFIXES, INDEX_TEXTS, SPEC_NAMES)
-    ),
-]
-
-
-def read_by_hand(name: str) -> tuple[str, str, int] | None:
-    """The tool, auth type, and server index a name is written for, if any."""
-    match = re.fullmatch(r"([nub])_(0|[1-9][0-9]*)_(.*)", name, re.DOTALL)
-    if match is None:
-        return None
-    return match[3], AUTH_TYPES[match[1]], int(match[2])
-
-
-def test_a_name_reads_as_what_it_was_written_for_and_any_other_as_nothing():
-    for name in NAMES:
-        assert parse_mcp_tool_name(name) == (read_by_hand(name) or ("", "", -1)), name
+SERVERS = ["desk", "mail", "日本"]
 
 
 def test_a_session_is_valid_until_the_second_it_expires():
@@ -92,6 +29,54 @@ def test_a_session_is_valid_until_the_second_it_expires():
     # What holds no expiry is no session.
     for session, now in product([None, {}, {"token": "test_token"}], [0, 10**9]):
         assert is_session_not_expired(session, now) is False
+
+
+def _signed_in(kinds: list[dict]) -> Iterator[dict[str, dict]]:
+    """Every order of up to so many servers, one for each kind of session."""
+    for size in range(len(SERVERS) + 1):
+        for names in permutations(SERVERS, size):
+            for picked in product(kinds, repeat=size):
+                yield dict(zip(names, picked, strict=True))
+
+
+def test_the_servers_named_are_those_whose_session_has_ended():
+    for sessions in _signed_in([{"expires_at": at} for at in (99, 100, 101)] + [{}]):
+        given = deepcopy(sessions)
+        ended = expired_servers(sessions, 100)
+        assert ended == [
+            name for name, s in given.items() if s.get("expires_at", 0) <= 100
+        ]
+        assert sessions == given
+
+
+def test_tools_are_fetched_again_once_due_while_the_session_lasts():
+    for lasts, passed in product([True, False], [-0.5, 0.0, 0.5]):
+        session = {"expires_at": 101 if lasts else 100, "tools_due_at": 7.0}
+        given = deepcopy(session)
+        due = needs_tool_refresh(session, timestamp=100, now=7.0 + passed)
+        assert due is (lasts and passed >= 0), (lasts, passed)
+        assert session == given
+        # Tools that were never fetched are due.
+        del session["tools_due_at"]
+        assert needs_tool_refresh(session, timestamp=100, now=passed) is lasts
+
+
+def test_the_tools_of_the_sessions_are_given_by_server_and_in_a_row():
+    tools = [{"function": {"name": name}} for name in ("a", "b")]
+    kinds = [{}, {"tools": []}, {"tools": tools[:1]}, {"tools": tools}]
+    for sessions in _signed_in(kinds):
+        given = deepcopy(sessions)
+        by_server = session_tools_by_server(sessions)
+        assert list(by_server) == list(given)
+        for name, session in given.items():
+            assert by_server[name] == session.get("tools", [])
+        row = flatten_session_tools(sessions)
+        for name in given:
+            count = len(given[name].get("tools", []))
+            assert row[:count] == given[name].get("tools", [])
+            row = row[count:]
+        assert row == []
+        assert sessions == given
 
 
 def test_the_headers_are_the_token_and_what_the_server_adds():

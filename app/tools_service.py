@@ -11,15 +11,14 @@ from importlib import import_module
 from types import ModuleType
 
 from cobito import FileOutput, ToolResult, ToolUse
-from litellm.types.utils import ChatCompletionMessageToolCall, Message
+from litellm.types.utils import ChatCompletionMessageToolCall
 from mcp.types import ElicitResult, InputRequiredResult, InputResponses
 
 from app.elicitation_logic import (
     Paused,
     PausedCall,
     Resumed,
-    build_question_blocks,
-    read_questions,
+    read_input_request,
     unanswerable_text,
 )
 from app.env import TOOLS_MODULE_NAME
@@ -30,22 +29,22 @@ from app.mcp.config_service import (
     get_no_auth_servers,
     get_oauth_server,
 )
-from app.mcp.oauth_tools_logic import parse_mcp_tool_name
+from app.mcp.oauth_tools_logic import flatten_session_tools
 from app.mcp.oauth_tools_service import (
     expire_old_oauth_sessions,
-    get_flattened_user_oauth_mcp_tools,
+    get_user_oauth_sessions,
     process_oauth_mcp_tool_call,
 )
 from app.mcp.shared_tools_service import (
     get_shared_mcp_tools,
     process_shared_mcp_tool_call,
 )
+from app.mcp.tools_logic import parse_mcp_tool_name
 from app.message_logic import build_tool_message
 from app.tools_logic import (
     RejectedToolCall,
     decode_tool_call,
     is_mcp_tool_name,
-    load_classic_tools,
     split_classic_tools_by_mcp_collision,
     split_classic_tools_by_reserved_name,
     tool_display_name,
@@ -56,6 +55,19 @@ from app.vector_store_service import get_vector_store_tools, run_vector_store_se
 logger = logging.getLogger(__name__)
 
 classic_tools: list[dict] | None = None
+
+
+def load_classic_tools(module_name: str | None) -> list[dict]:
+    """
+    Load tools from a module.
+
+    Args:
+        module_name (Optional[str]): The name of the module to load tools from.
+
+    Returns:
+        list[dict]: The loaded tools, or an empty list if none.
+    """
+    return import_module(module_name).tools if module_name is not None else []
 
 
 def get_classic_tools() -> list[dict]:
@@ -111,8 +123,7 @@ def get_all_tools(
     if channel and channel.startswith("D") and user_id:
         # Remove expired sessions before getting OAuth tools
         expire_old_oauth_sessions(user_id)
-        oauth_mcp_tools = get_flattened_user_oauth_mcp_tools(user_id)
-        tools.extend(oauth_mcp_tools)
+        tools.extend(flatten_session_tools(get_user_oauth_sessions(user_id)))
 
     return tools
 
@@ -203,30 +214,6 @@ async def process_tool_calls(
         yield ToolResult(tool_use_id=tool_call.id, error=outcome is not None)
         if outcome is not None:
             rejections.append(outcome)
-
-
-def function_tool_calls(
-    response_message: Message,
-) -> list[ChatCompletionMessageToolCall]:
-    """
-    Pick the function calls of a model's message.
-
-    Custom tool calls carry freeform text instead of a function payload;
-    Collmbo never registers custom tools, so none should ever arrive.
-
-    Args:
-        response_message (Message): The model's message.
-
-    Returns:
-        list[ChatCompletionMessageToolCall]: Its function calls, in order.
-    """
-    calls: list[ChatCompletionMessageToolCall] = []
-    for tool_call in response_message.tool_calls or []:
-        if isinstance(tool_call, ChatCompletionMessageToolCall):
-            calls.append(tool_call)
-        else:
-            logger.warning("Skipped non-function tool call: %s", tool_call)
-    return calls
 
 
 async def process_tool_call(
@@ -350,9 +337,20 @@ async def process_tool_call(
         )
 
     if isinstance(outcome, InputRequiredResult):
-        return ask_for_input(
-            outcome, tool_call=tool_call, server_name=server_name, messages=messages
+        asked = read_input_request(
+            outcome, tool_call=tool_call, server_name=server_name
         )
+        if isinstance(asked, PausedCall):
+            return asked
+        logger.warning("Did not ask for %s's input: %s", server_name, asked)
+        messages.append(
+            build_tool_message(
+                tool_call_id=tool_call.id,
+                name=tool_name,
+                content=unanswerable_text(asked),
+            )
+        )
+        return None
     tool_response, tool_files = outcome
     files.extend(tool_files)
     messages.append(
@@ -363,63 +361,6 @@ async def process_tool_call(
         )
     )
     return None
-
-
-def ask_for_input(
-    result: InputRequiredResult,
-    *,
-    tool_call: ChatCompletionMessageToolCall,
-    server_name: str,
-    messages: list[dict],
-) -> PausedCall | None:
-    """
-    Take a server's request for the user's input as a call to pause.
-
-    A request Collmbo cannot ask in full is answered to the model instead,
-    with the reason.
-
-    Args:
-        result (InputRequiredResult): The server's request.
-        tool_call (ChatCompletionMessageToolCall): The call it answers.
-        server_name (str): The server's name, to show who asks.
-        messages (list[dict]): The list of messages to include in the reply.
-
-    Returns:
-        PausedCall | None: The call to pause, or None when the model was
-            told why nobody is asked.
-    """
-    # What a later call needs back; the result's `_meta` (the server's icons,
-    # say) would only take up the asking message's metadata.
-    dumped = result.model_dump(
-        mode="json",
-        by_alias=True,
-        exclude_none=True,
-        include={"input_requests", "request_state"},
-    )
-    questions = read_questions(dumped.get("inputRequests"))
-    blocks = (
-        questions
-        if isinstance(questions, str)
-        else build_question_blocks(server_name, questions)
-    )
-    if isinstance(questions, str) or isinstance(blocks, str):
-        reason = questions if isinstance(questions, str) else str(blocks)
-        logger.warning("Did not ask for %s's input: %s", server_name, reason)
-        messages.append(
-            build_tool_message(
-                tool_call_id=tool_call.id,
-                name=tool_call.function.name or "",
-                content=unanswerable_text(reason),
-            )
-        )
-        return None
-    return PausedCall(
-        tool_calls=(tool_call.model_dump(),),
-        server_name=server_name,
-        result=dumped,
-        questions=tuple(questions),
-        blocks=blocks,
-    )
 
 
 def process_classic_tool_call(

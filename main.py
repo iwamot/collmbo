@@ -24,6 +24,7 @@ from cobito import (
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from slack_bolt.app.async_app import AsyncApp
 from slack_bolt.context.ack.async_ack import AsyncAck
+from slack_sdk.http_retry.builtin_async_handlers import AsyncRateLimitErrorRetryHandler
 from slack_sdk.web.async_client import AsyncWebClient
 
 from app.bolt_listeners import (
@@ -35,7 +36,6 @@ from app.bolt_listeners import (
     handle_enable_mcp_oauth_action,
     respond_to_new_post,
 )
-from app.bolt_logic import append_rate_limit_retry_handler
 from app.bolt_middlewares import before_authorize
 from app.elicitation_logic import BUTTON_ACTIONS, FIELD_ACTION_ID
 from app.env import ENV, require_env
@@ -70,7 +70,7 @@ async def main() -> None:
     warnings.filterwarnings("ignore", message="Pydantic serializer warnings")
 
     app = create_bolt_app(slack_bot_token)
-    append_rate_limit_retry_handler(app.client.retry_handlers, 2)
+    app.client.retry_handlers.append(AsyncRateLimitErrorRetryHandler(max_retry_count=2))
 
     refresh = await start_shared_mcp_tools_refresh_loop()
 

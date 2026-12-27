@@ -57,6 +57,31 @@ def build_vector_store_tool(description: str) -> dict:
     }
 
 
+def choose_vector_store_tools(
+    vector_store_ids: str | None, provider: str | None, description: str
+) -> list[dict] | str:
+    """
+    Choose the knowledge base search tools the settings ask for.
+
+    Args:
+        vector_store_ids (str | None): The comma-separated vector store IDs.
+        provider (str | None): The provider that holds the stores.
+        description (str): The tool description shown to the model.
+
+    Returns:
+        list[dict] | str: A single-element list with the tool, an empty list when
+            no store is configured, or why the configured ones cannot be searched.
+    """
+    if not vector_store_ids or not parse_vector_store_ids(vector_store_ids):
+        return []
+    if not provider:
+        return (
+            "VECTOR_STORE_IDS is set but VECTOR_STORE_PROVIDER is not; "
+            "the knowledge base search tool is disabled."
+        )
+    return [build_vector_store_tool(description)]
+
+
 def build_tool_result_content(
     search_responses: list[VectorStoreSearchResponse], *, failed: int
 ) -> str:

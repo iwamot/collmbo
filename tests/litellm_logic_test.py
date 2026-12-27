@@ -6,11 +6,11 @@ from litellm.types.utils import Delta, ModelResponse, StreamingChoices
 
 from app.litellm_logic import (
     extract_delta_content,
+    extract_message_from_chunks,
     is_final_chunk,
     is_model_timeout,
     is_reasoning_chunk,
 )
-from app.litellm_service import extract_message_from_chunks
 
 CONTENTS = [None, "", "Hello", "17", "日本\n"]
 # Reasoning whose text the provider hides arrives empty.

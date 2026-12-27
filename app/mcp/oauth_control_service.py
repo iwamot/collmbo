@@ -19,13 +19,12 @@ from app.mcp.config_service import (
     get_oauth_server,
     get_workload_name,
 )
+from app.mcp.oauth_tools_logic import OAUTH_URL_PROCESSING
 from app.mcp.oauth_tools_service import (
     clear_user_oauth_session,
     fetch_mcp_oauth_tools,
     set_user_oauth_session,
 )
-
-OAUTH_URL_PROCESSING = "processing"
 
 user_oauth_urls: dict[str, dict[str, str]] = {}
 user_oauth_verification_codes: dict[str, dict[str, str]] = {}
@@ -314,16 +313,6 @@ def get_user_oauth_urls(user_id: str) -> dict[str, str]:
         dict[str, str]: OAuth URLs indexed by server name for the user.
     """
     return user_oauth_urls.get(user_id, {})
-
-
-def get_all_user_oauth_urls() -> dict[str, dict[str, str]]:
-    """
-    Get all user OAuth URLs.
-
-    Returns:
-        dict[str, dict[str, str]]: All OAuth URLs indexed by user ID and server name.
-    """
-    return user_oauth_urls
 
 
 def set_user_oauth_oauth_verification_code(

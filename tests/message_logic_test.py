@@ -14,6 +14,7 @@ from app.message_logic import (
     FILE_BLOCK_OVERHEAD_BYTES,
     FileBlock,
     build_assistant_message,
+    build_conversation_messages,
     build_file_block,
     build_reply_messages,
     build_reply_text,
@@ -22,6 +23,7 @@ from app.message_logic import (
     build_user_message,
     maybe_redact_string,
     redaction,
+    with_cache_points,
 )
 
 # --- the messages ----------------------------------------------------------------
@@ -400,6 +402,77 @@ def test_without_a_bot_id_nothing_is_taken_for_the_bots():
                 redaction_enabled=False,
                 display_names={"U0AAA": "iwamot"},
             ) == [m for _, text in picked for m in _user(_said(text))]
+
+
+# What caching is asked for with, and the mark it leaves.
+CACHINGS: list[tuple[bool, str | None, dict]] = [
+    (False, "1h", {}),
+    (True, None, {"cache_control": {"type": "ephemeral"}}),
+    (True, "5m", {"cache_control": {"type": "ephemeral", "ttl": "5m"}}),
+]
+
+
+def test_the_last_two_user_messages_end_on_a_cache_point_when_there_are_two():
+    kinds: list[dict] = [
+        {"role": "system", "content": [_said("Be brief.")]},
+        {"role": "assistant", "content": "answer"},
+        {"role": "user", "content": [_said("ask")]},
+        {"role": "user", "content": [DOCUMENT.item, _said("see"), IMAGE.item]},
+    ]
+    for size, (enabled, ttl, mark) in product(range(5), CACHINGS):
+        for picked in product(kinds, repeat=size):
+            messages = list(picked)
+            given = deepcopy(messages)
+            marked = with_cache_points(
+                messages, prompt_caching_enabled=enabled, prompt_caching_ttl=ttl
+            )
+            asked = [i for i, m in enumerate(given) if m["role"] == "user"]
+            expected = [deepcopy(message) for message in given]
+            if len(asked) >= 2:
+                for i in asked[-2:]:
+                    expected[i]["content"][-1].update(mark)
+            assert marked == expected
+            # A file's item is used again when the reply is sent again.
+            assert messages == given
+
+
+def test_the_model_is_given_the_prompt_and_then_the_thread_as_the_settings_say():
+    replies = [
+        {"user": "U0AAA", "text": "my code is 42"},
+        {"user": BOT, "text": "noted"},
+        _asks("and this?", {"id": "F_IMG"}),
+    ]
+    for size, redacts, (enabled, ttl, mark) in product(
+        range(len(replies) + 1), (False, True), CACHINGS
+    ):
+        thread = replies[:size]
+        given = deepcopy(thread)
+        system, *messages = build_conversation_messages(
+            thread,
+            bot_user_id=BOT,
+            file_blocks=FILES,
+            display_names={"U0AAA": "iwamot"},
+            system_prompt_template="You are <@{bot_user_id}>.",
+            redact_patterns=[("42", "[CODE]")],
+            redaction_enabled=redacts,
+            prompt_caching_enabled=enabled,
+            prompt_caching_ttl=ttl,
+        )
+        assert system == {
+            "role": "system",
+            "content": [{**_said(f"You are <@{BOT}>."), **mark}],
+        }
+        code = "[CODE]" if redacts else "42"
+        # Only two user messages are marked, and the last one is a person's.
+        end = mark if size == 3 else {}
+        expected = [
+            *_user({**_said(f"@iwamot: my code is {code}"), **end}),
+            {"role": "assistant", "content": "noted"},
+            *_user(_said("@iwamot: and this?"), {**IMAGE.item, **end}),
+        ]
+        # The bot's last reply is nothing to answer.
+        assert messages == expected[: {0: 0, 1: 1, 2: 1, 3: 3}[size]]
+        assert thread == given
 
 
 # Replies whose cost differs from a naive reading of their `text`: JSON
