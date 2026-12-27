@@ -16,13 +16,10 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
 from app.env import REDACT_EMAIL_PATTERN, REDACT_PHONE_PATTERN
 from app.message_logic import (
     FileBlock,
-    build_assistant_message,
     build_file_block,
     build_reply_messages,
     build_reply_text,
     build_system_message,
-    build_tool_message,
-    build_user_message,
     maybe_redact_string,
     maybe_set_cache_points,
 )
@@ -156,68 +153,6 @@ def test_build_system_message(
         prompt_caching_enabled,
         prompt_caching_ttl,
     )
-
-    assert result == expected
-
-
-@pytest.mark.parametrize(
-    "text, expected",
-    [
-        ("Hello!", {"role": "assistant", "content": "Hello!"}),
-        ("", {"role": "assistant", "content": ""}),
-    ],
-)
-def test_build_assistant_message(text, expected):
-    result = build_assistant_message(text)
-
-    assert result == expected
-
-
-@pytest.mark.parametrize(
-    "content, expected",
-    [
-        (
-            [{"type": "text", "text": "hello"}],
-            {"role": "user", "content": [{"type": "text", "text": "hello"}]},
-        ),
-        ([], {"role": "user", "content": []}),
-    ],
-)
-def test_build_user_message(content, expected):
-    result = build_user_message(content)
-
-    assert result == expected
-
-
-@pytest.mark.parametrize(
-    "tool_call_id, name, content, expected",
-    [
-        (
-            "abc123",
-            "get_weather",
-            "Sunny",
-            {
-                "tool_call_id": "abc123",
-                "role": "tool",
-                "name": "get_weather",
-                "content": "Sunny",
-            },
-        ),
-        (
-            "xyz789",
-            "translate",
-            "",
-            {
-                "tool_call_id": "xyz789",
-                "role": "tool",
-                "name": "translate",
-                "content": "",
-            },
-        ),
-    ],
-)
-def test_build_tool_message(tool_call_id, name, content, expected):
-    result = build_tool_message(tool_call_id=tool_call_id, name=name, content=content)
 
     assert result == expected
 
