@@ -1,203 +1,175 @@
+import re
+from dataclasses import replace
+from itertools import combinations, product
+
 import pytest
 
 from app.env import (
     DEFAULT_REDACT_PATTERNS,
     DEFAULT_SYSTEM_PROMPT_TEMPLATE,
     DEFAULT_VECTOR_STORE_TOOL_DESCRIPTION,
+    Env,
     load_env,
     require_env,
 )
 
-
-def test_defaults_apply_when_nothing_is_set():
-    result = load_env({})
-
-    assert result.system_prompt_template == DEFAULT_SYSTEM_PROMPT_TEMPLATE
-    assert result.llm_model == "gpt-5.5"
-    assert result.llm_timeout_seconds == 30.0
-    assert result.llm_temperature == 1.0
-    assert result.llm_max_tokens == 2048
-    assert result.llm_callback_module_name is None
-    assert result.llm_drop_params is None
-    assert result.log_level == "INFO"
-    assert result.deps_log_level == "INFO"
-    assert result.slack_stream_buffer_size == 256
-    assert result.file_input_modalities == ()
-    assert result.tools_module_name is None
-    assert result.vector_store_ids is None
-    assert result.vector_store_provider is None
-    assert result.vector_store_tool_description == DEFAULT_VECTOR_STORE_TOOL_DESCRIPTION
-    assert result.prompt_caching_enabled is False
-    assert result.prompt_caching_ttl is None
-    assert result.redaction_enabled is False
-    assert result.redact_patterns == DEFAULT_REDACT_PATTERNS
-
-
 QUEUE_URL = "https://sqs.ap-northeast-1.amazonaws.com/123456789012/collmbo.fifo"
-
-
-def test_the_bucket_for_files_is_optional():
-    assert load_env({}).file_bucket is None
-    assert load_env({"FILE_BUCKET": ""}).file_bucket is None
-    assert load_env({"FILE_BUCKET": "files"}).file_bucket == "files"
-
-
-def test_a_queue_url_is_kept():
-    assert load_env({"SQS_QUEUE_URL": QUEUE_URL}).sqs_queue_url == QUEUE_URL
-    assert load_env({}).sqs_queue_url is None
-
-
-@pytest.mark.parametrize(
-    "value",
-    [
-        "<queue-url>",
-        "collmbo.fifo",
-        "arn:aws:sqs:ap-northeast-1:123456789012:collmbo.fifo",
-    ],
+DEFAULTS = Env(
+    system_prompt_template=DEFAULT_SYSTEM_PROMPT_TEMPLATE,
+    llm_model="gpt-5.5",
+    llm_timeout_seconds=30.0,
+    llm_temperature=1.0,
+    llm_max_tokens=2048,
+    llm_callback_module_name=None,
+    llm_drop_params=None,
+    log_level="INFO",
+    deps_log_level="INFO",
+    slack_stream_buffer_size=256,
+    file_input_modalities=(),
+    tools_module_name=None,
+    vector_store_ids=None,
+    vector_store_provider=None,
+    vector_store_tool_description=DEFAULT_VECTOR_STORE_TOOL_DESCRIPTION,
+    prompt_caching_enabled=False,
+    prompt_caching_ttl=None,
+    redaction_enabled=False,
+    redact_patterns=DEFAULT_REDACT_PATTERNS,
+    sqs_queue_url=None,
+    file_bucket=None,
+    paused_run_bucket=None,
 )
-def test_what_is_not_a_queue_url_stops_at_startup(value):
-    with pytest.raises(ValueError, match="SQS_QUEUE_URL"):
-        load_env({"SQS_QUEUE_URL": value})
+
+TEXT: list[tuple[str, object]] = [("a", "a"), (" 日本 {x} ", " 日本 {x} ")]
+BOOLS: list[tuple[str, object]] = [
+    ("true", True),
+    ("True", True),
+    ("TRUE", True),
+    ("false", False),
+    ("False", False),
+    ("FALSE", False),
+]
+COUNTS: list[tuple[str, object]] = [("1", 1), ("16", 16), ("100000", 100000)]
+LEVELS: list[tuple[str, object]] = [("DEBUG", "DEBUG"), ("WARNING", "WARNING")]
+NOT_BOOLS = [(text, "must be 'true' or 'false'") for text in ("yes", "1", "tru", " ")]
+NOT_COUNTS = [
+    ("lots", "must be an integer"),
+    ("1.5", "must be an integer"),
+    ("0", "must be at least 1"),
+    ("-1", "must be at least 1"),
+]
+NOT_LEVELS = [(text, "must be a logging level name") for text in ("debug", "VERBOSE")]
+
+# Each setting: the field it fills, the values it takes with what they read
+# as, and the values it cannot take with what is said of them.
+SETTINGS: dict[str, tuple[str, list[tuple[str, object]], list[tuple[str, str]]]] = {
+    "SYSTEM_PROMPT_TEMPLATE": ("system_prompt_template", TEXT, []),
+    "LLM_MODEL": ("llm_model", TEXT, []),
+    "LLM_TIMEOUT_SECONDS": (
+        "llm_timeout_seconds",
+        [("2.5", 2.5), ("90", 90.0)],
+        [
+            ("soon", "must be a number"),
+            ("0", "must be greater than 0"),
+            ("-3", "must be greater than 0"),
+            ("nan", "must be greater than 0"),
+        ],
+    ),
+    "LLM_TEMPERATURE": (
+        "llm_temperature",
+        [("0", 0.0), ("0.7", 0.7)],
+        [("warm", "must be a number")],
+    ),
+    "LLM_MAX_TOKENS": ("llm_max_tokens", COUNTS, NOT_COUNTS),
+    "LLM_CALLBACK_MODULE_NAME": ("llm_callback_module_name", TEXT, []),
+    "LLM_DROP_PARAMS": ("llm_drop_params", TEXT, []),
+    "LOG_LEVEL": ("log_level", LEVELS, NOT_LEVELS),
+    "DEPS_LOG_LEVEL": ("deps_log_level", LEVELS, NOT_LEVELS),
+    "SLACK_STREAM_BUFFER_SIZE": ("slack_stream_buffer_size", COUNTS, NOT_COUNTS),
+    "FILE_INPUT_MODALITIES": (
+        "file_input_modalities",
+        [("image", ("image",)), ("image,document", ("image", "document"))],
+        [("audio", "contains")],
+    ),
+    "TOOLS_MODULE_NAME": ("tools_module_name", TEXT, []),
+    "VECTOR_STORE_IDS": ("vector_store_ids", TEXT, []),
+    "VECTOR_STORE_PROVIDER": ("vector_store_provider", TEXT, []),
+    "VECTOR_STORE_TOOL_DESCRIPTION": ("vector_store_tool_description", TEXT, []),
+    "PROMPT_CACHING_ENABLED": ("prompt_caching_enabled", BOOLS, NOT_BOOLS),
+    "PROMPT_CACHING_TTL": ("prompt_caching_ttl", TEXT, []),
+    "REDACTION_ENABLED": ("redaction_enabled", BOOLS, NOT_BOOLS),
+    "SQS_QUEUE_URL": (
+        "sqs_queue_url",
+        [(QUEUE_URL, QUEUE_URL)],
+        [
+            ("<queue-url>", ""),
+            ("collmbo.fifo", ""),
+            ("arn:aws:sqs:ap-northeast-1:123456789012:collmbo.fifo", ""),
+        ],
+    ),
+    "FILE_BUCKET": ("file_bucket", TEXT, []),
+    "PAUSED_RUN_BUCKET": ("paused_run_bucket", TEXT, []),
+    **{
+        name: (
+            "redact_patterns",
+            [(r"secret-\d+", DEFAULT_REDACT_PATTERNS | {name: r"secret-\d+"})],
+            [("(", "is not a valid regular expression")],
+        )
+        for name in DEFAULT_REDACT_PATTERNS
+    },
+}
 
 
-def test_an_empty_value_counts_as_unset():
-    names = [
-        "SYSTEM_PROMPT_TEMPLATE",
-        "SQS_QUEUE_URL",
-        "LLM_MODEL",
-        "LLM_TIMEOUT_SECONDS",
-        "LLM_TEMPERATURE",
-        "LLM_MAX_TOKENS",
-        "LLM_CALLBACK_MODULE_NAME",
-        "LLM_DROP_PARAMS",
-        "LOG_LEVEL",
-        "DEPS_LOG_LEVEL",
-        "SLACK_STREAM_BUFFER_SIZE",
-        "FILE_INPUT_MODALITIES",
-        "TOOLS_MODULE_NAME",
-        "VECTOR_STORE_IDS",
-        "VECTOR_STORE_PROVIDER",
-        "VECTOR_STORE_TOOL_DESCRIPTION",
-        "PROMPT_CACHING_ENABLED",
-        "PROMPT_CACHING_TTL",
-        "REDACTION_ENABLED",
-        *DEFAULT_REDACT_PATTERNS,
-    ]
-
-    assert load_env(dict.fromkeys(names, "")) == load_env({})
+def test_a_setting_fills_its_own_field_and_the_others_keep_their_defaults():
+    # An empty value counts as unset.
+    assert load_env({}) == DEFAULTS
+    assert load_env(dict.fromkeys(SETTINGS, "")) == DEFAULTS
+    for one, other in combinations(SETTINGS, 2):
+        (field, values, _), (other_field, other_values, _) = (
+            SETTINGS[one],
+            SETTINGS[other],
+        )
+        if field == other_field:
+            continue
+        for (text, value), (other_text, other_value) in product(values, other_values):
+            environ = {"PATH": "/bin", one: text, other: other_text}
+            expected = replace(DEFAULTS, **{field: value, other_field: other_value})
+            assert load_env(environ) == expected, environ
 
 
-def test_overrides_are_applied():
-    result = load_env(
-        {
-            "SYSTEM_PROMPT_TEMPLATE": "You are {bot_user_id}.",
-            "LLM_MODEL": "bedrock/model",
-            "LLM_TIMEOUT_SECONDS": "2.5",
-            "LLM_TEMPERATURE": "0",
-            "LLM_MAX_TOKENS": "16",
-            "LLM_CALLBACK_MODULE_NAME": "examples.callback_handler",
-            "LLM_DROP_PARAMS": "top_p",
-            "LOG_LEVEL": "DEBUG",
-            "DEPS_LOG_LEVEL": "WARNING",
-            "SLACK_STREAM_BUFFER_SIZE": "1",
-            "FILE_INPUT_MODALITIES": "image,document",
-            "TOOLS_MODULE_NAME": "examples.tools",
-            "VECTOR_STORE_IDS": "vs_1",
-            "VECTOR_STORE_PROVIDER": "openai",
-            "VECTOR_STORE_TOOL_DESCRIPTION": "Search.",
-            "PROMPT_CACHING_ENABLED": "TRUE",
-            "PROMPT_CACHING_TTL": "1h",
-            "REDACTION_ENABLED": "true",
-            "REDACT_USER_DEFINED_PATTERN": r"secret-\d+",
-        }
-    )
-
-    assert result.system_prompt_template == "You are {bot_user_id}."
-    assert result.llm_model == "bedrock/model"
-    assert result.llm_timeout_seconds == 2.5
-    assert result.llm_temperature == 0.0
-    assert result.llm_max_tokens == 16
-    assert result.llm_callback_module_name == "examples.callback_handler"
-    assert result.llm_drop_params == "top_p"
-    assert result.log_level == "DEBUG"
-    assert result.deps_log_level == "WARNING"
-    assert result.slack_stream_buffer_size == 1
-    assert result.file_input_modalities == ("image", "document")
-    assert result.tools_module_name == "examples.tools"
-    assert result.vector_store_ids == "vs_1"
-    assert result.vector_store_provider == "openai"
-    assert result.vector_store_tool_description == "Search."
-    assert result.prompt_caching_enabled is True
-    assert result.prompt_caching_ttl == "1h"
-    assert result.redaction_enabled is True
-    assert result.redact_patterns["REDACT_USER_DEFINED_PATTERN"] == r"secret-\d+"
-    assert (
-        result.redact_patterns["REDACT_EMAIL_PATTERN"]
-        == DEFAULT_REDACT_PATTERNS["REDACT_EMAIL_PATTERN"]
-    )
+def test_a_value_a_setting_cannot_take_stops_the_start_naming_the_setting():
+    for name, (_, _, refused) in SETTINGS.items():
+        for (text, said), other in product(refused, SETTINGS):
+            environ = {name: text}
+            if other != name:
+                environ[other] = SETTINGS[other][1][0][0]
+            with pytest.raises(ValueError, match=f"^{name}.*{re.escape(said)}"):
+                load_env(environ)
 
 
-@pytest.mark.parametrize("value", ["true", "True", "TRUE"])
-def test_booleans_take_true_in_any_case(value):
-    assert load_env({"REDACTION_ENABLED": value}).redaction_enabled is True
+def test_a_setting_under_its_old_name_stops_the_start_naming_the_new_one():
+    renamed = {
+        "LITELLM_CALLBACK_MODULE_NAME": "LLM_CALLBACK_MODULE_NAME",
+        "LITELLM_DROP_PARAMS": "LLM_DROP_PARAMS",
+    }
+    # "true" is LiteLLM's own reading of its LITELLM_DROP_PARAMS.
+    for (old, new), text, given in product(
+        renamed.items(), ["examples.x", "top_p", "true"], [{}, {"LLM_MODEL": "m"}]
+    ):
+        assert load_env({**given, old: ""}) == load_env(given)
+        for both in ({}, {new: text}):
+            with pytest.raises(ValueError, match=f"{old} is now {new}"):
+                load_env({**given, **both, old: text})
 
 
-@pytest.mark.parametrize("value", ["false", "False", "FALSE"])
-def test_booleans_take_false_in_any_case(value):
-    assert load_env({"PROMPT_CACHING_ENABLED": value}).prompt_caching_enabled is False
-
-
-@pytest.mark.parametrize(
-    "environ, message",
-    [
-        # A misspelled boolean used to read as false without a word.
-        ({"REDACTION_ENABLED": "yes"}, "REDACTION_ENABLED must be 'true' or 'false'"),
-        ({"PROMPT_CACHING_ENABLED": "1"}, "PROMPT_CACHING_ENABLED must be"),
-        ({"LLM_MAX_TOKENS": "lots"}, "LLM_MAX_TOKENS must be an integer"),
-        ({"LLM_MAX_TOKENS": "0"}, "LLM_MAX_TOKENS must be at least 1"),
-        ({"SLACK_STREAM_BUFFER_SIZE": "1.5"}, "SLACK_STREAM_BUFFER_SIZE must be an"),
-        ({"SLACK_STREAM_BUFFER_SIZE": "-1"}, "SLACK_STREAM_BUFFER_SIZE must be at"),
-        ({"LLM_TEMPERATURE": "warm"}, "LLM_TEMPERATURE must be a number"),
-        ({"LLM_TIMEOUT_SECONDS": "soon"}, "LLM_TIMEOUT_SECONDS must be a number"),
-        ({"LLM_TIMEOUT_SECONDS": "0"}, "LLM_TIMEOUT_SECONDS must be greater than 0"),
-        ({"LLM_TIMEOUT_SECONDS": "nan"}, "LLM_TIMEOUT_SECONDS must be greater"),
-        ({"LOG_LEVEL": "debug"}, "LOG_LEVEL must be a logging level name"),
-        ({"DEPS_LOG_LEVEL": "VERBOSE"}, "DEPS_LOG_LEVEL must be a logging level"),
-        ({"FILE_INPUT_MODALITIES": "audio"}, "FILE_INPUT_MODALITIES contains"),
-        ({"REDACT_SSN_PATTERN": "("}, "REDACT_SSN_PATTERN is not a valid regular"),
-    ],
-)
-def test_a_value_a_setting_cannot_take_is_rejected(environ, message):
-    with pytest.raises(ValueError, match=message):
-        load_env(environ)
-
-
-def test_require_env_returns_the_value():
-    assert require_env({"SLACK_BOT_TOKEN": "xoxb-test"}, "SLACK_BOT_TOKEN") == (
-        "xoxb-test"
-    )
-
-
-@pytest.mark.parametrize("environ", [{}, {"SLACK_APP_TOKEN": ""}])
-def test_require_env_rejects_missing_or_empty_values(environ):
-    with pytest.raises(ValueError, match="SLACK_APP_TOKEN must be set"):
-        require_env(environ, "SLACK_APP_TOKEN")
-
-
-@pytest.mark.parametrize(
-    ("old", "new", "value"),
-    [
-        ("LITELLM_CALLBACK_MODULE_NAME", "LLM_CALLBACK_MODULE_NAME", "examples.x"),
-        ("LITELLM_DROP_PARAMS", "LLM_DROP_PARAMS", "top_p"),
-        # LiteLLM's own reading of it, which Collmbo's setting shadowed.
-        ("LITELLM_DROP_PARAMS", "LLM_DROP_PARAMS", "true"),
-    ],
-)
-def test_a_renamed_setting_stops_at_startup_naming_the_new_one(old, new, value):
-    with pytest.raises(ValueError, match=f"{old} is now {new}"):
-        load_env({old: value})
-
-
-@pytest.mark.parametrize("old", ["LITELLM_CALLBACK_MODULE_NAME", "LITELLM_DROP_PARAMS"])
-def test_a_renamed_setting_left_empty_boots_quietly(old):
-    assert load_env({old: ""}).llm_drop_params is None
+def test_a_required_variable_is_given_or_named_as_missing():
+    names = ["SLACK_BOT_TOKEN", "SLACK_APP_TOKEN"]
+    for name, value, other in product(names, [None, "", "xoxb-test", " "], names):
+        environ = {other: "other"}
+        environ.pop(name, None)
+        if value is not None:
+            environ[name] = value
+        if value:
+            assert require_env(environ, name) == value
+        else:
+            with pytest.raises(ValueError, match=f"{name} must be set"):
+                require_env(environ, name)

@@ -1,642 +1,523 @@
+import json
+from collections.abc import Callable
 from copy import deepcopy
-from itertools import product
+from itertools import combinations, product
 
 import pytest
-from cobito import (
-    CONVERSE_FORMATS,
-    FileToFetch,
-    Modality,
-    build_reply_from_post,
-    select_files,
-)
+from cobito import CONVERSE_FORMATS, FileToFetch, reply_payload_bytes
 from litellm.litellm_core_utils.prompt_templates.factory import (
     BedrockImageProcessor,
 )
 
-from app.env import REDACT_EMAIL_PATTERN, REDACT_PHONE_PATTERN
+from app.env import DEFAULT_REDACT_PATTERNS
 from app.message_logic import (
+    FILE_BLOCK_OVERHEAD_BYTES,
     FileBlock,
+    build_assistant_message,
     build_file_block,
     build_reply_messages,
     build_reply_text,
     build_system_message,
+    build_tool_message,
+    build_user_message,
     maybe_redact_string,
-    maybe_set_cache_points,
+    redaction,
 )
 
-
-def test_cache_points_change_only_the_last_blocks_of_the_last_two_user_turns():
-    for size in range(6):
-        for roles in product(("user", "assistant", "system"), repeat=size):
-            users = [i for i, role in enumerate(roles) if role == "user"]
-            for enabled, ttl, width in product(
-                (False, True), (None, "5m", "1h"), (1, 2)
-            ):
-                messages: list[dict] = [
-                    {
-                        "role": role,
-                        "content": "hi"
-                        if role == "assistant"
-                        else [
-                            {"type": "text", "text": f"turn {i} block {j} 日本語"}
-                            for j in range(width)
-                        ],
-                    }
-                    for i, role in enumerate(roles)
-                ]
-                expected = deepcopy(messages)
-                if enabled and len(users) >= 2:
-                    control = {"type": "ephemeral"} | (
-                        {} if ttl is None else {"ttl": ttl}
-                    )
-                    for i in users[-2:]:
-                        expected[i]["content"][-1]["cache_control"] = control
-                maybe_set_cache_points(messages, enabled, ttl)
-                assert messages == expected, (roles, enabled, ttl, width)
+# --- the messages ----------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "template, bot_user_id, prompt_caching_enabled, prompt_caching_ttl, expected",
-    [
-        (
-            "Hello, {bot_user_id}",
-            "U12345",
-            False,
-            None,
-            {"role": "system", "content": [{"type": "text", "text": "Hello, U12345"}]},
-        ),
-        (
-            "*Hello*, {bot_user_id}!",
-            "U12345",
-            False,
-            None,
-            {
-                "role": "system",
-                "content": [{"type": "text", "text": "**Hello**, U12345!"}],
-            },
-        ),
-        (
-            "_Welcome_ <@{bot_user_id}> to the channel.",
-            "U67890",
-            True,
-            None,
-            {
-                "role": "system",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": "*Welcome* <@U67890> to the channel.",
-                        "cache_control": {"type": "ephemeral"},
-                    }
-                ],
-            },
-        ),
-        (
-            "Your ID is {bot_user_id}",
-            None,
-            True,
-            None,
-            {
-                "role": "system",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": "Your ID is None",
-                        "cache_control": {"type": "ephemeral"},
-                    }
-                ],
-            },
-        ),
-        (
-            "~bye~ {bot_user_id}",
-            "U00000",
-            False,
-            None,
-            {
-                "role": "system",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": "~~bye~~ U00000",
-                    }
-                ],
-            },
-        ),
-        (
-            "Hello, {bot_user_id}",
-            "U12345",
-            True,
-            "1h",
-            {
-                "role": "system",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": "Hello, U12345",
-                        "cache_control": {"type": "ephemeral", "ttl": "1h"},
-                    }
-                ],
-            },
-        ),
-    ],
-)
-def test_build_system_message(
-    template,
-    bot_user_id,
-    prompt_caching_enabled,
-    prompt_caching_ttl,
-    expected,
-):
-    result = build_system_message(
-        template,
-        bot_user_id,
-        prompt_caching_enabled,
-        prompt_caching_ttl,
-    )
-
-    assert result == expected
+def test_the_system_message_is_the_prompt_as_markdown_with_a_cache_point_if_asked():
+    # What a prompt may be written with in Slack's mrkdwn, and as Markdown.
+    parts = [
+        ("Hello,", "Hello,"),
+        ("*Hello*", "**Hello**"),
+        ("_Welcome_", "*Welcome*"),
+        ("~bye~", "~~bye~~"),
+        ("日本", "日本"),
+        ("<@{bot_user_id}>", "<@{id}>"),
+        ("{bot_user_id}!", "{id}!"),
+    ]
+    # Whether caching is on and for how long, with the mark it leaves.
+    cachings: list[tuple[bool, str | None, dict]] = [
+        (False, None, {}),
+        (False, "1h", {}),
+        (True, None, {"cache_control": {"type": "ephemeral"}}),
+        (True, "5m", {"cache_control": {"type": "ephemeral", "ttl": "5m"}}),
+        (True, "1h", {"cache_control": {"type": "ephemeral", "ttl": "1h"}}),
+    ]
+    for picked, bot, (enabled, ttl, mark) in product(
+        product(parts, repeat=2), ["U12345", None], cachings
+    ):
+        template = " ".join(written for written, _ in picked)
+        text = " ".join(read for _, read in picked).replace("{id}", str(bot))
+        assert build_system_message(template, bot, enabled, ttl) == {
+            "role": "system",
+            "content": [{"type": "text", "text": text, **mark}],
+        }, (template, bot)
 
 
-@pytest.mark.parametrize(
-    "input_string, patterns, redaction_enabled, expected_output",
-    [
-        (
-            "My email is test@example.com and my phone is 123-456-7890",
-            [("test@example\\.com", "[EMAIL]"), ("123-456-7890", "[PHONE]")],
-            True,
-            "My email is [EMAIL] and my phone is [PHONE]",
-        ),
-        (
-            "No sensitive data here",
-            [("test@example\\.com", "[EMAIL]")],
-            True,
-            "No sensitive data here",
-        ),
-        (
-            "My email is test@example.com and my phone is 123-456-7890",
-            [("test@example\\.com", "[EMAIL]"), ("123-456-7890", "[PHONE]")],
-            False,
-            "My email is test@example.com and my phone is 123-456-7890",
-        ),
-        (
-            "No sensitive data here",
-            [("test@example\\.com", "[EMAIL]")],
-            False,
-            "No sensitive data here",
-        ),
-    ],
-)
-def test_maybe_redact_string(
-    input_string, patterns, redaction_enabled, expected_output
-):
-    result = maybe_redact_string(
-        input_string=input_string,
-        patterns=patterns,
-        redaction_enabled=redaction_enabled,
-    )
-
-    assert result == expected_output
+TEXTS = ["", "hi", "日本\n", '{"a": 1}']
 
 
-def redact_with(pattern: str, replacement: str, text: str) -> str:
-    return maybe_redact_string(
-        input_string=text, patterns=[(pattern, replacement)], redaction_enabled=True
-    )
+def test_an_assistant_message_says_the_text():
+    for text in TEXTS:
+        assert build_assistant_message(text) == {"role": "assistant", "content": text}
 
 
-@pytest.mark.parametrize(
-    "char, position, domain",
-    list(product("aZ9._%+-", ("middle", "end"), ("example.com", "mail.example.co.jp"))),
-)
-def test_default_email_pattern_replaces_the_whole_address(char, position, domain):
-    local = f"first{char}last" if position == "middle" else f"first{char}"
-    text = f"write to {local}@{domain} today"
-    assert redact_with(REDACT_EMAIL_PATTERN, "[EMAIL]", text) == (
-        "write to [EMAIL] today"
-    )
+def test_a_user_message_holds_the_items_in_order():
+    items = [{"type": "text", "text": text} for text in TEXTS]
+    for size in range(3):
+        for content in product(items, repeat=size):
+            given = deepcopy(list(content))
+            message = build_user_message(list(content))
+            assert message == {"role": "user", "content": given}
 
 
-def test_default_email_pattern_replaces_both_halves_of_a_mailto_link():
-    text = "[taro_yamada@example.com](mailto:taro_yamada@example.com)"
-    assert redact_with(REDACT_EMAIL_PATTERN, "[EMAIL]", text) == (
-        "[[EMAIL]](mailto:[EMAIL])"
-    )
-
-
-@pytest.mark.parametrize(
-    "area, first, second",
-    list(product(("555", "(555)"), ("", "-", ".", " "), ("", "-", ".", " "))),
-)
-def test_default_phone_pattern_replaces_a_standalone_number(area, first, second):
-    text = f"call {area}{first}123{second}4567 now"
-    assert redact_with(REDACT_PHONE_PATTERN, "[PHONE]", text) == "call [PHONE] now"
-
-
-@pytest.mark.parametrize(
-    "first, second, before, after",
-    [
-        (first, second, before, after)
-        for first, second, before, after in product(
-            ("", "-", ".", " "), ("", "-", ".", " "), ("", "1"), ("", "1", "x")
-        )
-        if before or after
-    ],
-)
-def test_default_phone_pattern_leaves_a_number_inside_a_longer_run(
-    first, second, before, after
-):
-    text = f"id {before}555{first}123{second}4567{after} end"
-    assert redact_with(REDACT_PHONE_PATTERN, "[PHONE]", text) == text
-
-
-def test_default_phone_pattern_leaves_a_slack_permalink():
-    text = "https://example.slack.com/archives/C1/p1764392000123456"
-    assert redact_with(REDACT_PHONE_PATTERN, "[PHONE]", text) == text
-
-
-def test_a_post_forwarding_a_message_is_read_with_what_it_forwards():
-    # A forwarded message is an attachment holding the original's blocks;
-    # the post's text says only what the forwarder wrote.
-    payload = {
-        "text": "<@UBOT> list the headings",
-        "blocks": [
-            {
-                "type": "rich_text",
-                "elements": [
-                    {
-                        "type": "rich_text_section",
-                        "elements": [
-                            {"type": "user", "user_id": "UBOT"},
-                            {"type": "text", "text": " list the headings"},
-                        ],
-                    }
-                ],
-            }
-        ],
-        "attachments": [
-            {
-                "is_share": True,
-                "is_msg_unfurl": True,
-                "text": "Plan",
-                "blocks": [
-                    {
-                        "type": "rich_text",
-                        "elements": [
-                            {
-                                "type": "rich_text_header",
-                                "level": 2,
-                                "elements": [{"type": "text", "text": "Plan"}],
-                            }
-                        ],
-                    }
-                ],
-                "from_url": "https://example.slack.com/archives/C1/p1",
-            }
-        ],
-    }
-    reply = build_reply_from_post(payload, "U123")
-
-    assert build_reply_text(
-        reply,
-        "UBOT",
-        redact_patterns=[],
-        redaction_enabled=False,
-        display_names={},
-    ) == (
-        "@U123: @UBOT list the headings\n\n## Plan\n\n"
-        "https://example.slack.com/archives/C1/p1"
-    )
-
-
-def test_build_reply_text_reads_the_blocks_then_redacts():
-    # A representative message: the bot's mention, a heading and a list in
-    # the blocks, and an address that only the blocks hold in full. The
-    # mention stays, named like anyone else's.
-    reply = {
-        "user": "U123",
-        "text": "<@UBOT> Plan ...",
-        "blocks": [
-            {
-                "type": "rich_text",
-                "elements": [
-                    {
-                        "type": "rich_text_section",
-                        "elements": [
-                            {"type": "user", "user_id": "UBOT"},
-                            {"type": "text", "text": " see the plan\n"},
-                        ],
-                    },
-                    {
-                        "type": "rich_text_header",
-                        "level": 2,
-                        "elements": [{"type": "text", "text": "Plan"}],
-                    },
-                    {
-                        "type": "rich_text_list",
-                        "style": "bullet",
-                        "indent": 0,
-                        "elements": [
-                            {
-                                "type": "rich_text_section",
-                                "elements": [
-                                    {"type": "text", "text": "mail "},
-                                    {
-                                        "type": "text",
-                                        "text": "a@example.com",
-                                        "style": {"bold": True},
-                                    },
-                                ],
-                            }
-                        ],
-                    },
-                ],
-            }
-        ],
-    }
-    patterns = [(r"\b[\w.]+@[\w.]+\b", "[EMAIL]")]
-
-    assert (
-        build_reply_text(
-            reply,
-            "UBOT",
-            redact_patterns=patterns,
-            redaction_enabled=True,
-            display_names={},
-        )
-        == "@U123: @UBOT see the plan\n## Plan\n- mail **[EMAIL]**"
-    )
-    assert (
-        build_reply_text(
-            reply,
-            "UBOT",
-            redact_patterns=patterns,
-            redaction_enabled=False,
-            display_names={},
-        )
-        == "@U123: @UBOT see the plan\n## Plan\n- mail **a@example.com**"
-    )
-
-
-def _reply(user: str, text: str) -> dict:
-    return {"user": user, "text": text}
+def test_a_tool_message_answers_its_call():
+    for call, name, text in product(["t1", ""], ["n_0_a", "日本"], TEXTS):
+        message = build_tool_message(tool_call_id=call, name=name, content=text)
+        assert message == {
+            "tool_call_id": call,
+            "role": "tool",
+            "name": name,
+            "content": text,
+        }
 
 
 # --- redaction --------------------------------------------------------------------
 
+EMAIL = "test@example.com"
+PHONE = "123-456-7890"
+# What is masked, with the pattern that finds it and what it becomes.
+MASKED = [
+    (EMAIL, (r"test@example\.com", "[EMAIL]")),
+    (PHONE, ("123-456-7890", "[PHONE]")),
+    # Its replacement is what the next pattern finds.
+    ("one", ("one", "two")),
+]
+WORDS = ["My email is", "日本", "testXexample.com", "", *(word for word, _ in MASKED)]
 
-def test_file_names_are_redacted_with_the_rest():
-    reply = {"user": "U0AAA", "text": "", "files": [{"name": "to a@example.com"}]}
 
-    assert (
-        build_reply_text(
-            reply,
-            "UBOT0",
-            redact_patterns=[(REDACT_EMAIL_PATTERN, "[EMAIL]")],
-            redaction_enabled=True,
-            display_names={},
+def _redacted_cases():
+    """Every text of up to three words, for every set of the patterns."""
+    for size in range(len(MASKED) + 1):
+        for chosen in combinations(MASKED, size):
+            becomes = {word: replacement for word, (_, replacement) in chosen}
+            for words in product(WORDS, repeat=3):
+                masked = " ".join(becomes.get(word, word) for word in words)
+                yield [pattern for _, pattern in chosen], " ".join(words), masked
+
+
+def test_each_pattern_masks_what_it_finds_and_nothing_when_redaction_is_off():
+    for patterns, text, masked in _redacted_cases():
+        given = list(patterns)
+        for enabled in (False, True):
+            assert maybe_redact_string(
+                input_string=text, patterns=patterns, redaction_enabled=enabled
+            ) == (masked if enabled else text), (patterns, text)
+        assert patterns == given
+    # The patterns are applied in order, each to what the one before left.
+    for order, left in (
+        ([("one", "two"), ("two", "3")], "3 3"),
+        ([("two", "3"), ("one", "two")], "two 3"),
+    ):
+        assert (
+            maybe_redact_string(
+                input_string="one two", patterns=order, redaction_enabled=True
+            )
+            == left
         )
-        == "@U0AAA: [file: to [EMAIL]]"
+
+
+def test_the_function_made_masks_what_the_patterns_find_only_when_enabled():
+    for patterns, text, masked in _redacted_cases():
+        assert redaction(patterns, enabled=True)(text) == masked, (patterns, text)
+        assert redaction(patterns, enabled=False)(text) == text
+
+
+def _masked_by_default(name: str, text: str) -> str:
+    return maybe_redact_string(
+        input_string=text,
+        patterns=[(DEFAULT_REDACT_PATTERNS[name], "[X]")],
+        redaction_enabled=True,
     )
+
+
+def test_the_default_email_pattern_masks_the_whole_address():
+    domains = ["example.com", "mail.example.co.jp"]
+    around = ["write to {} today", "{}", "[{0}](mailto:{0})", "日本 <{}>"]
+    for char, form, domain, text in product(
+        "aZ9._%+-", ["first{}last", "first{}"], domains, around
+    ):
+        address = f"{form.format(char)}@{domain}"
+        assert _masked_by_default("REDACT_EMAIL_PATTERN", text.format(address)) == (
+            text.format("[X]")
+        ), address
+
+
+def test_the_default_phone_pattern_masks_a_number_that_stands_alone():
+    separators = ["", "-", ".", " "]
+    for area, first, second in product(["555", "(555)"], separators, separators):
+        number = f"{area}{first}123{second}4567"
+        masked = _masked_by_default("REDACT_PHONE_PATTERN", f"call {number} now")
+        assert masked == "call [X] now", number
+    texts = [
+        f"id {before}555{first}123{second}4567{after} end"
+        for first, second, before, after in product(
+            separators, separators, ["", "1"], ["", "1", "x"]
+        )
+        if before or after
+    ]
+    # A Slack permalink holds a longer run of digits.
+    texts.append("https://example.slack.com/archives/C1/p1764392000123456")
+    for text in texts:
+        assert _masked_by_default("REDACT_PHONE_PATTERN", text) == text
+
+
+# --- what a reply says --------------------------------------------------------------
+
+
+def _section(*elements: dict) -> dict:
+    return {"type": "rich_text_section", "elements": list(elements)}
+
+
+def _word(text: str, **style: bool) -> dict:
+    return {"type": "text", "text": text} | ({"style": style} if style else {})
+
+
+def _blocks(*elements: dict) -> list[dict]:
+    return [{"type": "rich_text", "elements": list(elements)}]
+
+
+def _heading(text: str) -> dict:
+    return {"type": "rich_text_header", "level": 2, "elements": [_word(text)]}
+
+
+def _bullet(*elements: dict) -> dict:
+    return {
+        "type": "rich_text_list",
+        "style": "bullet",
+        "indent": 0,
+        "elements": [_section(*elements)],
+    }
+
+
+# Each way a reply may say a word, and what the model reads. Slack's `text`
+# leaves out what only the blocks hold in full.
+SAYINGS: list[tuple[Callable[[str], dict], Callable[[str], str]]] = [
+    (lambda word: {"text": word}, lambda read: read),
+    (lambda word: {"text": f"*{word}*"}, lambda read: f"**{read}**"),
+    (
+        lambda word: {"text": "...", "blocks": _blocks(_section(_word(word)))},
+        lambda read: read,
+    ),
+    (
+        lambda word: {
+            "text": "Plan ...",
+            "blocks": _blocks(
+                _section(_word("see the plan\n")),
+                _heading("Plan"),
+                _bullet(_word("mail "), _word(word, bold=True)),
+            ),
+        },
+        lambda read: f"see the plan\n## Plan\n- mail **{read}**",
+    ),
+    (
+        lambda word: {"text": "", "files": [{"name": f"to {word}"}]},
+        lambda read: f"[file: to {read}]",
+    ),
+    # A forwarded message is an attachment holding the original's blocks; the
+    # post's text says only what the forwarder wrote.
+    (
+        lambda word: {
+            "text": "list the headings",
+            "blocks": _blocks(_section(_word("list the headings"))),
+            "attachments": [
+                {
+                    "is_share": True,
+                    "is_msg_unfurl": True,
+                    "text": word,
+                    "blocks": _blocks(_heading(word)),
+                    "from_url": "https://example.slack.com/archives/C1/p1",
+                }
+            ],
+        },
+        lambda read: (
+            f"list the headings\n\n## {read}\n\n"
+            "https://example.slack.com/archives/C1/p1"
+        ),
+    ),
+]
+
+
+def test_a_reply_is_read_whole_behind_its_speaker_with_its_words_masked():
+    # Names are not masked, even one that a pattern would find.
+    names = {"U0AAA": "iwamot", "U0BBB": "secret"}
+    speakers = [
+        ("U123", "@U123: "),
+        ("U0AAA", "@iwamot: "),
+        ("U0BBB", "@secret: "),
+        ("UBOT", ""),
+    ]
+    patterns = [(r"\b[\w.]+@[\w.]+\b", "[EMAIL]"), ("secret", "[S]")]
+    words = [
+        ("plan", "plan"),
+        ("a@example.com", "[EMAIL]"),
+        ("日本 secret", "日本 [S]"),
+    ]
+    for (user, speaker), (say, read), (word, masked), enabled in product(
+        speakers, SAYINGS, words, [False, True]
+    ):
+        reply = {"user": user, **say(word)}
+        given = deepcopy(reply)
+        text = build_reply_text(
+            reply,
+            "UBOT",
+            redact_patterns=patterns,
+            redaction_enabled=enabled,
+            display_names=names,
+        )
+        assert text == speaker + read(masked if enabled else word), reply
+        assert reply == given
+
+
+def test_a_mention_is_read_as_the_name_of_who_is_mentioned():
+    for (mentioned, name), in_blocks in product(
+        [("UBOT", "UBOT"), ("U0AAA", "iwamot"), ("U123", "U123")], [False, True]
+    ):
+        reply: dict = {"user": "U123", "text": f"<@{mentioned}> list"}
+        if in_blocks:
+            mention = {"type": "user", "user_id": mentioned}
+            reply["blocks"] = _blocks(_section(mention, _word(" list")))
+        text = build_reply_text(
+            reply,
+            "UBOT",
+            redact_patterns=[],
+            redaction_enabled=False,
+            display_names={"U0AAA": "iwamot"},
+        )
+        assert text == f"@U123: @{name} list", reply
 
 
 # --- the conversation ------------------------------------------------------------
 
-
-def _messages(
-    replies: list[dict], file_blocks_by_id: dict[str, FileBlock] | None = None
-) -> list[dict]:
-    return build_reply_messages(
-        replies,
-        "UBOT0",
-        file_blocks_by_id=file_blocks_by_id or {},
-        redact_patterns=[],
-        redaction_enabled=False,
-        display_names={"U0AAA": "iwamot"},
-    )
+BOT = "UBOT0"
+IMAGE = FileBlock(modality="image", item={"type": "image_url", "image_url": {}})
+DOCUMENT = FileBlock(modality="document", item={"type": "file", "file": {}})
+VIDEO = FileBlock(modality="video", item={"type": "file", "file": {"v": 1}})
+FILES = {"F_IMG": IMAGE, "F_DOC": DOCUMENT, "F_VID": VIDEO}
 
 
-_IMAGE = FileBlock(modality="image", item={"type": "image_url", "image_url": {}})
-_DOCUMENT = FileBlock(modality="document", item={"type": "file", "file": {}})
-_VIDEO = FileBlock(modality="video", item={"type": "file", "file": {"v": 1}})
+def _said(text: str) -> dict:
+    return {"type": "text", "text": text}
 
 
-def test_the_bots_replies_are_the_assistants_and_trailing_ones_are_dropped():
-    replies = [
-        _reply("U0AAA", "ask"),
-        _reply("UBOT0", "answer"),
-        _reply("U0AAA", "more"),
-        _reply("UBOT0", "loading..."),
-    ]
-    before = deepcopy(replies)
-
-    assert _messages(replies) == [
-        {"role": "user", "content": [{"type": "text", "text": "@iwamot: ask"}]},
-        {"role": "assistant", "content": "answer"},
-        {"role": "user", "content": [{"type": "text", "text": "@iwamot: more"}]},
-    ]
-    assert replies == before
+def _asks(text: str, *files: object) -> dict:
+    return {"user": "U0AAA", "text": text, "files": list(files)}
 
 
 def _opening(text: str) -> dict:
     return {
-        **_reply("UBOT0", text),
+        "user": BOT,
+        "text": text,
         "metadata": {"event_type": "cobito_opening", "event_payload": {}},
     }
 
 
-def test_the_opening_of_a_request_from_outside_slack_is_a_user_message():
-    # It starts a thread, or comes partway through one, and the request
-    # itself is there only while it is answered.
-    replies = [
-        _opening("**Open issues**"),
-        _reply("UBOT0", "Two are open."),
-        _reply("U0AAA", "thanks"),
-        _opening(" "),
-        {"text": "Summarize the open issues."},
-    ]
+def _user(*content: dict) -> list[dict]:
+    return [{"role": "user", "content": list(content)}]
 
-    assert _messages(replies) == [
-        {"role": "user", "content": [{"type": "text", "text": "**Open issues**"}]},
-        {"role": "assistant", "content": "Two are open."},
-        {"role": "user", "content": [{"type": "text", "text": "@iwamot: thanks"}]},
-        {
-            "role": "user",
-            "content": [{"type": "text", "text": "Summarize the open issues."}],
-        },
-    ]
-    # One that came in after the post being answered is another answer's.
-    assert _messages([_reply("U0AAA", "ask"), _opening("**Open issues**")]) == [
-        {"role": "user", "content": [{"type": "text", "text": "@iwamot: ask"}]}
-    ]
-    # A thread of only the bot's own replies sends nothing: they are trailing.
-    assert _messages([_reply("UBOT0", "only the bot")]) == []
+
+# Each kind of reply a thread may hold, with the message it becomes, if any.
+REPLIES: list[tuple[dict, list[dict]]] = [
+    ({"user": "U0AAA", "text": "ask"}, _user(_said("@iwamot: ask"))),
+    (
+        {"user": BOT, "text": "answer"},
+        [{"role": "assistant", "content": "answer"}],
+    ),
+    # What opens the answer to a request from outside Slack is the bot's post
+    # but not its words.
+    (_opening("**Open issues**"), _user(_said("**Open issues**"))),
+    (_opening(" "), []),
+    # The request itself is there only while it is answered.
+    ({"text": "Summarize."}, _user(_said("Summarize."))),
+    # Documents go ahead of the text, images and videos behind it.
+    (
+        _asks("see", {"id": "F_IMG"}, {"id": "F_DOC"}, {"id": "F_VID"}),
+        _user(DOCUMENT.item, _said("@iwamot: see"), IMAGE.item, VIDEO.item),
+    ),
+    (
+        _asks("one", {"id": "F_VID"}, {"id": "F_IMG"}),
+        _user(_said("@iwamot: one"), VIDEO.item, IMAGE.item),
+    ),
+    # Entries that name no file, and files that were not fetched.
+    (
+        _asks("hi", "not-a-dict", {"id": 123}, {"id": "F_UNKNOWN"}, {"id": "F_IMG"}),
+        _user(_said("@iwamot: hi"), IMAGE.item),
+    ),
+    (
+        {"user": "U0AAA", "text": "again", "files": "not a list"},
+        _user(_said("@iwamot: again")),
+    ),
+]
+
+
+def test_a_thread_is_given_in_order_without_what_the_bot_posted_last():
+    for size in range(5):
+        for picked in product(REPLIES, repeat=size):
+            replies = [reply for reply, _ in picked]
+            given = deepcopy(replies)
+            messages = build_reply_messages(
+                replies,
+                BOT,
+                file_blocks_by_id=FILES,
+                redact_patterns=[],
+                redaction_enabled=False,
+                display_names={"U0AAA": "iwamot"},
+            )
+            kept = list(picked)
+            while kept and kept[-1][0].get("user") == BOT:
+                kept.pop()
+            assert messages == [m for _, becomes in kept for m in becomes], replies
+            assert replies == given
 
 
 def test_without_a_bot_id_nothing_is_taken_for_the_bots():
     # A request from outside Slack has no user, and is not dropped for it.
-    assert build_reply_messages(
-        [{"text": "Summarize the open issues."}],
-        None,
-        file_blocks_by_id={},
-        redact_patterns=[],
-        redaction_enabled=False,
-        display_names={},
-    ) == [
-        {
-            "role": "user",
-            "content": [{"type": "text", "text": "Summarize the open issues."}],
-        }
-    ]
-
-
-def test_file_blocks_attached_documents_before_text_media_after():
     replies = [
-        {
-            "user": "U0AAA",
-            "text": "see",
-            "files": [{"id": "F_IMG"}, {"id": "F_DOC"}, {"id": "F_VID"}],
-        }
+        ({"user": "U0AAA", "text": "ask"}, "@iwamot: ask"),
+        ({"user": BOT, "text": "answer"}, "@UBOT0: answer"),
+        ({"text": "Summarize the open issues."}, "Summarize the open issues."),
     ]
-
-    result = _messages(
-        replies,
-        {"F_IMG": _IMAGE, "F_DOC": _DOCUMENT, "F_VID": _VIDEO},
-    )
-
-    assert result == [
-        {
-            "role": "user",
-            "content": [
-                _DOCUMENT.item,
-                {"type": "text", "text": "@iwamot: see"},
-                _IMAGE.item,
-                _VIDEO.item,
-            ],
-        }
-    ]
+    for size in range(4):
+        for picked in product(replies, repeat=size):
+            assert build_reply_messages(
+                [reply for reply, _ in picked],
+                None,
+                file_blocks_by_id={},
+                redact_patterns=[],
+                redaction_enabled=False,
+                display_names={"U0AAA": "iwamot"},
+            ) == [m for _, text in picked for m in _user(_said(text))]
 
 
-def test_malformed_file_entries_and_files_not_fetched_are_ignored():
-    replies = [
-        {
-            "user": "U0AAA",
-            "text": "hi",
-            "files": ["not-a-dict", {"id": 123}, {"id": "F_UNKNOWN"}, {"id": "F1"}],
-        },
-        {"user": "U0AAA", "text": "again", "files": "not a list"},
-    ]
-
-    result = _messages(replies, {"F1": _IMAGE})
-
-    assert [message["content"] for message in result] == [
-        [{"type": "text", "text": "@iwamot: hi"}, _IMAGE.item],
-        [{"type": "text", "text": "@iwamot: again"}],
-    ]
-
-
-def test_a_file_several_replies_carry_goes_into_each_of_them():
-    replies = [
-        {"user": "U0AAA", "text": "one", "files": [{"id": "F1"}]},
-        {"user": "U0AAA", "text": "two", "files": [{"id": "F1"}]},
-    ]
-
-    result = _messages(replies, {"F1": _IMAGE})
-
-    assert [message["content"][-1] for message in result] == [_IMAGE.item] * 2
-
-
-def _file(
-    file_id: str, mimetype: str, name: str | None = None, size: int = 1024
-) -> dict:
-    return {
-        "id": file_id,
-        "mimetype": mimetype,
-        "url_private": f"https://files.slack.com/{file_id}",
-        "name": name if name is not None else f"{file_id}.bin",
-        "size": size,
-    }
-
-
-# --- build_file_block ---------------------------------------------------------
-
-
-def _selection(modality: Modality, fmt: str, name: str | None = None) -> FileToFetch:
-    return FileToFetch(
-        file_id="F1",
-        url="https://files.slack.com/F1",
-        modality=modality,
-        format=fmt,
-        name=name,
-        editable=False,
-    )
-
-
-def test_build_file_block_shapes_an_image():
-    assert build_file_block(
-        _selection("image", "png"), data_base64="AAAA"
-    ) == FileBlock(
-        modality="image",
-        item={"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
-    )
-
-
-def test_build_file_block_shapes_a_video():
-    assert build_file_block(
-        _selection("video", "mp4", "clip.mp4"), data_base64="AAAA"
-    ) == FileBlock(
-        modality="video",
-        item={
-            "type": "file",
-            "file": {"filename": "clip.mp4", "file_data": "data:video/mp4;base64,AAAA"},
-        },
-    )
-
-
-def test_build_file_block_shapes_a_document_under_its_name():
-    assert build_file_block(
-        _selection("document", "pdf", "spec.pdf"), data_base64="AAAA"
-    ) == FileBlock(
-        modality="document",
-        item={
-            "type": "file",
-            "file": {
-                "filename": "spec.pdf",
-                "file_data": "data:application/pdf;base64,AAAA",
-            },
-        },
-    )
-
-
-def test_build_file_block_names_a_nameless_file():
-    block = build_file_block(_selection("document", "csv"), data_base64="AAAA")
-
-    assert block.item["file"]["filename"] == "unnamed"
-
-
-def test_every_selectable_format_reaches_bedrock_as_what_it_was_selected_as():
-    # LiteLLM turns each item into a Converse block; the block's kind and
-    # format must be the ones the file was selected as.
-    mime_types = {mime for _, mimes in CONVERSE_FORMATS.values() for mime in mimes}
-    selections = [
-        selection
-        for n, mime in enumerate(sorted(mime_types))
-        for selection in select_files(
-            [{"user": "U1", "files": [_file(f"F{n}", mime)]}],
-            bot_user_id=None,
-            bot_scopes=["files:read"],
-            allowed_modalities=("image", "document", "video"),
+# Replies whose cost differs from a naive reading of their `text`: JSON
+# escaping (a Japanese character travels as six bytes, not three), the
+# Markdown mrkdwn becomes, a reply read from its blocks (Slack's summary
+# leaves a table out of `text`), a non-string `text`, a name standing in for
+# a longer ID, a masked word, and the files a reply names.
+LISTED = {
+    "text": "Here they are:",
+    "blocks": _blocks(_section(_word("Here they are:"))),
+}
+TABLE = {
+    "type": "table",
+    "rows": [
+        [_blocks(_section(_word("fruit")))[0]],
+        [_blocks(_section(_word("apple")))[0]],
+    ],
+}
+ESTIMATED: list[dict] = [
+    *(
+        {"text": text}
+        for text in (
+            "",
+            "aaaa",
+            "hello",
+            "ああああ",
+            "*bold*",
+            '"\\\n\t\x01',
+            "hi <@U0AAAAAAAAA> 😀",
         )
-    ]
-    assert len(selections) == len(mime_types)
+    ),
+    {"text": None},
+    LISTED,
+    {**LISTED, "blocks": [*LISTED["blocks"], TABLE]},
+    {"text": "look", "files": [{"id": "F1", "name": "a.png"}]},
+    {"text": "", "files": [{"id": "F1", "title": "表", "name": "t.csv"}]},
+]
 
-    for selection in selections:
-        item = build_file_block(selection, data_base64="AAAA").item
-        url = (
-            item["image_url"]["url"]
-            if item["type"] == "image_url"
-            else item["file"]["file_data"]
+
+@pytest.mark.parametrize("names", [{}, {"U0AAAAAAAAA": "iwamot", "U0AAA": "山田"}])
+def test_a_reply_adds_to_the_payload_what_cobito_estimates_it_at(names: dict[str, str]):
+    # Cobito cuts a thread to the payload's limit by its estimates. An
+    # estimate may add a fixed allowance, which must leave room for the
+    # separator before the next message, but must not drift with what the
+    # reply says.
+    patterns = [("o", "[O]")]
+    allowances: dict[str, set[int]] = {"user": set(), "assistant": set()}
+    for user, said in product(("U0AAA", "U0AAAAAAAAA", BOT), ESTIMATED):
+        reply = {"user": user, **said}
+        # The bot's last reply is dropped, so somebody else's comes after it.
+        thread = [
+            {"user": "U0AAA", "text": "open"},
+            reply,
+            {"user": "U0AAA", "text": "close"},
+        ]
+        message = build_reply_messages(
+            thread,
+            BOT,
+            file_blocks_by_id={},
+            redact_patterns=patterns,
+            redaction_enabled=True,
+            display_names=names,
+        )[1]
+        estimate = reply_payload_bytes(
+            reply,
+            bot_user_id=BOT,
+            display_names=names,
+            rewrite=lambda text: text.replace("o", "[O]"),
         )
+        # As LiteLLM encodes it.
+        allowances[message["role"]].add(estimate - len(json.dumps(message)))
+    for role, allowance in allowances.items():
+        assert len(allowance) == 1, (role, allowance)
+        assert min(allowance) >= len(", ")
 
-        block = BedrockImageProcessor.process_image_sync(url)
 
-        assert block.get(selection.modality, {}).get("format") == selection.format
+# --- the files ----------------------------------------------------------------------
+
+# The formats LiteLLM knows only by their file extensions.
+BY_EXTENSION = {
+    "mkv": "video/mkv",
+    "mov": "video/mov",
+    "flv": "video/flv",
+    "wmv": "video/wmv",
+    "three_gp": "video/3gp",
+}
+
+
+def test_every_format_reaches_bedrock_as_what_it_is_within_the_overhead_allowed():
+    for format_, (modality, mime_types) in CONVERSE_FORMATS.items():
+        for name, data in product([None, "", "spec.pdf", "日" * 255], ["", "AAAA"]):
+            selection = FileToFetch(
+                file_id="F1",
+                url="https://files.slack.com/F1",
+                modality=modality,
+                format=format_,
+                name=name,
+                editable=False,
+            )
+            block = build_file_block(selection, data_base64=data)
+            mime_type = BY_EXTENSION.get(format_, mime_types[0])
+            url = f"data:{mime_type};base64,{data}"
+            item: dict = (
+                {"type": "image_url", "image_url": {"url": url}}
+                if modality == "image"
+                else {
+                    "type": "file",
+                    "file": {"filename": name or "unnamed", "file_data": url},
+                }
+            )
+            assert block == FileBlock(modality=modality, item=item), format_
+
+            # What LiteLLM sends Bedrock for it.
+            sent: dict = dict(BedrockImageProcessor.process_image_sync(url))
+            assert list(sent) == [modality], format_
+            # Of formats that share a media type, a file is taken as the first.
+            assert CONVERSE_FORMATS[sent[modality]["format"]][1] == mime_types
+            assert (
+                len(json.dumps(sent)) - len(data) + len(", ")
+                <= FILE_BLOCK_OVERHEAD_BYTES
+            ), format_

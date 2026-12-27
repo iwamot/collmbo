@@ -19,15 +19,18 @@ the call fails, a time-out among them. One that was cancelled
 leaves no session; clearing what it showed is the cancel's part. By the
 time the sign-in link is shown, the workload allows the address the person
 comes back to, whether it was just created or already there.
+
+Disabling a server and cancelling a sign-in end what they end even when the
+Home tab cannot be updated, and fail then.
 """
 
 from __future__ import annotations
 
 import time
+from collections.abc import Awaitable, Callable
 
 import pytest
 from botocore.exceptions import (
-    BotoCoreError,
     ClientError,
     EndpointConnectionError,
     NoCredentialsError,
@@ -40,7 +43,6 @@ from app.mcp import agentcore_service, config_service, oauth_tools_service
 from app.mcp import oauth_control_service as control
 from app.mcp.client_service import MCPAuthorizationError, MCPConnectionError
 from app.mcp.config_logic import normalize_mcp_config
-from tests.home_tab_failures_test import SLACK_FAILURES
 from tests.reply_failures_test import ANY_SLACK_CALL
 
 PERSON = "U0AAA0001"
@@ -70,7 +72,6 @@ ANY_AWS_CALL = [
 ]
 # How listing the server's tools fails: it cannot be reached, or it refuses
 # the token.
-FAILURES = (ClientError, BotoCoreError, MCPConnectionError, *SLACK_FAILURES)
 ANY_LISTING = [
     Failure(MCPConnectionError("Could not list the tools")),
     Failure(MCPAuthorizationError("refused the credential")),
@@ -165,7 +166,7 @@ def nothing_waits_for_the_person() -> None:
 
 def an_enabling_whose_waiting_ended_raises_nothing(result: Result):
     if waiting_ended(result):
-        assert result.return_value is None
+        assert result.raised is None
 
 
 def an_enabling_whose_waiting_ended_leaves_no_session(result: Result):
@@ -180,11 +181,11 @@ def an_enabling_that_waited_past_its_time_leaves_nothing_waiting(result: Result)
 
 def a_call_that_fails_fails_the_enabling(result: Result):
     if not waiting_ended(result):
-        assert result.return_value is not None
+        assert result.raised is not None
 
 
 def an_enabling_that_fails_leaves_nothing_waiting(result: Result):
-    if not waiting_ended(result) and result.return_value is not None:
+    if not waiting_ended(result) and result.raised is not None:
         nothing_waits_for_the_person()
 
 
@@ -219,13 +220,6 @@ def test_a_listed_server_stays_enabled_whatever_fails_after(there: list[str] | N
     # Only the Home tab is updated through it, and that is answered here.
     slack = AsyncWebClient()
 
-    async def enable() -> Exception | None:
-        try:
-            await control.enable_user_oauth_session(slack, PERSON, 0, home.update)
-        except FAILURES as error:
-            return error
-        return None
-
     def nobody_signed_in() -> None:
         oauth_tools_service.user_oauth_sessions.clear()
         control.user_oauth_urls.clear()
@@ -250,9 +244,13 @@ def test_a_listed_server_stays_enabled_whatever_fails_after(there: list[str] | N
         Patch(control.fetch_mcp_oauth_tools, fake=list_tools, failures=ANY_LISTING),
         Patch(HomeTab.update, failures=ANY_SLACK_CALL),
     ]
-    runs = run(enable, patches, reset=[nobody_signed_in])
-    happy = next(runs)
-    assert happy.return_value is None
+    runs = run(
+        control.enable_user_oauth_session,
+        args=lambda: [slack, PERSON, 0, home.update],
+        patches=patches,
+        reset=[nobody_signed_in],
+    )
+    next(runs)
     session = oauth_tools_service.get_user_oauth_session_for_server(PERSON, SERVER)
     assert session["tools"] == TOOLS
     check(
@@ -266,3 +264,146 @@ def test_a_listed_server_stays_enabled_whatever_fails_after(there: list[str] | N
         when_listing_the_tools_fails_there_is_no_session,
         the_workload_allows_the_way_back_once_the_sign_in_link_is_shown,
     )
+
+
+@pytest.mark.parametrize(
+    "end",
+    [control.disable_user_oauth_session, control.cancel_user_oauth_polling],
+    ids=["disable", "cancel"],
+)
+def test_what_the_person_ends_is_ended_even_if_the_home_tab_is_not_updated(
+    end: Callable[..., Awaitable[None]],
+):
+    home = HomeTab()
+    slack = AsyncWebClient()
+    disables = end is control.disable_user_oauth_session
+
+    def under_way() -> None:
+        control.set_user_oauth_url(PERSON, SERVER, "https://auth.example/authorize")
+        control.set_user_oauth_oauth_verification_code(PERSON, SERVER, "12345678")
+        if disables:
+            oauth_tools_service.set_user_oauth_session(PERSON, SERVER, "token", 1)
+        else:
+            key = agentcore_service.create_poller_key(PERSON, SERVER)
+            agentcore_service.active_oauth_pollers[key] = (
+                agentcore_service.CancellableTokenPoller(lambda: None)
+            )
+
+    runs = run(
+        end,
+        args=lambda: [slack, PERSON, 0, home.update],
+        patches=[Patch(HomeTab.update, failures=ANY_SLACK_CALL)],
+        reset=[under_way],
+    )
+    next(runs)
+
+    def a_tab_that_is_not_updated_fails_the_press(result: Result):
+        assert result.raised is result.failures()[0].effect
+
+    def nothing_is_left_of_it(result: Result):
+        nothing_waits_for_the_person()
+        assert session_left() == {}
+        assert agentcore_service.active_oauth_pollers == {}
+
+    check(runs, a_tab_that_is_not_updated_fails_the_press, nothing_is_left_of_it)
+
+
+LINK = ("https://auth.example/authorize", "12345678")
+
+
+async def update_home(client: object, user_id: str) -> None:
+    # Looked up as it is called, so that a call can be failed.
+    await HomeTab().update(client, user_id)
+
+
+def under_way() -> None:
+    """The person has been shown the sign-in link."""
+    oauth_tools_service.user_oauth_sessions.clear()
+    control.set_user_oauth_url(PERSON, SERVER, LINK[0])
+    control.set_user_oauth_oauth_verification_code(PERSON, SERVER, LINK[1])
+
+
+def shown() -> tuple[str | None, str | None]:
+    """The link and the code the Home tab shows."""
+    return (
+        control.get_user_oauth_urls(PERSON).get(SERVER),
+        control.get_user_oauth_verification_codes(PERSON).get(SERVER),
+    )
+
+
+def the_failure_comes_out(result: Result):
+    assert result.raised is result.failures()[0].effect
+
+
+def test_the_link_is_kept_to_be_shown_even_if_the_home_tab_is_not_updated():
+    key = agentcore_service.create_poller_key(PERSON, SERVER)
+    agentcore_service.active_oauth_pollers[key] = (
+        agentcore_service.CancellableTokenPoller(lambda: None)
+    )
+
+    def please_wait() -> None:
+        control.set_user_oauth_url_as_processing(PERSON, SERVER)
+        control.clear_user_oauth_oauth_verification_code(PERSON, SERVER)
+
+    runs = run(
+        control.create_auth_url_callback(AsyncWebClient(), PERSON, SERVER, update_home),
+        args=[*LINK],
+        patches=[Patch(HomeTab.update, failures=ANY_SLACK_CALL)],
+        reset=[please_wait],
+    )
+    next(runs)
+
+    def the_link_and_its_code_are_kept(result: Result):
+        assert shown() == LINK
+
+    check(runs, the_failure_comes_out, the_link_and_its_code_are_kept)
+
+
+def test_a_token_signs_the_person_in_only_once_the_tools_are_listed():
+    runs = run(
+        control.create_token_callback(
+            AsyncWebClient(), PERSON, SERVER, "http://desk.example/mcp", update_home
+        ),
+        args=["token"],
+        patches=[
+            Patch(HomeTab.update, failures=ANY_SLACK_CALL),
+            Patch(control.fetch_mcp_oauth_tools, fake=list_tools, failures=ANY_LISTING),
+        ],
+        reset=[under_way],
+    )
+    next(runs)
+    assert session_left().items() >= {"token": "token", "tools": TOOLS}.items()
+
+    def nothing_waits(result: Result):
+        nothing_waits_for_the_person()
+
+    def tools_that_cannot_be_listed_leave_no_session(result: Result):
+        if result.failed_calls(to=control.fetch_mcp_oauth_tools):
+            assert session_left() == {}
+
+    def once_they_are_listed_the_session_stays(result: Result):
+        listings = result.calls(to=control.fetch_mcp_oauth_tools)
+        if listings and not result.failed_calls(to=control.fetch_mcp_oauth_tools):
+            assert session_left()["tools"] == TOOLS
+
+    check(
+        runs,
+        the_failure_comes_out,
+        nothing_waits,
+        tools_that_cannot_be_listed_leave_no_session,
+        once_they_are_listed_the_session_stays,
+    )
+
+
+def test_a_person_who_took_too_long_is_offered_to_start_again():
+    runs = run(
+        control.create_timeout_callback(AsyncWebClient(), PERSON, SERVER, update_home),
+        patches=[Patch(HomeTab.update, failures=ANY_SLACK_CALL)],
+        reset=[under_way],
+    )
+    next(runs)
+
+    def nothing_waits(result: Result):
+        nothing_waits_for_the_person()
+
+    check(runs, the_failure_comes_out, nothing_waits)

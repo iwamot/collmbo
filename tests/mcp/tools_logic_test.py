@@ -4,8 +4,8 @@ Tests for MCP tools logic module.
 
 import base64
 import itertools
+from copy import deepcopy
 
-import pytest
 from cobito import FileOutput
 from mcp.types import (
     AudioContent,
@@ -20,240 +20,84 @@ from mcp.types import (
     Tool,
 )
 
-from app.mcp.oauth_tools_logic import parse_mcp_tool_name
 from app.mcp.tools_logic import (
     build_mcp_tool_name,
     render_tool_result,
     transform_mcp_spec_to_classic_tool,
 )
-from app.tools_logic import is_mcp_tool_name, tool_display_name
 
 SPEC_NAMES = [
     "",
     "tool1",
-    "get_weather",
     "get_user_info",
-    "my-complex-tool",
     "tool-with-multiple-hyphens-in-name",
     "_",
-    "__",
-    "0",
     "0_x",
     "n_0_x",
     "日本",
-    "search",
-    "search_documentation",
-    "a_b",
-    "a_b_c",
 ]
-AUTH_TYPES = ["none", "user_federation", "bearer"]
+AUTH_TYPES = {"none": "n", "user_federation": "u", "bearer": "b"}
 SERVER_INDEXES = [0, 1, 3, 10, 12]
-# What a name may start with, and what may stand where the index goes: the
-# indexes the builder writes, and what int() or str.isdigit() would also take.
-PREFIXES = ["n", "u", "b", "x", "N", "", "unknown"]
-INDEX_TEXTS = [
-    "0",
-    "1",
-    "10",
-    "12",
-    "01",
-    "00",
-    "-1",
-    "+1",
-    " 1",
-    "1 ",
-    "²",
-    "١",
-    "1_0",
-    "a",
-    "invalidindex",
-    "",
-]
-PLAIN_NAMES = [
-    "search",
-    "x_0_y",
-    "n_x_y",
-    "tool1",
-    "get_weather",
-    "invalid",
-    "invalid_tool",
-    "tool1_n",
-    "n_0",
-    "",
-]
-SENTINEL = ("", "", -1)
 
 
-def _built(name: str) -> tuple[str, str, int] | None:
-    """What the builder would have to be given to make the name, if anything."""
-    for auth_type in AUTH_TYPES:
-        for index in range(1000):
-            prefix = build_mcp_tool_name("", auth_type, index)
-            if name.startswith(prefix):
-                return name[len(prefix) :], auth_type, index
-    return None
-
-
-def test_a_built_name_reads_back_as_what_built_it():
+def test_a_name_says_whose_tool_it_is_and_no_two_tools_share_one():
+    built: dict[str, tuple[str, str, int]] = {}
     for spec, auth_type, index in itertools.product(
         SPEC_NAMES, AUTH_TYPES, SERVER_INDEXES
     ):
         name = build_mcp_tool_name(spec, auth_type, index)
-        assert parse_mcp_tool_name(name) == (spec, auth_type, index), name
-        assert is_mcp_tool_name(name), name
-        assert tool_display_name(name) == spec, name
+        assert name.startswith(f"{AUTH_TYPES[auth_type]}_{index}_"), name
+        assert name.endswith(spec), name
+        assert name not in built, (name, built[name])
+        built[name] = (spec, auth_type, index)
 
 
-def test_only_a_name_the_builder_makes_reads_as_an_mcp_tool():
-    names = PLAIN_NAMES + [
-        f"{prefix}_{index}_{spec}"
-        for prefix, index, spec in itertools.product(PREFIXES, INDEX_TEXTS, SPEC_NAMES)
-    ]
-    for name in names:
-        built = _built(name)
-        assert parse_mcp_tool_name(name) == (built or SENTINEL), name
-        assert is_mcp_tool_name(name) is (built is not None), name
-        assert tool_display_name(name) == (name if built is None else built[0]), name
-
-
-@pytest.mark.parametrize(
-    "mcp_spec, auth_type, server_index, expected",
-    [
-        (
-            Tool(
-                name="test_tool",
-                description="Test tool",
-                input_schema={
-                    "type": "object",
-                    "properties": {"param": {"type": "string"}},
-                },
-            ),
-            "none",
-            0,
-            {
-                "type": "function",
-                "function": {
-                    "name": "n_0_test_tool",
-                    "description": "Test tool",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"param": {"type": "string"}},
-                    },
-                },
-            },
-        ),
-        (
-            Tool(
-                name="test_tool",
-                description="Test tool",
-                input_schema={
-                    "type": "object",
-                    "properties": {"param": {"type": "string", "format": "invalid"}},
-                },
-            ),
-            "none",
-            0,
-            {
-                "type": "function",
-                "function": {
-                    "name": "n_0_test_tool",
-                    "description": "Test tool",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "param": {"type": "string", "format": "invalid"}
-                        },
-                    },
-                },
-            },
-        ),
-        (
-            Tool(
-                name="test_tool",
-                description="Test tool",
-                input_schema={
-                    "type": "object",
-                    "properties": {"param": {"type": "string", "format": "date-time"}},
-                },
-            ),
-            "none",
-            0,
-            {
-                "type": "function",
-                "function": {
-                    "name": "n_0_test_tool",
-                    "description": "Test tool",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "param": {"type": "string", "format": "date-time"}
-                        },
-                    },
-                },
-            },
-        ),
-        (
-            Tool(
-                name="test_tool",
-                description="Test tool without type",
-                input_schema={"properties": {"param": {"type": "string"}}},
-            ),
-            "none",
-            0,
-            {
-                "type": "function",
-                "function": {
-                    "name": "n_0_test_tool",
-                    "description": "Test tool without type",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"param": {"type": "string"}},
-                    },
-                },
-            },
-        ),
-        (
-            Tool(
-                name="test_tool",
-                description="Test tool without properties",
-                input_schema={"type": "object"},
-            ),
-            "none",
-            0,
-            {
-                "type": "function",
-                "function": {
-                    "name": "n_0_test_tool",
-                    "description": "Test tool without properties",
-                    "parameters": {"type": "object", "properties": {}},
-                },
-            },
-        ),
-        (
-            Tool(name="bare_tool", input_schema={"type": "object"}),
-            "bearer",
-            2,
-            {
-                "type": "function",
-                "function": {
-                    "name": "b_2_bare_tool",
-                    "description": "Tool which performs bare_tool",
-                    "parameters": {"type": "object", "properties": {}},
-                },
-            },
-        ),
-    ],
-)
-def test_transform_mcp_spec_to_classic_tool(
-    mcp_spec, auth_type, server_index, expected
-):
-    result = transform_mcp_spec_to_classic_tool(
-        mcp_spec=mcp_spec,
-        auth_type=auth_type,
-        server_index=server_index,
+# What a schema may leave out, with what it is given then.
+SCHEMA_TYPE: list[tuple[dict, dict]] = [
+    ({}, {"type": "object"}),
+    ({"type": "object"}, {"type": "object"}),
+]
+SCHEMA_PROPERTIES: list[tuple[dict, dict]] = [({}, {"properties": {}})] + [
+    ({"properties": properties}, {"properties": properties})
+    for properties in (
+        {},
+        {"param": {"type": "string"}},
+        {"param": {"type": "string", "format": "invalid"}},
+        {"param": {"type": "string", "format": "date-time"}},
+        {"a": {"type": "object", "properties": {"b": {}}}, "type": {}},
     )
+]
+SCHEMA_REST: list[dict] = [
+    {},
+    {"required": ["param"], "additionalProperties": False, "$defs": {"日": {}}},
+]
 
-    assert result == expected
+
+def test_a_tool_is_offered_under_its_name_with_its_schema_made_whole():
+    for (type_, whole_type), (properties, whole_properties), rest in itertools.product(
+        SCHEMA_TYPE, SCHEMA_PROPERTIES, SCHEMA_REST
+    ):
+        for name, description, (auth_type, short), index in itertools.product(
+            ["test_tool", "bare_tool"],
+            [None, "", "Test tool"],
+            AUTH_TYPES.items(),
+            [0, 2],
+        ):
+            schema = {**type_, **properties, **rest}
+            spec = Tool(name=name, description=description, input_schema=schema)
+            given = deepcopy(spec)
+            assert transform_mcp_spec_to_classic_tool(
+                mcp_spec=spec, auth_type=auth_type, server_index=index
+            ) == {
+                "type": "function",
+                "function": {
+                    "name": f"{short}_{index}_{name}",
+                    # One without a description still has one for the model.
+                    "description": description or f"Tool which performs {name}",
+                    "parameters": {**whole_type, **whole_properties, **rest},
+                },
+            }
+            assert spec == given
 
 
 def _text(text: str) -> TextContent:

@@ -1,7 +1,8 @@
+from itertools import product
+
 import litellm
-import pytest
 from litellm.exceptions import MidStreamFallbackError
-from litellm.types.utils import Choices, Delta, Message, ModelResponse, StreamingChoices
+from litellm.types.utils import Delta, ModelResponse, StreamingChoices
 
 from app.litellm_logic import (
     extract_delta_content,
@@ -9,124 +10,88 @@ from app.litellm_logic import (
     is_model_timeout,
     is_reasoning_chunk,
 )
+from app.litellm_service import extract_message_from_chunks
+
+CONTENTS = [None, "", "Hello", "17", "日本\n"]
+# Reasoning whose text the provider hides arrives empty.
+REASONINGS = [None, "", "Let me"]
+FINISHES = [None, "stop", "length", "tool_calls"]
 
 
-@pytest.mark.parametrize(
-    "chunk, expected",
-    [
-        (
-            ModelResponse(
-                choices=[StreamingChoices(delta=Delta(content="Hello"))],
-                stream=True,
-            ),
-            "Hello",
-        ),
-        (
-            ModelResponse(
-                choices=[StreamingChoices(delta=Delta(tool_calls=[]))],
-                stream=True,
-            ),
-            None,
-        ),
-        (
-            ModelResponse(
-                choices=[StreamingChoices(delta=None)],
-                stream=True,
-            ),
-            None,
-        ),
-        (
-            ModelResponse(
-                choices=[],
-                stream=True,
-            ),
-            None,
-        ),
-    ],
-)
-def test_extract_delta_content(chunk, expected):
-    result = extract_delta_content(chunk)
-
-    assert result == expected
+def _chunk(delta: Delta | None, finish_reason: str | None = None) -> ModelResponse:
+    chunk = ModelResponse(choices=[StreamingChoices(delta=delta)], stream=True)
+    # LiteLLM fills in "stop" for a reason that is not given.
+    chunk.choices[0]["finish_reason"] = finish_reason
+    return chunk
 
 
-@pytest.mark.parametrize(
-    "chunk, expected",
-    [
-        (
-            ModelResponse(
-                choices=[
-                    Choices(
-                        finish_reason="stop",
-                        index=0,
-                        message=Message(content="Hello"),
-                    )
-                ],
-            ),
-            True,
-        ),
-        (
-            ModelResponse(
-                choices=[
-                    Choices(
-                        finish_reason="length",
-                        index=0,
-                        message=Message(role="assistant"),
-                    )
-                ],
-            ),
-            True,
-        ),
-    ],
-)
-def test_is_final_chunk(chunk, expected):
-    result = is_final_chunk(chunk)
-
-    assert result == expected
-
-
-@pytest.mark.parametrize(
-    "choices, expected",
-    [
-        ([StreamingChoices(delta=Delta(reasoning_content="Let me"))], True),
-        # Reasoning whose text the provider hides arrives empty.
-        ([StreamingChoices(delta=Delta(reasoning_content=""))], True),
-        ([StreamingChoices(delta=Delta(content=""))], False),
-        ([StreamingChoices(delta=Delta(content="17"))], False),
-        ([StreamingChoices(delta=Delta(tool_calls=[]))], False),
-        ([StreamingChoices(delta=None)], False),
-        ([], False),
-    ],
-)
-def test_a_chunk_is_reasoning_when_it_carries_reasoning_even_empty(choices, expected):
-    chunk = ModelResponse(choices=choices, stream=True)
-
-    assert is_reasoning_chunk(chunk) is expected
-
-
-MODEL = "openai/gpt-x"
-TIMEOUT = litellm.Timeout("timed out", model=MODEL, llm_provider="openai")
-CUT_OFF = litellm.APIConnectionError("cut", llm_provider="openai", model=MODEL)
-
-
-def mid_stream(original: Exception | None) -> MidStreamFallbackError:
-    return MidStreamFallbackError(
-        "failed", model=MODEL, llm_provider="openai", original_exception=original
+def _delta(content: str | None, reasoning: str | None, tools: bool) -> Delta:
+    return Delta(
+        content=content,
+        reasoning_content=reasoning,
+        tool_calls=[] if tools else None,
     )
 
 
-@pytest.mark.parametrize(
-    "error, expected",
-    [
-        (TIMEOUT, True),
-        # A stream that times out after it started.
-        (mid_stream(TIMEOUT), True),
-        (mid_stream(CUT_OFF), False),
-        (mid_stream(None), False),
-        (CUT_OFF, False),
+# What a chunk that says nothing at all may look like.
+EMPTY = [_chunk(None), ModelResponse(choices=[], stream=True)]
+
+
+def test_a_chunks_text_is_the_text_it_carries():
+    for content, reasoning, tools, finish in product(
+        CONTENTS, REASONINGS, [False, True], FINISHES
+    ):
+        chunk = _chunk(_delta(content, reasoning, tools), finish)
+        assert extract_delta_content(chunk) == content, chunk
+    for chunk in EMPTY:
+        assert extract_delta_content(chunk) is None
+
+
+def test_a_chunk_is_reasoning_when_it_carries_reasoning_even_empty():
+    for content, reasoning, tools in product(CONTENTS, REASONINGS, [False, True]):
+        chunk = _chunk(_delta(content, reasoning, tools))
+        assert is_reasoning_chunk(chunk) is (reasoning is not None), chunk
+    for chunk in EMPTY:
+        assert is_reasoning_chunk(chunk) is False
+
+
+def test_a_chunk_is_the_last_when_it_says_why_the_reply_ended():
+    for content, reasoning, finish in product(CONTENTS, REASONINGS, FINISHES):
+        chunk = _chunk(_delta(content, reasoning, False), finish)
+        assert is_final_chunk(chunk) is (finish is not None), chunk
+
+
+def test_only_the_model_not_answering_in_time_is_a_model_timeout():
+    model = "openai/gpt-x"
+    errors: list[tuple[Exception | None, bool]] = [
+        (litellm.Timeout("timed out", model=model, llm_provider="openai"), True),
+        (
+            litellm.APIConnectionError("cut", llm_provider="openai", model=model),
+            False,
+        ),
         # Slack's calls time out with the built-in error.
         (TimeoutError(), False),
-    ],
-)
-def test_only_the_model_not_answering_in_time_is_a_model_timeout(error, expected):
-    assert is_model_timeout(error) is expected
+        (None, False),
+    ]
+    for error, expected in errors:
+        if error is not None:
+            assert is_model_timeout(error) is expected, error
+        # A stream that fails after it started.
+        wrapped = MidStreamFallbackError(
+            "failed", model=model, llm_provider="openai", original_exception=error
+        )
+        assert is_model_timeout(wrapped) is expected, error
+
+
+def test_the_message_of_a_stream_is_all_its_text_in_order():
+    pieces = ["", "a", " b", "日本\n"]
+    for size in range(1, 5):
+        for texts in product(pieces, repeat=size):
+            chunks = [
+                *(_chunk(Delta(role="assistant", content=text)) for text in texts),
+                _chunk(Delta(), "stop"),
+            ]
+            message = extract_message_from_chunks(chunks)
+            assert message is not None
+            assert message.role == "assistant"
+            assert (message.content or "") == "".join(texts), texts

@@ -1,0 +1,529 @@
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+from copy import deepcopy
+from dataclasses import dataclass
+from itertools import permutations, product
+from typing import Literal
+
+import pytest
+from cobito import Form, build_form_blocks, parse_form
+
+from app.elicitation_logic import (
+    Problems,
+    Question,
+    answered_blocks,
+    build_question_blocks,
+    needs_time_zone,
+    paused_metadata,
+    question_text,
+    read_answers,
+    read_paused_metadata,
+    read_questions,
+    replies_until,
+    show_problems,
+    unanswerable_text,
+)
+
+# --- the questions a server may ask -------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Filling:
+    """One way to fill in a form, with what it is read as."""
+
+    # The first field's part of the press's state, if it was filled in.
+    state: dict | None
+    content: dict | None = None
+    problems: tuple[str, ...] = ()
+    # What the answered message says of it.
+    receipt: str = "_Nothing filled in._"
+
+
+@dataclass(frozen=True)
+class Asked:
+    """One question, as the server sends it and as Collmbo is to ask it."""
+
+    key: str
+    message: str
+    schema: dict | None = None
+    fillings: tuple[Filling, ...] = ()
+    url: str | None = None
+    # The link that opens the URL, and the domain it is said to open.
+    link: str = ""
+
+    def request(self) -> dict:
+        params: dict = {"mode": "form", "requestedSchema": self.schema}
+        if self.url is not None:
+            params = {"mode": "url", "url": self.url}
+        params["message"] = self.message
+        return {"method": "elicitation/create", "params": params}
+
+    def question(self) -> Question:
+        form = None
+        if self.schema is not None:
+            form = parse_form(self.schema)
+            assert isinstance(form, Form)
+        return Question(key=self.key, message=self.message, form=form, url=self.url)
+
+
+def _schema(properties: dict, *required: str) -> dict:
+    return {"type": "object", "properties": properties, "required": list(required)}
+
+
+def _typed(text: str | None) -> dict:
+    return {"type": "plain_text_input", "value": text}
+
+
+NAME = Asked(
+    "n",
+    "Who?",
+    _schema({"name": {"type": "string", "title": "Name"}}, "name"),
+    (
+        Filling(_typed("Ann"), {"name": "Ann"}, receipt="*Name*: Ann"),
+        Filling(None, problems=("Name: required.",)),
+    ),
+)
+# Its message is shown as it is, not as mrkdwn.
+AGE = Asked(
+    "a",
+    "*Age* <?>",
+    _schema({"age": {"type": "integer", "title": "Age"}}),
+    (
+        Filling(_typed("7"), {"age": 7}, receipt="*Age*: 7"),
+        Filling(_typed("x"), problems=("Age: A whole number.",)),
+        Filling(None, {}),
+    ),
+)
+WHEN = Asked(
+    "w",
+    "",
+    _schema(
+        {"at": {"type": "string", "format": "date-time"}, "note": {"type": "string"}}
+    ),
+    (
+        Filling(
+            {"type": "datetimepicker", "selected_date_time": 1797195600},
+            {"at": "2026-12-14T06:00:00+09:00"},
+            receipt="*at*: 2026-12-14T06:00:00+09:00",
+        ),
+        Filling(None, {}),
+    ),
+)
+DAY = Asked(
+    "d",
+    "Which day?",
+    _schema({"day": {"type": "string", "format": "date"}}),
+    (Filling(None, {}),),
+)
+LOGIN = Asked(
+    "u",
+    "Sign in",
+    url="https://auth.example.com/login?x=<1>&y=|",
+    link=(
+        "<https://auth.example.com/login?x=&lt;1&gt;&amp;y=%7C"
+        "|https://auth.example.com/login?x=&lt;1&gt;&amp;y=|>"
+        "\nOpens *auth.example.com*"
+    ),
+)
+# What a URL shows of the domain before "@" is not the domain it opens.
+TRICK = Asked(
+    "t",
+    "",
+    url="http://bank.example@evil.example:8080/",
+    link=(
+        "<http://bank.example@evil.example:8080/"
+        "|http://bank.example@evil.example:8080/>\nOpens *evil.example*"
+    ),
+)
+ALL = (NAME, AGE, WHEN, DAY, LOGIN, TRICK)
+
+
+def _asks(largest: int = 3) -> Iterator[tuple[Asked, ...]]:
+    """Every order of up to so many of the questions."""
+    for size in range(1, largest + 1):
+        yield from permutations(ALL, size)
+
+
+def _questions(asks: tuple[Asked, ...]) -> list[Question]:
+    return [ask.question() for ask in asks]
+
+
+SERVERS = [
+    ("Tickets", "Tickets"),
+    ("Tick<ets>", "Tick&lt;ets&gt;"),
+    ("日&本", "日&amp;本"),
+]
+
+
+def _mrkdwn(block_id: str, text: str) -> dict:
+    return {
+        "type": "section",
+        "block_id": block_id,
+        "text": {"type": "mrkdwn", "text": text},
+    }
+
+
+def _button(name: str, label: str, style: str | None) -> dict:
+    button = {
+        "type": "button",
+        "action_id": f"collmbo_elicitation_{name}",
+        "text": {"type": "plain_text", "text": label},
+        "value": name,
+    }
+    return button if style is None else {**button, "style": style}
+
+
+def _parts(asks: tuple[Asked, ...], server: str = "Tickets") -> list[list[dict]]:
+    """
+    The message that asks: who asks, each question's message and form or
+    link, and the buttons they share. A form's own part stands by itself.
+    """
+    parts = [[_mrkdwn("elicitation.head", f"*{server}* asks:")]]
+    for i, ask in enumerate(asks):
+        said = {"type": "plain_text", "text": ask.message}
+        parts.append(
+            [{"type": "section", "block_id": f"message.{i}", "text": said}]
+            if ask.message
+            else []
+        )
+        form = ask.question().form
+        parts.append(
+            [_mrkdwn(f"url.{i}", ask.link)]
+            if form is None
+            else build_form_blocks(
+                form,
+                form_id=f"q{i}",
+                field_action_id="collmbo_elicitation_field",
+                buttons=(),
+            )
+        )
+    # Links alone are approved, not sent.
+    send, decline = ("Send", "Decline")
+    if all(ask.url is not None for ask in asks):
+        send, decline = ("Approve", "Reject")
+    buttons = [
+        _button("accept", send, "primary"),
+        _button("decline", decline, "danger"),
+        _button("cancel", "Cancel", None),
+    ]
+    actions = {
+        "type": "actions",
+        "block_id": "elicitation.actions",
+        "elements": buttons,
+    }
+    return [*parts, [actions]]
+
+
+def _message(parts: list[list[dict]]) -> list[dict]:
+    return [block for part in parts for block in part]
+
+
+# --- reading the questions ------------------------------------------------------------
+
+
+def test_a_request_is_read_as_its_questions_in_the_servers_order():
+    for asks in _asks():
+        requests = {ask.key: ask.request() for ask in asks}
+        given = deepcopy(requests)
+        assert read_questions(requests) == _questions(asks)
+        assert requests == given
+        for request in requests.values():
+            # One with no message to show.
+            request["params"]["message"] = None
+        read = read_questions(requests)
+        assert isinstance(read, list)
+        assert [question.message for question in read] == [""] * len(asks)
+
+
+NOT_WEB = "it asks to open a URL that is not a web address"
+
+
+def _opens(url: object) -> dict:
+    return {"method": "elicitation/create", "params": {"mode": "url", "url": url}}
+
+
+UNASKABLE: list[tuple[object, str]] = [
+    (
+        {"method": "sampling/createMessage", "params": {}},
+        "it asks for 'sampling/createMessage', which Collmbo does not support",
+    ),
+    (
+        {"method": "roots/list"},
+        "it asks for 'roots/list', which Collmbo does not support",
+    ),
+    ("x", "it asks for None, which Collmbo does not support"),
+    *(
+        (_opens(url), NOT_WEB)
+        for url in ("javascript:alert(1)", "https://", "ftp://x", "/login", "", None, 5)
+    ),
+    (
+        {
+            "method": "elicitation/create",
+            "params": {"requestedSchema": _schema({"x": {"type": "object"}})},
+        },
+        "field 'x': its type 'object' cannot be asked",
+    ),
+]
+
+
+def test_a_request_with_anything_that_cannot_be_asked_says_why_and_asks_nothing():
+    for nothing in (None, {}, [], "x"):
+        assert read_questions(nothing) == "it asks for nothing Collmbo can show"
+    for (request, reason), asks in product(UNASKABLE, [(), *_asks(2)]):
+        for place in range(len(asks) + 1):
+            requests: list[tuple[str, object]] = [
+                (ask.key, ask.request()) for ask in asks
+            ]
+            requests.insert(place, ("bad", request))
+            assert read_questions(dict(requests)) == reason, (request, place)
+
+
+# --- asking them ------------------------------------------------------------------------
+
+
+def test_the_message_names_the_server_and_asks_everything_under_shared_buttons():
+    for asks, (name, shown) in product(_asks(), SERVERS):
+        questions = _questions(asks)
+        assert build_question_blocks(name, questions) == _message(_parts(asks, shown))
+
+
+def test_a_message_slack_would_refuse_is_cut_short_or_not_asked():
+    # 50 blocks, and 3000 characters in one.
+    for fields, message, link in product(range(44, 51), ["", "m"], [False, True]):
+        properties = {f"f{i}": {"type": "string"} for i in range(fields)}
+        questions = [Asked("a", message, _schema(properties)).question()]
+        if link:
+            questions.append(TRICK.question())
+        blocks = build_question_blocks("S", questions)
+        # Who asks, and the buttons.
+        needed = 2 + fields + bool(message) + link
+        if needed <= 50:
+            assert isinstance(blocks, list)
+            assert len(blocks) == needed
+        else:
+            assert blocks == "it has more fields than one Slack message can hold (50)"
+    for length in (2999, 3000, 3001, 9000):
+        message = "日" * length
+        blocks = build_question_blocks(
+            "S", [Asked("a", message, url="http://x").question()]
+        )
+        assert isinstance(blocks, list)
+        shown = blocks[1]["text"]["text"]
+        if length <= 3000:
+            assert shown == message
+        else:
+            assert len(shown) == 3000
+            assert shown == message[:2999] + "…"
+
+
+def test_the_text_says_who_asks_and_everything_asked():
+    for asks, (name, _) in product(_asks(), SERVERS):
+        lines = question_text(name, _questions(asks)).split("\n")
+        assert lines.pop(0) == f"{name} asks:"
+        for ask in asks:
+            for said in (ask.message, ask.url):
+                if said:
+                    assert lines.pop(0) == said
+        assert lines == []
+
+
+def test_the_time_zone_is_needed_only_for_a_date_time():
+    for asks in _asks():
+        assert needs_time_zone(_questions(asks)) is (WHEN in asks), asks
+
+
+# --- the answer --------------------------------------------------------------------------
+
+Fillings = tuple[Filling | None, ...]
+
+
+def _filled(asks: tuple[Asked, ...]) -> Iterator[Fillings]:
+    """Every way to fill in the forms; None stands for a link."""
+    yield from product(*(ask.fillings or (None,) for ask in asks))
+
+
+def _state(fillings: Fillings) -> dict:
+    return {
+        "values": {
+            f"q{i}.0": {"v": filling.state}
+            for i, filling in enumerate(fillings)
+            if filling is not None and filling.state is not None
+        }
+    }
+
+
+def test_declining_or_cancelling_answers_every_question_whatever_is_filled_in():
+    actions: list[Literal["decline", "cancel"]] = ["decline", "cancel"]
+    for asks in _asks(2):
+        for fillings, action in product(_filled(asks), actions):
+            assert read_answers(
+                _questions(asks), action, state=_state(fillings), time_zone=None
+            ) == {ask.key: {"action": action} for ask in asks}
+
+
+def test_sending_answers_every_question_or_says_what_is_wrong_with_each():
+    for asks in _asks():
+        for fillings in _filled(asks):
+            state = _state(fillings)
+            given = deepcopy(state)
+            read = read_answers(
+                _questions(asks), "accept", state=state, time_zone="Asia/Tokyo"
+            )
+            pairs = list(zip(asks, fillings, strict=True))
+            wrong = {
+                ask.key: list(filling.problems)
+                for ask, filling in pairs
+                if filling is not None and filling.problems
+            }
+            # One form not filled in as asked keeps everything from being sent.
+            assert read == (
+                Problems(wrong)
+                if wrong
+                else {
+                    ask.key: {"action": "accept"}
+                    if filling is None
+                    else {"action": "accept", "content": filling.content}
+                    for ask, filling in pairs
+                }
+            ), (asks, fillings)
+            assert state == given
+
+
+def test_the_problems_of_each_form_are_shown_right_under_it():
+    texts = [["Name: required."], ["Age: A whole number.", "日本 <x>"]]
+    for asks in _asks():
+        forms = [i for i, ask in enumerate(asks) if ask.schema is not None]
+        for told in product([None, *texts], repeat=len(forms)):
+            problems = {i: said for i, said in zip(forms, told, strict=True) if said}
+            parts = _parts(asks)
+            blocks = _message(parts)
+            given = deepcopy(blocks)
+            for i, said in problems.items():
+                # Parts are the head, then two for each question.
+                parts[2 * i + 2].append(
+                    {
+                        "type": "context",
+                        "block_id": f"q{i}.problems",
+                        "elements": [
+                            {
+                                "type": "mrkdwn",
+                                "text": "\n".join(f":warning: {s}" for s in said),
+                            }
+                        ],
+                    }
+                )
+            by_key = Problems({asks[i].key: said for i, said in problems.items()})
+            shown = show_problems(blocks, _questions(asks), by_key)
+            assert shown == _message(parts), (asks, told)
+            # Sent again just as wrong, the message stays the same.
+            assert show_problems(shown, _questions(asks), by_key) == shown
+            assert blocks == given
+
+
+def test_an_answered_message_records_the_answer_and_who_gave_it():
+    actions: list[tuple[Literal["accept", "decline", "cancel"], str, str]] = [
+        ("accept", "Sent", "Approved"),
+        ("decline", "Declined", "Rejected"),
+        ("cancel", "Cancelled", "Cancelled"),
+    ]
+    for asks in _asks():
+        links_alone = all(ask.url is not None for ask in asks)
+        for fillings, (action, sent, approved) in product(_filled(asks), actions):
+            if any(filling is not None and filling.problems for filling in fillings):
+                continue
+            pairs = list(zip(asks, fillings, strict=True))
+            parts = _parts(asks)
+            blocks = _message(parts)
+            responses: dict[str, dict] = {}
+            for i, (ask, filling) in enumerate(pairs):
+                responses[ask.key] = {"action": action}
+                if filling is None:
+                    continue
+                if action == "accept":
+                    responses[ask.key]["content"] = filling.content
+                receipt = filling.receipt if action == "accept" else f"_{sent}._"
+                parts[2 * i + 2] = [
+                    {
+                        "type": "context",
+                        "block_id": f"q{i}.receipt",
+                        "elements": [{"type": "mrkdwn", "text": receipt}],
+                    }
+                ]
+            # No buttons are left to press.
+            by = f"{approved if links_alone else sent} by <@U1>"
+            parts[-1] = [
+                {
+                    "type": "context",
+                    "block_id": "elicitation.actions",
+                    "elements": [{"type": "mrkdwn", "text": by}],
+                }
+            ]
+            given = deepcopy((blocks, responses))
+            assert answered_blocks(
+                blocks, _questions(asks), responses, action=action, user_id="U1"
+            ) == _message(parts), (asks, fillings, action)
+            assert (blocks, responses) == given
+
+
+# --- the paused reply ---------------------------------------------------------------------
+
+
+def test_the_model_is_told_why_nobody_was_asked():
+    for reason in ["it asks for 'roots/list'", "日本", *(r for _, r in UNASKABLE)]:
+        assert unanswerable_text(reason) == (
+            "The tool asked for the user's input, which Collmbo did not ask for: "
+            f"{reason}. The tool did not run."
+        )
+
+
+def test_the_replies_kept_are_those_up_to_the_last_one_being_answered():
+    # Seconds and microseconds; as text, 10 comes before 9.
+    times = [(1, 100), (1, 200), (1, 300), (9, 999_999), (10, 0), (10, 1)]
+    replies = [{"ts": f"{s}.{us:06}", "text": f"{s} {us}"} for s, us in times]
+    given = deepcopy(replies)
+    untils = [*times, (0, 0), (1, 150), (9, 500_000), (100, 0)]
+    for until, short in product(untils, [False, True]):
+        text = f"{until[0]}.{until[1]:06}"
+        if short:
+            # The same time, written without the zeros at its end.
+            text = text.rstrip("0").rstrip(".")
+        assert replies_until(replies, text) == [
+            reply for reply, time in zip(replies, times, strict=True) if time <= until
+        ], text
+        assert replies == given
+
+
+EVENT = "collmbo_elicitation"
+KEPT: list[dict] = [
+    {"run": {}},
+    {"run": {"turn": [], "日": None}},
+    {"run_key": "paused-runs/a.json"},
+    {"run_key": ""},
+]
+
+
+def test_a_paused_reply_is_kept_as_it_is_in_the_messages_metadata():
+    for payload in KEPT:
+        given = deepcopy(payload)
+        metadata = paused_metadata(payload)
+        assert metadata == {"event_type": EVENT, "event_payload": given}
+        assert json.loads(json.dumps(metadata)) == metadata
+
+
+@pytest.mark.parametrize("around", [{}, {"ts": "1.0", "text": "asks"}])
+def test_only_a_message_that_keeps_a_paused_reply_reads_as_one(around: dict):
+    nothing_kept = [None, {}, [], "run", {"run": []}, {"run": None}, {"run_key": 3}]
+    events = [EVENT, "collmbo_history", "", None]
+    for event, payload in product(events, [*KEPT, *nothing_kept]):
+        message = {
+            **around,
+            "metadata": {"event_type": event, "event_payload": payload},
+        }
+        given = deepcopy(message)
+        kept = event == EVENT and payload in KEPT
+        assert read_paused_metadata(message) == (payload if kept else None), message
+        assert message == given
+    for message in (None, "x", around, {**around, "metadata": None}):
+        assert read_paused_metadata(message) is None

@@ -2,8 +2,6 @@ import json
 from copy import deepcopy
 from itertools import product
 
-import pytest
-
 from app.tools_logic import (
     AbandonReply,
     ContinueReply,
@@ -13,213 +11,179 @@ from app.tools_logic import (
     decide_after_tool_calls,
     decode_tool_call,
     format_rejected_tool_calls,
-    load_classic_tools,
+    is_mcp_tool_name,
     split_classic_tools_by_mcp_collision,
     split_classic_tools_by_reserved_name,
+    tool_display_name,
 )
+from tests.mcp.oauth_tools_logic_test import NAMES, read_by_hand
 
 
-@pytest.mark.parametrize(
-    "module_name, expected",
-    [
-        (
-            "examples.tools",
-            [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "get_current_weather",
-                        "description": "Get the current weather in a given location",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {
-                                "location": {
-                                    "type": "string",
-                                    "description": "The city and state, e.g. San Francisco, CA",
-                                },
-                                "unit": {
-                                    "type": "string",
-                                    "enum": ["celsius", "fahrenheit"],
-                                },
-                            },
-                            "required": ["location"],
-                        },
-                    },
-                }
-            ],
-        ),
-        (None, []),
-    ],
-)
-def test_load_classic_tools(module_name, expected):
-    result = load_classic_tools(module_name)
+def test_a_name_is_an_mcp_tools_when_it_is_written_as_one():
+    for name in NAMES:
+        assert is_mcp_tool_name(name) is (read_by_hand(name) is not None), name
 
-    assert result == expected
+
+def test_a_tool_is_shown_by_the_name_its_server_or_module_gave_it():
+    for name in NAMES:
+        read = read_by_hand(name)
+        assert tool_display_name(name) == (name if read is None else read[0]), name
+
+
+# A tool as a module may define it, with its name and whether the name is
+# written as an MCP tool's.
+KINDS: list[tuple[dict, str, bool]] = [
+    ({"function": {"name": "get_weather"}}, "get_weather", False),
+    ({"function": {"name": "reserved"}}, "reserved", False),
+    ({"function": {"name": "n_0_get_weather"}}, "n_0_get_weather", True),
+    ({"function": {"name": "u_3_search"}}, "u_3_search", True),
+    ({"function": {"name": "b_2_run"}}, "b_2_run", True),
+    ({"function": {}}, "", False),
+    ({}, "", False),
+]
+
+
+def _toolsets():
+    """Every list of up to three tools, each with its name and its kind."""
+    for size in range(4):
+        for picked in product(KINDS, repeat=size):
+            tools: list[dict] = []
+            for i, (definition, _, _) in enumerate(picked):
+                tool: dict = deepcopy(definition) | {"type": "function"}
+                if "function" in tool:
+                    # Two tools of one name are told apart by it.
+                    tool["function"]["description"] = f"definition {i}"
+                tools.append(tool)
+            names = [name for _, name, _ in picked]
+            yield tools, names, [collides for *_, collides in picked]
+
+
+def _parted(tools: list[dict], apart: list[bool]) -> tuple[list[dict], list[dict]]:
+    return (
+        [tool for tool, is_apart in zip(tools, apart, strict=True) if not is_apart],
+        [tool for tool, is_apart in zip(tools, apart, strict=True) if is_apart],
+    )
+
+
+def test_the_tools_named_as_an_mcp_tool_are_set_apart_in_order():
+    for tools, _, collides in _toolsets():
+        given = deepcopy(tools)
+        assert split_classic_tools_by_mcp_collision(tools) == _parted(tools, collides)
+        assert tools == given
+
+
+def test_the_tools_of_the_reserved_name_are_set_apart_in_order():
+    for tools, names, _ in _toolsets():
+        given = deepcopy(tools)
+        for reserved in ("reserved", "get_weather", "n_0_get_weather"):
+            apart = [name == reserved for name in names]
+            assert split_classic_tools_by_reserved_name(tools, reserved) == _parted(
+                tools, apart
+            )
+        assert tools == given
+
+
+def test_the_names_collected_are_those_of_the_tools():
+    for tools, names, _ in _toolsets():
+        given = deepcopy(tools)
+        assert collect_tool_names(tools) == set(names)
+        assert tools == given
 
 
 TOOL_NAMES = frozenset({"get_current_weather", "n_0_search"})
+# Values JSON tells apart, though Python may call two of them equal.
+VALUES = [
+    None,
+    True,
+    False,
+    0,
+    1,
+    42,
+    "",
+    "Tokyo 日本語\n",
+    ["a", None],
+    {"nested": [True, 1]},
+]
 
 
-def test_tool_partitions_preserve_every_definition_and_its_relative_order():
-    kinds = (
-        ({"function": {"name": "get_weather"}}, False, "get_weather"),
-        ({"function": {"name": "reserved"}}, False, "reserved"),
-        ({"function": {"name": "n_0_get_weather"}}, True, "n_0_get_weather"),
-        ({"function": {"name": "u_3_search"}}, True, "u_3_search"),
-        ({"function": {"name": "b_2_run"}}, True, "b_2_run"),
-        ({"function": {}}, False, ""),
-        ({}, False, ""),
-    )
-    for size in range(4):
-        for selected in product(kinds, repeat=size):
-            tools: list[dict] = []
-            for i, (definition, _, _) in enumerate(selected):
-                tool: dict = deepcopy(definition) | {"type": "function"}
-                if "function" in tool:
-                    tool["function"]["description"] = f"definition {i}"
-                tools.append(tool)
-            before = deepcopy(tools)
-            assert collect_tool_names(tools) == frozenset(
-                name for _, _, name in selected
-            )
-            assert split_classic_tools_by_mcp_collision(tools) == (
-                [
-                    tool
-                    for tool, (_, collides, _) in zip(tools, selected, strict=True)
-                    if not collides
-                ],
-                [
-                    tool
-                    for tool, (_, collides, _) in zip(tools, selected, strict=True)
-                    if collides
-                ],
-            )
-            for reserved in ("reserved", "get_weather", "n_0_get_weather"):
-                assert split_classic_tools_by_reserved_name(tools, reserved) == (
-                    [
-                        tool
-                        for tool, (_, _, name) in zip(tools, selected, strict=True)
-                        if name != reserved
-                    ],
-                    [
-                        tool
-                        for tool, (_, _, name) in zip(tools, selected, strict=True)
-                        if name == reserved
-                    ],
-                )
-            assert tools == before
-
-
-def test_offered_tool_arguments_preserve_json_values_without_coercion():
-    values = (
-        None,
-        True,
-        False,
-        0,
-        1,
-        42,
-        "",
-        "Tokyo 日本語\n",
-        ["a", None],
-        {"nested": [True, 1]},
-    )
+def test_a_call_is_decoded_only_when_offered_and_given_an_object():
     for name, first, second, ascii_only in product(
-        TOOL_NAMES, values, values, (False, True)
+        TOOL_NAMES, VALUES, VALUES, (False, True)
     ):
-        arguments = {"first": first, "second": second}
-        encoded = json.dumps(arguments, ensure_ascii=ascii_only)
-        result = decode_tool_call(name=name, arguments=encoded, tool_names=TOOL_NAMES)
-        assert isinstance(result, DecodedToolCall)
-        assert json.dumps(result.arguments, sort_keys=True) == json.dumps(
-            arguments, sort_keys=True
-        )
+        for arguments in ({}, {"first": first, "second": second}):
+            encoded = json.dumps(arguments, ensure_ascii=ascii_only)
+            result = decode_tool_call(
+                name=name, arguments=encoded, tool_names=TOOL_NAMES
+            )
+            assert isinstance(result, DecodedToolCall)
+            assert json.dumps(result.arguments) == json.dumps(arguments)
+
+    whole = '{"location": "Tokyo"}'
+    # Cut short anywhere, it is no JSON; the rest is JSON, but no object.
+    broken = [whole[:end] for end in range(len(whole))] + [whole + "}", "Tokyo"]
+    others = [
+        json.dumps(value) for value in [*VALUES, ["Tokyo"]] if value != VALUES[-1]
+    ]
     for name in TOOL_NAMES:
-        assert decode_tool_call(
-            name=name, arguments="{}", tool_names=TOOL_NAMES
-        ) == DecodedToolCall(arguments={})
+        for arguments in broken:
+            result = decode_tool_call(
+                name=name, arguments=arguments, tool_names=TOOL_NAMES
+            )
+            assert isinstance(result, RejectedToolCall), arguments
+            # The model is told where the JSON breaks.
+            assert result.reason.startswith(f"Invalid arguments for {name}: ")
+            assert "(char " in result.reason
+        for arguments in others:
+            assert decode_tool_call(
+                name=name, arguments=arguments, tool_names=TOOL_NAMES
+            ) == RejectedToolCall(
+                reason=f"Invalid arguments for {name}: expected a JSON object"
+            )
+    for name in ("", "get_weather", "search", "N_0_SEARCH", "n_0_search "):
+        for arguments in [whole, "{}", *broken, *others]:
+            assert decode_tool_call(
+                name=name, arguments=arguments, tool_names=TOOL_NAMES
+            ) == RejectedToolCall(reason=f"Unknown tool: {name}")
 
 
-@pytest.mark.parametrize(
-    "name, arguments, expected",
-    [
-        (
-            "get_weather",
-            '{"location": "Tokyo"}',
-            RejectedToolCall(reason="Unknown tool: get_weather"),
-        ),
-        ("", "{}", RejectedToolCall(reason="Unknown tool: ")),
-        (
-            "get_current_weather",
-            '{"location": ',
-            RejectedToolCall(
-                reason="Invalid arguments for get_current_weather: Expecting value: line 1 column 14 (char 13)"
-            ),
-        ),
-        (
-            "get_current_weather",
-            '["Tokyo"]',
-            RejectedToolCall(
-                reason="Invalid arguments for get_current_weather: expected a JSON object"
-            ),
-        ),
-    ],
-)
-def test_rejected_tool_calls_explain_why_they_cannot_be_dispatched(
-    name, arguments, expected
-):
-    assert (
-        decode_tool_call(name=name, arguments=arguments, tool_names=TOOL_NAMES)
-        == expected
-    )
+REASONS = [
+    "Unknown tool: get_weather",
+    "Unknown tool: a",
+    "Invalid arguments for b: expected a JSON object",
+    "no; tool",
+]
 
 
-@pytest.mark.parametrize(
-    "reasons, expected",
-    [
-        (
-            ["Unknown tool: get_weather"],
-            "The model kept calling tools it cannot use. Unknown tool: get_weather",
-        ),
-        (
-            ["Unknown tool: a", "Invalid arguments for b: expected a JSON object"],
-            (
-                "The model kept calling tools it cannot use. Unknown tool: a; "
-                "Invalid arguments for b: expected a JSON object"
-            ),
-        ),
-    ],
-)
-def test_format_rejected_tool_calls(reasons, expected):
-    assert format_rejected_tool_calls(reasons) == expected
+def test_an_abandoned_reply_gives_every_reason_in_order():
+    for size in range(1, 4):
+        for reasons in product(REASONS, repeat=size):
+            given = list(reasons)
+            told = format_rejected_tool_calls(given)
+            opening = "The model kept calling tools it cannot use. "
+            assert told.startswith(opening)
+            rest = told.removeprefix(opening)
+            for i, reason in enumerate(reasons):
+                assert rest.startswith(reason), told
+                rest = rest.removeprefix(reason)
+                if i < size - 1:
+                    assert rest.startswith("; "), told
+                    rest = rest.removeprefix("; ")
+            assert rest == ""
+            assert given == list(reasons)
 
 
-@pytest.mark.parametrize(
-    "rejections, rejected_tool_rounds, expected",
-    [
-        ([], 0, ContinueReply(rejected_tool_rounds=0)),
-        # A clean round after a rejected one keeps the count, so a later
-        # rejection still ends the reply.
-        ([], 1, ContinueReply(rejected_tool_rounds=1)),
-        (["no tool x"], 0, ContinueReply(rejected_tool_rounds=1)),
-        (
-            ["no tool x"],
-            1,
-            AbandonReply(
-                message="The model kept calling tools it cannot use. no tool x"
-            ),
-        ),
-        (
-            ["no tool x", "bad arguments for y"],
-            2,
-            AbandonReply(
-                message="The model kept calling tools it cannot use. "
-                "no tool x; bad arguments for y"
-            ),
-        ),
-    ],
-)
-def test_decide_after_tool_calls(rejections, rejected_tool_rounds, expected):
-    original = deepcopy(rejections)
-
-    assert decide_after_tool_calls(rejections, rejected_tool_rounds) == expected
-    assert rejections == original
+def test_a_reply_is_abandoned_at_the_second_round_with_a_rejected_call():
+    for size, rounds in product(range(3), range(4)):
+        for reasons in product(REASONS, repeat=size):
+            given = list(reasons)
+            result = decide_after_tool_calls(given, rounds)
+            assert given == list(reasons)
+            if not reasons:
+                # A clean round keeps the count, so a later rejection still
+                # ends the reply.
+                assert result == ContinueReply(rejected_tool_rounds=rounds)
+            elif rounds == 0:
+                assert result == ContinueReply(rejected_tool_rounds=1)
+            else:
+                assert isinstance(result, AbandonReply)
+                assert all(reason in result.message for reason in reasons)
