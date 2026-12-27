@@ -15,8 +15,7 @@ only when that could not be published either.
 
 from __future__ import annotations
 
-import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 
 import pytest
 from botocore.exceptions import NoCredentialsError
@@ -30,7 +29,7 @@ from app.bolt_listeners import (
 from app.mcp import agentcore_service, config_service, oauth_tools_service
 from app.mcp import oauth_control_service as control
 from app.mcp.config_logic import normalize_mcp_config
-from tests.home_tab_failures_test import ENDS, ERROR, SLACK_FAILURES, HomeSlack
+from tests.home_tab_failures_test import ENDS, ERROR, HomeSlack
 from tests.oauth_enable_failures_test import Identity, list_tools
 from tests.reply_failures_test import ANY_SLACK_CALL, PERSON
 
@@ -91,22 +90,10 @@ def waits_for_the_person() -> bool:
     ) or SERVER in control.get_user_oauth_verification_codes(PERSON)
 
 
-def press(
-    slack: HomeSlack,
-    handler: Callable[..., Awaitable[None]],
-    action: str,
-) -> Callable[[], Exception | None]:
-    """A press of the button, which gives what it raised."""
-
-    async def pressed() -> Exception | None:
-        body = {"user": {"id": PERSON}, "actions": [{"action_id": f"{action}_0"}]}
-        try:
-            await handler(body=body, client=slack)
-        except SLACK_FAILURES as error:
-            return error
-        return None
-
-    return lambda: asyncio.run(pressed())
+def press(slack: HomeSlack, action: str) -> dict[str, object]:
+    """What the handler of a pressed button is called with."""
+    body = {"user": {"id": PERSON}, "actions": [{"action_id": f"{action}_0"}]}
+    return {"body": body, "client": slack}
 
 
 def slack_patches(slack: HomeSlack) -> list[Patch]:
@@ -128,9 +115,9 @@ def the_tab_promises(
     def the_press_fails_only_when_the_error_could_not_be_published(result: Result):
         published = result.calls(to=slack.views_publish)
         last_failed = bool(published) and published[-1] in result.failed_calls()
-        assert (result.return_value is not None) == (
+        assert (result.raised is not None) == (
             last_failed and not only_the_time_zone_failed(slack, result)
-        ), result.return_value
+        )
 
     def when_only_the_time_zone_failed_the_tab_shows_the_servers(result: Result):
         if only_the_time_zone_failed(slack, result):
@@ -140,7 +127,7 @@ def the_tab_promises(
             assert shown in view, view
 
     def when_anything_else_failed_the_tab_says_so(result: Result):
-        if not only_the_time_zone_failed(slack, result) and result.return_value is None:
+        if not only_the_time_zone_failed(slack, result) and result.raised is None:
             view = slack.view
             assert view is not None
             assert ERROR in view, view
@@ -156,12 +143,12 @@ def test_a_press_of_disable_ends_the_session_whatever_fails():
     slack = HomeSlack()
 
     runs = run(
-        press(slack, handle_disable_mcp_oauth_action, "disable_mcp_oauth"),
-        slack_patches(slack),
+        handle_disable_mcp_oauth_action,
+        kwargs=press(slack, "disable_mcp_oauth"),
+        patches=slack_patches(slack),
         reset=[slack, signed_in],
     )
-    happy = next(runs)
-    assert happy.return_value is None
+    next(runs)
     assert slack.view is not None
     assert "Enable" in slack.view
     assert "expires at" not in slack.view
@@ -180,12 +167,12 @@ def test_a_press_of_cancel_leaves_nothing_waiting_whatever_fails():
         pollers.append(waiting())
 
     runs = run(
-        press(slack, handle_cancel_mcp_oauth_action, "cancel_mcp_oauth"),
-        slack_patches(slack),
+        handle_cancel_mcp_oauth_action,
+        kwargs=press(slack, "cancel_mcp_oauth"),
+        patches=slack_patches(slack),
         reset=[slack, wait],
     )
-    happy = next(runs)
-    assert happy.return_value is None
+    next(runs)
     assert slack.view is not None
     assert "Enable" in slack.view
     assert LINK not in slack.view
@@ -209,8 +196,9 @@ def test_a_press_of_enable_signs_the_person_in_or_says_what_failed():
     slack = HomeSlack()
 
     runs = run(
-        press(slack, handle_enable_mcp_oauth_action, "enable_mcp_oauth"),
-        [
+        handle_enable_mcp_oauth_action,
+        kwargs=press(slack, "enable_mcp_oauth"),
+        patches=[
             *slack_patches(slack),
             Patch(
                 agentcore_service.IdentityClient,
@@ -225,13 +213,12 @@ def test_a_press_of_enable_signs_the_person_in_or_says_what_failed():
         ],
         reset=[slack, forget],
     )
-    happy = next(runs)
-    assert happy.return_value is None
+    next(runs)
     assert slack.view is not None
     assert "Disable" in slack.view
 
     def a_press_that_shows_no_error_signed_the_person_in(result: Result):
-        if result.return_value is None:
+        if result.raised is None:
             view = slack.view
             assert view is not None
             if ERROR not in view:

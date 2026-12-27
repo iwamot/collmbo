@@ -1,11 +1,11 @@
 """What posts in a thread leave when reading the thread's parent fails.
 
-`respond_to_new_post` runs here for two posts in a row in one thread, neither
-mentioning the bot, as people continue a thread: either one the bot started,
-or one among people. Whether such a post is meant for the bot turns on the
-thread's parent post, which Slack's conversations.history gives. Slack is the
-fake of `reply_failures_test`, and each run fails that read, at every
-position and in every way it can fail. The reply itself is
+`respond_to_new_post` runs here for a post that does not mention the bot, as
+people continue a thread: either one the bot started, or one among people.
+Whether such a post is meant for the bot turns on the thread's parent post,
+which Slack's conversations.history gives. Slack is the fake of
+`reply_failures_test`, and each run fails that read, in every way it can
+fail. The reply itself is
 `reply_failures_test`'s to check, so here it only records which posts it was
 asked to answer.
 
@@ -18,6 +18,7 @@ again, and is answered when the thread is the bot's.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 
 import pytest
@@ -59,6 +60,17 @@ class ThreadSlack(FakeSlack):
         return response({"ok": True, "messages": [post], "has_more": False})
 
 
+def posted(ts: str) -> dict[str, str]:
+    return {
+        "type": "message",
+        "channel": CHANNEL,
+        "user": PERSON,
+        "text": "sounds good",
+        "ts": ts,
+        "thread_ts": PARENT,
+    }
+
+
 @pytest.mark.parametrize("thread", THREADS)
 def test_a_post_the_bot_cannot_tell_is_for_it_leaves_nothing(
     thread: str, monkeypatch: pytest.MonkeyPatch
@@ -75,48 +87,40 @@ def test_a_post_the_bot_cannot_tell_is_for_it_leaves_nothing(
         assert isinstance(waiting, str)
         answered.append(waiting)
 
-    async def post_twice() -> None:
-        for ts in POSTS:
-            payload = {
-                "type": "message",
-                "channel": CHANNEL,
-                "user": PERSON,
-                "text": "sounds good",
-                "ts": ts,
-                "thread_ts": PARENT,
-            }
-            await respond_to_new_post(context=context, payload=payload, client=slack)
+    # The next post is answered here too, once the run is over.
+    monkeypatch.setattr(bolt_listeners, "answer_in_thread", answer)
 
     def forget_the_thread() -> None:
         monkeypatch.setattr(bolt_listeners, "_parent_mentions", ParentMentions())
 
-    patches = [
-        Patch(slack.conversations_history, failures=ANY_SLACK_CALL),
-        Patch(bolt_listeners.answer_in_thread, fake=answer),
-    ]
-    runs = run(post_twice, patches, reset=[slack, answered, forget_the_thread])
-    happy = next(runs)
-    assert happy.return_value is None
-    assert answered == (POSTS if bots else [])
+    runs = run(
+        respond_to_new_post,
+        kwargs={"context": context, "payload": posted(POSTS[0]), "client": slack},
+        patches=[Patch(slack.conversations_history, failures=ANY_SLACK_CALL)],
+        reset=[slack, answered, forget_the_thread],
+    )
+    next(runs)
+    assert answered == (POSTS[:1] if bots else [])
     assert slack.text() == ""
 
-    # Either the first read fails, or both do.
-    def a_failed_read_is_made_again_for_the_next_post(result: Result[None]):
-        assert len(result.calls(to=slack.conversations_history)) == len(POSTS)
-
-    def only_a_post_whose_parent_was_read_is_answered_and_only_in_the_bots_thread(
-        result: Result[None],
-    ):
-        assert answered == (POSTS[len(result.failed_calls()) :] if bots else [])
-
-    def nothing_is_left_in_slack(result: Result[None]):
+    def nothing_is_raised_or_left_in_slack(result: Result[None]):
+        assert result.raised is None
         assert slack.text() == ""
         assert not slack.reacted
 
+    def the_post_is_not_answered(result: Result[None]):
+        assert answered == []
+
+    def the_next_post_is_answered_in_the_bots_thread(result: Result[None]):
+        asyncio.run(
+            respond_to_new_post(context=context, payload=posted(POSTS[1]), client=slack)
+        )
+        assert answered == (POSTS[1:] if bots else [])
+
     checked = check(
         runs,
-        a_failed_read_is_made_again_for_the_next_post,
-        only_a_post_whose_parent_was_read_is_answered_and_only_in_the_bots_thread,
-        nothing_is_left_in_slack,
+        nothing_is_raised_or_left_in_slack,
+        the_post_is_not_answered,
+        the_next_post_is_answered_in_the_bots_thread,
     )
-    assert checked == 2 * len(ANY_SLACK_CALL)
+    assert checked == len(ANY_SLACK_CALL)

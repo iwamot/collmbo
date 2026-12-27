@@ -12,19 +12,16 @@ when the error could not be published either.
 
 from __future__ import annotations
 
-import aiohttp
 import pytest
 from footfault import Patch, Result, check, run
-from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
 from app.bolt_listeners import handle_app_home_opened
+from app.home_tab_service import get_user_timezone, update_home_tab
 from app.mcp import config_service, oauth_tools_service
 from app.mcp.config_logic import normalize_mcp_config
 from tests.reply_failures_test import ANY_SLACK_CALL, PERSON, response
-
-SLACK_FAILURES = (SlackApiError, aiohttp.ClientError, TimeoutError)
 
 ERROR = "A system error occurred."
 # 2100-01-01 00:00:00 UTC, which is 09:00:00 in Tokyo.
@@ -64,25 +61,16 @@ def test_opening_home_shows_the_servers_or_an_error(monkeypatch: pytest.MonkeyPa
     oauth_tools_service.set_user_oauth_session(PERSON, "mail", "token", ENDS)
     slack = HomeSlack()
 
-    async def open_home() -> Exception | None:
-        try:
-            await handle_app_home_opened(
-                client=slack, event={"type": "app_home_opened", "user": PERSON}
-            )
-        except SLACK_FAILURES as error:
-            return error
-        return None
-
     runs = run(
-        open_home,
-        [
+        handle_app_home_opened,
+        kwargs={"client": slack, "event": {"type": "app_home_opened", "user": PERSON}},
+        patches=[
             Patch(slack.users_info, failures=ANY_SLACK_CALL),
             Patch(slack.views_publish, failures=ANY_SLACK_CALL),
         ],
         reset=[slack],
     )
-    happy = next(runs)
-    assert happy.return_value is None
+    next(runs)
     shown = slack.view
     assert shown is not None
     assert "*desk*" in shown
@@ -93,11 +81,12 @@ def test_opening_home_shows_the_servers_or_an_error(monkeypatch: pytest.MonkeyPa
 
     def opening_fails_when_the_error_could_not_be_published_either(result: Result):
         if publishes_failed(result) == 2:
-            assert isinstance(result.return_value, SLACK_FAILURES)
+            last = result.failures(to=slack.views_publish)[-1]
+            assert result.raised is last.effect
 
     def opening_does_not_fail_otherwise(result: Result):
         if publishes_failed(result) != 2:
-            assert result.return_value is None
+            assert result.raised is None
 
     def when_publishing_the_servers_failed_an_error_is_in_their_place(result: Result):
         if publishes_failed(result) == 1:
@@ -127,4 +116,54 @@ def test_opening_home_shows_the_servers_or_an_error(monkeypatch: pytest.MonkeyPa
         when_publishing_the_servers_failed_an_error_is_in_their_place,
         when_no_publishing_failed_the_tab_shows_the_servers,
         the_time_is_in_utc_when_the_time_zone_could_not_be_read,
+    )
+
+
+def test_a_time_zone_that_cannot_be_read_is_utc():
+    slack = HomeSlack()
+
+    runs = run(
+        get_user_timezone,
+        args=[slack, PERSON],
+        patches=[Patch(slack.users_info, failures=ANY_SLACK_CALL)],
+    )
+    assert next(runs).return_value == "Asia/Tokyo"
+
+    def the_time_zone_is_utc(result: Result):
+        assert (result.raised, result.return_value) == (None, "UTC")
+
+    check(runs, the_time_zone_is_utc)
+
+
+def test_updating_home_fails_only_when_it_could_not_be_published(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(config_service, "mcp_config", normalize_mcp_config(None))
+    slack = HomeSlack()
+
+    runs = run(
+        update_home_tab,
+        args=[slack, PERSON],
+        patches=[
+            Patch(slack.users_info, failures=ANY_SLACK_CALL),
+            Patch(slack.views_publish, failures=ANY_SLACK_CALL),
+        ],
+        reset=[slack],
+    )
+    next(runs)
+    shown = slack.view
+    assert shown is not None
+
+    def an_update_that_succeeds_shows_the_tab(result: Result):
+        if result.raised is None:
+            assert slack.view == shown
+
+    def an_update_fails_exactly_when_publishing_did(result: Result):
+        failed = result.failures(to=slack.views_publish)
+        assert result.raised is (failed[0].effect if failed else None)
+
+    check(
+        runs,
+        an_update_that_succeeds_shows_the_tab,
+        an_update_fails_exactly_when_publishing_did,
     )

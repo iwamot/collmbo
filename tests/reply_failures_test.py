@@ -29,6 +29,7 @@ downloaded.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from collections.abc import Callable
 from typing import Self
@@ -44,7 +45,7 @@ from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, DisplayNames, _files
 from cobito._file_cache import GetObjectResponse
 from cobito._stream import _open_streams
 from footfault import Failure, Patch, Result, check, run
-from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+from litellm import CustomStreamWrapper, ModelResponse
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
@@ -187,20 +188,37 @@ class Model:
     def __init__(self, reply: str) -> None:
         self.reply = reply
         self.streams: list[CustomStreamWrapper] = []
+        self.closed: list[CustomStreamWrapper] = []
         self.requests: list[str] = []
+        self.asker: asyncio.Task[object] | None = None
         self._acompletion = litellm.acompletion
+        self._aclose = CustomStreamWrapper.aclose
+
+    def answer(self, messages: object) -> str | ModelResponse:
+        """What it answers the messages with."""
+        return self.reply
 
     async def acompletion(self, **kwargs: object) -> object:
-        self.requests.append(str(kwargs.get("messages")))
+        messages = kwargs.get("messages")
+        self.requests.append(str(messages))
+        self.asker = asyncio.current_task()
         result = await self._acompletion(
-            **{**kwargs, "model": MODEL}, mock_response=self.reply
+            **{**kwargs, "model": MODEL}, mock_response=self.answer(messages)
         )
         if isinstance(result, CustomStreamWrapper):
             self.streams.append(result)
         return result
 
-    def open_streams(self) -> int:
-        return sum(not stream._closed for stream in self.streams)
+    async def close(self, stream: CustomStreamWrapper) -> None:
+        # What is left open the event loop closes as it ends, from a task of
+        # its own.
+        if asyncio.current_task() is self.asker and stream not in self.closed:
+            self.closed.append(stream)
+        await self._aclose(stream)
+
+    def left_open(self) -> int:
+        """How many of its streams whoever asked did not close."""
+        return len(self.streams) - len(self.closed)
 
 
 # How any Slack call fails: Slack answers with an error, the connection
@@ -365,6 +383,7 @@ def patches(slack: FakeSlack, model: Model, s3: FakeS3) -> list[Patch]:
             litellm.main.async_mock_completion_streaming_obj,
             failures=[READ_QUIET, CUT_OFF],
         ),
+        Patch(CustomStreamWrapper.aclose, fake=model.close),
         Patch(
             aiohttp.ClientSession.get,
             fake=download,
@@ -413,39 +432,30 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
         assert isinstance(messages, list)
         return messages
 
-    async def answer() -> tuple[int, Exception | None]:
-        raised = None
-        try:
-            await answer_in_thread(
-                client=slack,
-                channel_id=CHANNEL,
-                team_id=TEAM,
-                bot_user_id=BOT,
-                bot_token=BOT_AUTH,
-                bot_scopes=["files:read"],
-                user_id=PERSON,
-                recipient_user_id=PERSON,
-                reply_thread_ts=POST,
-                waiting_ts=POST,
-                read_replies=read_replies,
-            )
-        except (SlackApiError, aiohttp.ClientError, TimeoutError) as error:
-            raised = error
-        # Counted while the loop still runs: once it ends, it closes what
-        # was left open.
-        return model.open_streams(), raised
-
     runs = run(
-        answer,
-        patches(slack, model, s3),
+        answer_in_thread,
+        kwargs={
+            "client": slack,
+            "channel_id": CHANNEL,
+            "team_id": TEAM,
+            "bot_user_id": BOT,
+            "bot_token": BOT_AUTH,
+            "bot_scopes": ["files:read"],
+            "user_id": PERSON,
+            "recipient_user_id": PERSON,
+            "reply_thread_ts": POST,
+            "waiting_ts": POST,
+            "read_replies": read_replies,
+        },
+        patches=patches(slack, model, s3),
         reset=[slack, model, s3, just_started(monkeypatch)],
     )
-    happy = next(runs)
+    next(runs)
     whole = slack.text()
     copies = dict(s3.objects)
     assert whole == reply
     assert len(model.streams) == 1
-    assert happy.return_value == (0, None), "the finished reply's stream is closed"
+    assert model.left_open() == 0, "the finished reply's stream is closed"
     assert (image in model.requests[0]) == bool(files)
     assert len(copies) == len(files)
 
@@ -458,7 +468,7 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
         return any(call.failure in QUIET_FAILURES for call in result.failed_calls())
 
     def raised(result: Result) -> bool:
-        return result.return_value[1] is not None
+        return result.raised is not None
 
     def noted(result: Result) -> bool:
         """Whether the reply ended on a note, or was to."""
@@ -486,13 +496,12 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
             assert not slack.reacted
 
     def every_stream_from_the_model_is_closed(result: Result):
-        open_streams, _ = result.return_value
-        assert open_streams == 0
+        assert model.left_open() == 0
 
     def only_a_note_that_could_not_be_posted_fails_the_reply(result: Result):
         if raised(result):
-            assert result.failed_calls()[-1] is not None
-            assert result.failed_calls(to=slack.chat_postMessage)
+            refused = result.failures(to=slack.chat_postMessage)
+            assert result.raised is refused[-1].effect
 
     def a_reply_that_fails_leaves_no_note(result: Result):
         if raised(result):

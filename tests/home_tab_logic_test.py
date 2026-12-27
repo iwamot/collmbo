@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from copy import deepcopy
 from itertools import product
 
@@ -10,88 +11,63 @@ from slack_sdk.models.views import View
 from app.home_tab_logic import (
     build_home_tab_blocks,
     build_home_tab_view,
+    build_oauth_servers_section,
+    build_shared_servers_section,
     extract_cancel_server_index,
     extract_disable_server_index,
     extract_enable_server_index,
+    extract_server_index_from_action_id,
+    format_server_display,
     format_timestamp,
 )
+from app.mcp.config_logic import SharedServer
 from app.mcp.oauth_control_service import OAUTH_URL_PROCESSING
 
-
-@pytest.mark.parametrize(
-    "expires_at_timestamp, user_tz, expected",
-    [
-        (1640995200, "UTC", "00:00:00"),  # 2022-01-01 00:00:00 UTC
-        (1640995200, "America/New_York", "19:00:00"),  # 2021-12-31 19:00:00 EST
-        (1640995200, "Asia/Tokyo", "09:00:00"),  # 2022-01-01 09:00:00 JST
-        (1640995200, "invalid_timezone", "00:00:00"),  # fallback to UTC
-        (-1, "UTC", "23:59:59"),  # 1969-12-31 23:59:59 UTC
-        ("invalid", "UTC", ""),  # invalid timestamp type
-    ],
-)
-def test_format_timestamp(expires_at_timestamp, user_tz, expected):
-    result = format_timestamp(expires_at_timestamp, user_tz)
-
-    assert result == expected
+NEW_YEAR = 1640995200  # 2022-01-01 00:00:00 UTC
+SUMMER = 1656633600  # 2022-07-01 00:00:00 UTC
 
 
-def test_build_home_tab_blocks_with_error_message():
-    mcp_config = {}
-    user_oauth_urls = {}
-    user_oauth_verification_codes = {}
-    user_oauth_sessions = {}
-    user_oauth_tools = {}
-    user_tz = "UTC"
-    error_message = "Test error message"
-
-    result = build_home_tab_blocks(
-        mcp_config,
-        user_oauth_urls,
-        user_oauth_verification_codes,
-        user_oauth_sessions,
-        user_oauth_tools,
-        user_tz,
-        error_message,
-    )
-
-    expected = [
-        SectionBlock(
-            text=MarkdownTextObject(text=":warning: *Error:* Test error message")
-        )
-    ]
-
-    assert result == expected
+def test_a_time_is_the_clock_of_the_persons_time_zone():
+    # Hours ahead of UTC in winter and in summer.
+    zones = {
+        "UTC": (0, 0),
+        "Asia/Tokyo": (9, 9),
+        "America/New_York": (-5, -4),
+        # One Collmbo cannot find is UTC.
+        "invalid_timezone": (0, 0),
+    }
+    for zone, (winter, summer) in zones.items():
+        for start, ahead in ((0, winter), (NEW_YEAR, winter), (SUMMER, summer)):
+            for passed in (-1, 0, 1, 59, 60, 3599, 3600, 12 * 3600, 86399):
+                minutes, seconds = divmod((passed + ahead * 3600) % 86400, 60)
+                hours, minutes = divmod(minutes, 60)
+                assert format_timestamp(start + passed, zone) == (
+                    f"{hours:02}:{minutes:02}:{seconds:02}"
+                ), (zone, start, passed)
 
 
-def test_build_home_tab_view_with_error_message():
-    mcp_config = {}
-    user_oauth_urls = {}
-    user_oauth_verification_codes = {}
-    user_oauth_sessions = {}
-    user_oauth_tools = {}
-    user_tz = "UTC"
-    error_message = "Test error message"
+def test_what_is_no_time_shows_as_nothing():
+    timestamps: list = ["invalid", None, 10**15, -(10**15)]
+    for timestamp, zone in product(timestamps, ["UTC", "Asia/Tokyo", "invalid"]):
+        assert format_timestamp(timestamp, zone) == "", (timestamp, zone)
 
-    result = build_home_tab_view(
-        mcp_config,
-        user_oauth_urls,
-        user_oauth_verification_codes,
-        user_oauth_sessions,
-        user_oauth_tools,
-        user_tz,
-        error_message,
-    )
 
-    expected = View(
-        type="home",
-        blocks=[
-            SectionBlock(
-                text=MarkdownTextObject(text=":warning: *Error:* Test error message")
-            )
-        ],
-    )
+# NEW_YEAR on each time zone's clock.
+EXPIRY = {"UTC": "00:00:00", "Asia/Tokyo": "09:00:00", "Nowhere/Invalid": "00:00:00"}
+NAMES = ["GitHub", "a*b", "日本", "<x>", "Atlassian", "S"]
 
-    assert result == expected
+
+def test_only_a_usable_server_is_bold_with_when_its_session_ends():
+    for name, enabled, expires_at, zone in product(
+        NAMES, [False, True], [None, NEW_YEAR], EXPIRY
+    ):
+        shown = format_server_display(name, enabled, expires_at, zone)
+        if not enabled:
+            assert shown == name
+        elif expires_at is None:
+            assert shown == f"*{name}*"
+        else:
+            assert shown == f"*{name}* (expires at {EXPIRY[zone]})"
 
 
 # --- the Home tab, for every server layout and per-user state ------------------
@@ -101,16 +77,17 @@ def test_build_home_tab_view_with_error_message():
 # code, a session, and the tools fetched with it. None is nothing held.
 URLS = [None, OAUTH_URL_PROCESSING, "https://auth.example.com/authorize?a=1&b=<2>"]
 CODES = [None, "", "e9f0a1b2"]
-SESSIONS = [None, {}, {"expires_at": None}, {"expires_at": 1640995200}]
+SESSIONS = [None, {}, {"expires_at": None}, {"expires_at": NEW_YEAR}]
 TOOLS = [None, [], [{"name": "a"}]]
 STATES = list(product(URLS, CODES, SESSIONS, TOOLS))
-# 1640995200 is 2022-01-01 00:00:00 UTC; a zone Collmbo cannot find is UTC.
-EXPIRY = {"UTC": "00:00:00", "Asia/Tokyo": "09:00:00", "Nowhere/Invalid": "00:00:00"}
-NAMES = ["GitHub", "a*b", "日本", "<x>", "Atlassian", "S"]
 
 
 def _text(text: str) -> SectionBlock:
     return SectionBlock(text=MarkdownTextObject(text=text))
+
+
+def _header(text: str) -> HeaderBlock:
+    return HeaderBlock(text=PlainTextObject(text=text))
 
 
 def _button(label: str, action_id: str, style: str | None = None) -> ActionsBlock:
@@ -121,6 +98,14 @@ def _button(label: str, action_id: str, style: str | None = None) -> ActionsBloc
             )
         ]
     )
+
+
+def _shared_blocks(names: list[str]) -> list:
+    """The servers everyone can use, which are always usable."""
+    return [
+        _header("👥 Shared MCP Servers"),
+        *([_text(f"*{name}*") for name in names] or [_text("No servers configured.")]),
+    ]
 
 
 def _per_user_blocks(index: int, name: str, state: tuple, tz: str) -> list:
@@ -153,22 +138,59 @@ def _per_user_blocks(index: int, name: str, state: tuple, tz: str) -> list:
     return [_text(name), _button("Enable", f"enable_mcp_oauth_{index}", "primary")]
 
 
+def test_the_shared_servers_are_listed_in_order_or_said_to_be_none():
+    for size in range(4):
+        for names in product(NAMES, repeat=size):
+            servers: list[SharedServer] = [
+                {"name": name, "url": "http://test", "upload_files": False}
+                for name in names
+            ]
+            given = deepcopy(servers)
+            assert build_shared_servers_section(servers) == _shared_blocks(list(names))
+            assert servers == given
+
+
+def test_a_per_user_server_shows_what_the_person_can_do_in_every_state():
+    for (first, state), tz in product(enumerate(STATES), EXPIRY):
+        # Two servers, so that neither shows the other's.
+        states = [state, STATES[(first + 7) % len(STATES)]]
+        servers = [
+            {
+                "index": index,
+                "server": {"name": name},
+                "auth_url": url,
+                "oauth_verification_code": code,
+                "session_data": session,
+                "has_valid_session": session is not None,
+                "has_cached_tools": tools is not None,
+            }
+            for index, (name, (url, code, session, tools)) in enumerate(
+                zip(NAMES, states, strict=False)
+            )
+        ]
+        given = deepcopy(servers)
+        assert build_oauth_servers_section(servers, tz) == [
+            _header("👤 Per-User MCP Servers"),
+            *_per_user_blocks(0, NAMES[0], states[0], tz),
+            *_per_user_blocks(1, NAMES[1], states[1], tz),
+        ], (states, tz)
+        assert servers == given
+
+
 def _expected(servers: list[dict], states: dict[str, tuple], tz: str) -> list:
     """
     The Home tab: the shared servers — those needing no auth, then those
     with a bearer token, each in config order — and then the per-user ones,
     numbered in config order among themselves.
     """
-    shared = [s["name"] for s in servers if s["auth_type"] == "none"] + [
-        s["name"] for s in servers if s["auth_type"] == "bearer"
-    ]
-    blocks: list = [HeaderBlock(text=PlainTextObject(text="👥 Shared MCP Servers"))]
-    blocks += [_text(f"*{name}*") for name in shared] or [
-        _text("No servers configured.")
-    ]
-    per_user = [s["name"] for s in servers if s["auth_type"] == "user_federation"]
+
+    def named(auth_type: str) -> list[str]:
+        return [s["name"] for s in servers if s["auth_type"] == auth_type]
+
+    blocks = _shared_blocks(named("none") + named("bearer"))
+    per_user = named("user_federation")
     if per_user:
-        blocks.append(HeaderBlock(text=PlainTextObject(text="👤 Per-User MCP Servers")))
+        blocks.append(_header("👤 Per-User MCP Servers"))
     for index, name in enumerate(per_user):
         blocks += _per_user_blocks(index, name, states[name], tz)
     return blocks
@@ -193,26 +215,12 @@ def _held(states: dict[str, tuple]) -> tuple[dict, dict, dict, dict]:
     return held
 
 
-def _check(servers: list[dict], states: dict[str, tuple], tz: str) -> None:
-    config = {"servers": servers}
-    urls, codes, sessions, tools = _held(states)
-    given = deepcopy((config, urls, codes, sessions, tools))
-    view = build_home_tab_view(config, urls, codes, sessions, tools, tz)
-    assert view == View(type="home", blocks=_expected(servers, states, tz)), (
-        servers,
-        states,
-        tz,
-    )
-    assert (config, urls, codes, sessions, tools) == given
-
-
-def test_a_per_user_server_shows_what_the_person_can_do_in_every_state():
-    for state, tz in product(STATES, EXPIRY):
-        _check([_server("GitHub", "user_federation")], {"GitHub": state}, tz)
-
-
-def test_servers_are_grouped_and_numbered_in_every_layout():
-    for size in range(5):
+def _homes(largest: int):
+    """
+    Every layout of up to so many servers, each per-user one in a different
+    state, shifted through all of them.
+    """
+    for size in range(largest + 1):
         for kinds in product(["none", "bearer", "user_federation"], repeat=size):
             servers = [
                 _server(name, kind) for name, kind in zip(NAMES, kinds, strict=False)
@@ -220,17 +228,69 @@ def test_servers_are_grouped_and_numbered_in_every_layout():
             per_user = [
                 s["name"] for s in servers if s["auth_type"] == "user_federation"
             ]
-            # Each server in a different state, shifted through all of them.
-            for shift in range(0, len(STATES), 5):
-                states = {
-                    name: STATES[(shift + 7 * i) % len(STATES)]
-                    for i, name in enumerate(per_user)
-                }
-                _check(servers, states, "UTC")
+            for shift, tz in zip(range(0, len(STATES), 5), [*EXPIRY] * 8, strict=False):
+                yield (
+                    servers,
+                    {
+                        name: STATES[(shift + 7 * i) % len(STATES)]
+                        for i, name in enumerate(per_user)
+                    },
+                    tz,
+                )
 
 
-def test_a_button_names_the_server_it_was_built_for():
-    for index in [0, 1, 2, 9, 10, 11, 123]:
-        assert extract_enable_server_index(f"enable_mcp_oauth_{index}") == index
-        assert extract_disable_server_index(f"disable_mcp_oauth_{index}") == index
-        assert extract_cancel_server_index(f"cancel_mcp_oauth_{index}") == index
+ERRORS = ["Test error message", "日本 *x*"]
+
+
+@pytest.mark.parametrize("error", [None, "", *ERRORS])
+def test_the_tab_groups_and_numbers_the_servers_or_shows_only_the_error(
+    error: str | None,
+):
+    for servers, states, tz in _homes(4 if error is None else 2):
+        config = {"servers": servers}
+        held = _held(states)
+        given = deepcopy((config, held))
+        assert build_home_tab_blocks(config, *held, tz, error) == (
+            [_text(f":warning: *Error:* {error}")]
+            if error
+            else _expected(servers, states, tz)
+        ), (servers, states, tz)
+        assert (config, held) == given
+
+
+@pytest.mark.parametrize("error", [None, *ERRORS])
+def test_the_view_is_a_home_tab_of_those_blocks(error: str | None):
+    for servers, states, tz in _homes(2):
+        config = {"servers": servers}
+        held = _held(states)
+        given = deepcopy((config, held))
+        assert build_home_tab_view(config, *held, tz, error) == View(
+            type="home",
+            blocks=[_text(f":warning: *Error:* {error}")]
+            if error
+            else _expected(servers, states, tz),
+        ), (servers, states, tz)
+        assert (config, held) == given
+
+
+INDEXES = [0, 1, 2, 9, 10, 11, 123]
+
+
+@pytest.mark.parametrize(
+    ("extract", "prefix"),
+    [
+        (extract_enable_server_index, "enable_mcp_oauth_"),
+        (extract_disable_server_index, "disable_mcp_oauth_"),
+        (extract_cancel_server_index, "cancel_mcp_oauth_"),
+    ],
+)
+def test_a_button_names_the_server_it_was_built_for(
+    extract: Callable[[str], int], prefix: str
+):
+    for index in INDEXES:
+        assert extract(f"{prefix}{index}") == index
+
+
+def test_a_button_of_any_kind_names_its_server():
+    for prefix, index in product(["enable_", "a_1_", "日本"], INDEXES):
+        assert extract_server_index_from_action_id(f"{prefix}{index}", prefix) == index

@@ -82,38 +82,53 @@ def _shared(server: dict) -> dict:
     }
 
 
-def test_each_getter_returns_the_servers_of_its_kind_in_config_order():
+def _of_kind(config: dict, kinds: list[str], wanted: str) -> list[dict]:
+    servers = zip(config.get("servers", []), kinds, strict=True)
+    return [server for server, kind in servers if kind == wanted]
+
+
+def test_the_servers_a_person_signs_in_to_are_given_as_written_in_order():
     for config, kinds in _configs():
         given = deepcopy(config)
-        servers = config.get("servers", [])
-        of = {
-            kind: [s for s, k in zip(servers, kinds, strict=True) if k == kind]
-            for kind in ("none", "bearer", "user_federation")
-        }
-        assert get_oauth_servers_from_config(config) == of["user_federation"]
-        assert get_no_auth_servers_from_config(config) == [
-            _shared(s) for s in of["none"]
-        ]
-        assert get_bearer_servers_from_config(config) == [
-            {**_shared(s), "token_env": s.get("token_env", "")} for s in of["bearer"]
-        ]
-        assert config == given, config
+        assert get_oauth_servers_from_config(config) == _of_kind(
+            config, kinds, "user_federation"
+        )
+        assert config == given
 
 
-def test_a_per_user_server_is_found_by_its_place_and_by_its_name():
+def test_the_servers_without_auth_are_given_in_order():
     for config, kinds in _configs():
-        oauth = [
-            s
-            for s, k in zip(config.get("servers", []), kinds, strict=True)
-            if k == "user_federation"
+        given = deepcopy(config)
+        assert get_no_auth_servers_from_config(config) == [
+            _shared(server) for server in _of_kind(config, kinds, "none")
         ]
+        assert config == given
+
+
+def test_the_servers_with_a_token_are_given_in_order_with_its_variable():
+    for config, kinds in _configs():
+        given = deepcopy(config)
+        assert get_bearer_servers_from_config(config) == [
+            {**_shared(server), "token_env": server.get("token_env", "")}
+            for server in _of_kind(config, kinds, "bearer")
+        ]
+        assert config == given
+
+
+def test_a_per_user_server_is_found_by_its_place():
+    for config, kinds in _configs():
+        oauth = _of_kind(config, kinds, "user_federation")
         for index in range(-2, len(oauth) + 2):
             expected = oauth[index] if 0 <= index < len(oauth) else {}
             assert get_oauth_server_from_config(config, index) == expected
+
+
+def test_a_name_finds_the_first_per_user_server_that_has_it():
+    for config, kinds in _configs():
+        oauth = _of_kind(config, kinds, "user_federation")
         for name in ["A", "B", "C"]:
             found = get_oauth_server_index_from_config(config, name)
-            places = [i for i, s in enumerate(oauth) if s["name"] == name]
-            # The first of the per-user servers with that name.
+            places = [i for i, server in enumerate(oauth) if server["name"] == name]
             assert found == (places[0] if places else None), (config, name)
 
 

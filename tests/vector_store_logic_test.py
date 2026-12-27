@@ -1,4 +1,5 @@
-import pytest
+from copy import deepcopy
+from itertools import product
 
 from app.vector_store_logic import (
     NO_RESULTS_MESSAGE,
@@ -10,74 +11,64 @@ from app.vector_store_logic import (
 )
 
 
-@pytest.mark.parametrize(
-    "raw, expected",
-    [
-        ("kb-1", ["kb-1"]),
-        ("kb-1,kb-2", ["kb-1", "kb-2"]),
-        (" kb-1 , kb-2 ", ["kb-1", "kb-2"]),
-        ("kb-1,,kb-2,", ["kb-1", "kb-2"]),
-        ("", []),
-        ("  ,  ", []),
-    ],
-)
-def test_parse_vector_store_ids(raw, expected):
-    result = parse_vector_store_ids(raw)
-
-    assert result == expected
-
-
-def test_build_vector_store_tool():
-    result = build_vector_store_tool("Search the knowledge base.")
-
-    assert result["type"] == "function"
-    assert result["function"]["name"] == VECTOR_STORE_TOOL_NAME
-    assert result["function"]["description"] == "Search the knowledge base."
-    assert result["function"]["parameters"]["required"] == ["query"]
-    assert "query" in result["function"]["parameters"]["properties"]
+def test_the_ids_are_what_stands_between_the_commas():
+    # What may stand between two commas, with the ID it gives, if any.
+    items = [
+        ("", None),
+        ("  ", None),
+        ("kb-1", "kb-1"),
+        (" kb-2 ", "kb-2"),
+        ("\tk b\n", "k b"),
+        ("日本", "日本"),
+    ]
+    for size in range(1, 5):
+        for picked in product(items, repeat=size):
+            raw = ",".join(text for text, _ in picked)
+            ids = [id_ for _, id_ in picked if id_ is not None]
+            assert parse_vector_store_ids(raw) == ids, raw
 
 
-@pytest.mark.parametrize(
-    "search_responses, expected",
-    [
-        (
-            [{"data": [{"content": [{"text": "chunk one"}]}]}],
-            "chunk one",
-        ),
-        (
-            [
-                {"data": [{"content": [{"text": "a"}, {"text": "b"}]}]},
-                {"data": [{"content": [{"text": "c"}]}]},
-            ],
-            "a\n\nb\n\nc",
-        ),
-        ([], NO_RESULTS_MESSAGE),
-        ([{"data": None}], NO_RESULTS_MESSAGE),
-        ([{"data": []}], NO_RESULTS_MESSAGE),
-        ([{}], NO_RESULTS_MESSAGE),
-        ([{"data": [{"content": None}]}], NO_RESULTS_MESSAGE),
-        ([{"data": [{"content": [{"text": None}]}]}], NO_RESULTS_MESSAGE),
-        ([{"data": [{"content": [{}]}]}], NO_RESULTS_MESSAGE),
-    ],
-)
-def test_build_tool_result_content(search_responses, expected):
-    result = build_tool_result_content(search_responses, failed=0)
-
-    assert result == expected
+def test_the_tool_takes_a_query_and_is_described_as_given():
+    for description in ["", "Search the knowledge base.", '日本 "{x}"\n']:
+        tool = build_vector_store_tool(description)
+        function = tool["function"]
+        assert tool["type"] == "function"
+        assert function["name"] == VECTOR_STORE_TOOL_NAME
+        assert function["description"] == description
+        assert function["parameters"]["type"] == "object"
+        assert function["parameters"]["required"] == ["query"]
+        assert list(function["parameters"]["properties"]) == ["query"]
+        assert function["parameters"]["properties"]["query"]["type"] == "string"
 
 
-@pytest.mark.parametrize(
-    "search_responses, failed, expected",
-    [
-        # No store could be searched.
-        ([], 1, SEARCH_FAILED_MESSAGE),
-        ([], 2, SEARCH_FAILED_MESSAGE),
-        # The stores that could be searched still answer.
-        ([{"data": [{"content": [{"text": "chunk one"}]}]}], 1, "chunk one"),
-        ([{"data": []}], 1, NO_RESULTS_MESSAGE),
-    ],
-)
-def test_a_search_no_store_answered_is_told_apart_from_one_that_found_nothing(
-    search_responses, failed, expected
-):
-    assert build_tool_result_content(search_responses, failed=failed) == expected
+# What one store may answer, with the texts it holds.
+RESPONSES: list = [
+    ({}, []),
+    ({"data": None}, []),
+    ({"data": []}, []),
+    ({"data": [{"content": None}]}, []),
+    ({"data": [{"content": [{"text": None}]}]}, []),
+    ({"data": [{"content": [{}]}]}, []),
+    ({"data": [{"content": [{"text": ""}]}]}, []),
+    ({"data": [{"content": [{"text": "chunk one"}]}]}, ["chunk one"]),
+    ({"data": [{"content": [{"text": "a"}, {"text": "b"}]}]}, ["a", "b"]),
+    ({"data": [{"content": None}, {"content": [{"text": "日\n本"}]}]}, ["日\n本"]),
+]
+
+
+def test_a_result_holds_every_text_found_or_says_why_there_is_none():
+    for size in range(4):
+        for picked in product(RESPONSES, repeat=size):
+            responses = [response for response, _ in picked]
+            texts = [text for _, found in picked for text in found]
+            given = deepcopy(responses)
+            for failed in range(3):
+                content = build_tool_result_content(responses, failed=failed)
+                if texts:
+                    assert content == "\n\n".join(texts), picked
+                elif failed and not responses:
+                    # No store could be searched, so nothing is known.
+                    assert content == SEARCH_FAILED_MESSAGE
+                else:
+                    assert content == NO_RESULTS_MESSAGE, picked
+            assert responses == given

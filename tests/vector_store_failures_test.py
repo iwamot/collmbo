@@ -48,7 +48,7 @@ def test_failed_searches_leave_the_other_stores_texts_or_say_so(
     monkeypatch.setattr(vector_store_service, "VECTOR_STORE_PROVIDER", PROVIDER)
     patch = Patch(litellm.vector_stores.asearch, fake=search, failures=FAILURES)
 
-    runs = run(lambda: run_vector_store_search("opening hours"), [patch])
+    runs = run(run_vector_store_search, args=["opening hours"], patches=[patch])
     happy = next(runs)
     assert all(f"what {store} holds" in str(happy.return_value) for store in stores)
 
