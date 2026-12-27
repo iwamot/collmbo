@@ -9,10 +9,10 @@ for the caller to close with a note.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 
-from cobito import ReplyEvent, RotatingChatStream, TextDelta
-from cobito._stream import _open_streams
+from cobito import ReplyEvent, RotatingChatStream, TextDelta, close_open_streams
 from footfault import Failure, Patch, Result, check, run
 
 from app.slack_reply_service import render_reply_to_slack
@@ -59,7 +59,7 @@ def test_a_reply_ends_whole_or_the_failure_comes_out():
             Patch(slack.chat_appendStream, failures=ANY_SLACK_CALL),
             Patch(slack.chat_stopStream, failures=ANY_SLACK_CALL),
         ],
-        reset=[slack, streamer, _open_streams.clear],
+        reset=[slack, streamer],
     )
     whole = "".join(PIECES)
     next(runs)
@@ -75,4 +75,5 @@ def test_a_reply_ends_whole_or_the_failure_comes_out():
         assert bool(slack.open) == bool(slack.messages)
 
     check(runs, the_failure_comes_out, the_reply_is_left_open_with_what_had_arrived)
-    _open_streams.clear()
+    # Close what the last run left open, so that no other test finds it.
+    asyncio.run(close_open_streams())

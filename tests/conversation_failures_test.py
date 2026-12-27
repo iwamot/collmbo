@@ -12,11 +12,12 @@ conversation is read all the same.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 
 import aiohttp
 import pytest
-from cobito import DisplayNames, FileToFetch, S3FileCache, _files
+from cobito import DisplayNames, FileToFetch, S3FileCache
 from footfault import Patch, Result, check, run
 
 from app import bolt_listeners
@@ -39,6 +40,7 @@ from tests.reply_failures_test import (
     FakeS3,
     FakeSlack,
     download,
+    no_wait,
 )
 
 ID = "F0IMAGE01"
@@ -54,8 +56,7 @@ CONTENT = base64.b64encode(IMAGE).decode()
 
 
 @pytest.fixture(autouse=True)
-def at_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(_files, "retry_delay_seconds", lambda _: 0)
+def images_only(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(bolt_listeners, "FILE_INPUT_MODALITIES", ("image",))
 
 
@@ -66,6 +67,7 @@ def file_patches(s3: FakeS3) -> list[Patch]:
             fake=download,
             failures=[*DOWNLOAD_PASSING, *DOWNLOAD_LASTING],
         ),
+        Patch(asyncio.sleep, fake=no_wait),
         Patch(s3.get_object, failures=S3_FAILURES),
         Patch(s3.put_object, failures=S3_FAILURES),
     ]
