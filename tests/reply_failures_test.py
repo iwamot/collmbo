@@ -34,11 +34,13 @@ from collections.abc import Callable
 from typing import Self
 
 import aiohttp
+import boto3
 import httpx
 import litellm
 import litellm.main
 import pytest
-from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, DisplayNames, S3FileCache, _files
+from botocore.exceptions import ProfileNotFound
+from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, DisplayNames, _files
 from cobito._file_cache import GetObjectResponse
 from cobito._stream import _open_streams
 from footfault import Failure, Patch, Result, check, run
@@ -47,7 +49,7 @@ from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
-from app import bolt_listeners
+from app import bolt_listeners, file_cache_service
 from app.bolt_listeners import answer_in_thread
 
 TEAM = "T0AAA0001"
@@ -339,6 +341,10 @@ S3_FAILURES = [
 ]
 
 
+# How the S3 client fails to be made: the profile it is to use is not there.
+CLIENT_FAILURES = [Failure(ProfileNotFound(profile="missing"))]
+
+
 def patches(slack: FakeSlack, model: Model, s3: FakeS3) -> list[Patch]:
     closed = Failure(slack.close_itself, label="the message closed by Slack")
     return [
@@ -364,6 +370,7 @@ def patches(slack: FakeSlack, model: Model, s3: FakeS3) -> list[Patch]:
             fake=download,
             failures=[*DOWNLOAD_PASSING, *DOWNLOAD_LASTING],
         ),
+        Patch(boto3.client, fake=lambda _: s3, failures=CLIENT_FAILURES),
         Patch(s3.get_object, failures=S3_FAILURES),
         Patch(s3.put_object, failures=S3_FAILURES),
     ]
@@ -374,6 +381,7 @@ def just_started(monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
 
     def start() -> None:
         _open_streams.clear()
+        file_cache_service._client.cache_clear()
         # The names are kept for the life of the process; every run reads
         # them again, so its calls line up with the first run's.
         monkeypatch.setattr(bolt_listeners, "_names", DisplayNames())
@@ -396,11 +404,7 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
     model = Model(reply)
     s3 = FakeS3()
     markers = (slack.reactions_add, slack.reactions_remove)
-    monkeypatch.setattr(
-        bolt_listeners,
-        "open_file_cache",
-        lambda team_id: S3FileCache(s3, bucket=BUCKET, team_id=team_id),
-    )
+    monkeypatch.setattr(file_cache_service, "FILE_BUCKET", BUCKET)
     image = base64.b64encode(IMAGE).decode()
 
     async def read_replies() -> list[dict]:

@@ -303,8 +303,9 @@ async def answer_in_thread(
     """
     waiting = None
     streamer = None
-    file_cache = open_file_cache(team_id)
+    file_cache = None
     try:
+        file_cache = open_file_cache(team_id)
         waiting = WaitingReaction(client, channel_id=channel_id, message_ts=waiting_ts)
         await waiting.add()
         read = await read_replies()
