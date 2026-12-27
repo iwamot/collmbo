@@ -41,7 +41,6 @@ from cobito import (
     S3PausedRuns,
     TextDelta,
 )
-from cobito._stream import _open_streams
 from footfault import Failure, Patch, Result, check, run
 from litellm import CustomStreamWrapper, ModelResponse
 from mcp.server.mcpserver import Context, MCPServer
@@ -77,6 +76,7 @@ from tests.reply_failures_test import (
     Model,
     just_started,
     response,
+    shutdown_finds_nothing_to_close,
 )
 
 # A server's own address, which its guard against DNS rebinding accepts.
@@ -349,7 +349,7 @@ def nothing_is_left_open(
             assert not slack.open
 
     def no_reply_is_left_for_a_shutdown_to_close(result: Result):
-        assert not _open_streams
+        assert shutdown_finds_nothing_to_close(slack)
 
     def the_reaction_comes_off_unless_taking_it_off_failed(result: Result):
         if not result.failed_calls(to=slack.reactions_remove):

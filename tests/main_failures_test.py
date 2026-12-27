@@ -22,7 +22,6 @@ import boto3
 import pytest
 from botocore.exceptions import NoCredentialsError
 from cobito import SHUTDOWN_TEXT, RotatingChatStream
-from cobito._stream import _open_streams
 from footfault import Failure, Patch, Result, check, run
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
@@ -107,7 +106,6 @@ def test_a_failed_start_raises_and_a_stop_ends_what_is_in_flight():
         reset=[
             slack,
             pollers.clear,
-            _open_streams.clear,
             agentcore_service.active_oauth_pollers.clear,
         ],
     )

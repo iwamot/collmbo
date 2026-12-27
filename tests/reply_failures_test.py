@@ -41,9 +41,8 @@ import litellm
 import litellm.main
 import pytest
 from botocore.exceptions import ProfileNotFound
-from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, DisplayNames, _files
+from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT, DisplayNames, close_open_streams
 from cobito._file_cache import GetObjectResponse
-from cobito._stream import _open_streams
 from footfault import Failure, Patch, Result, check, run
 from litellm import CustomStreamWrapper, ModelResponse
 from slack_sdk.errors import SlackApiError
@@ -363,6 +362,17 @@ S3_FAILURES = [
 CLIENT_FAILURES = [Failure(ProfileNotFound(profile="missing"))]
 
 
+def shutdown_finds_nothing_to_close(slack: FakeSlack) -> bool:
+    """Whether closing the streams still open, as a shutdown does, writes nothing."""
+    before = slack.text()
+    asyncio.run(close_open_streams())
+    return slack.text() == before
+
+
+async def no_wait(delay: float) -> None:
+    """What stands for `asyncio.sleep`, so that another attempt comes at once."""
+
+
 def patches(slack: FakeSlack, model: Model, s3: FakeS3) -> list[Patch]:
     closed = Failure(slack.close_itself, label="the message closed by Slack")
     return [
@@ -389,6 +399,7 @@ def patches(slack: FakeSlack, model: Model, s3: FakeS3) -> list[Patch]:
             fake=download,
             failures=[*DOWNLOAD_PASSING, *DOWNLOAD_LASTING],
         ),
+        Patch(asyncio.sleep, fake=no_wait),
         Patch(boto3.client, fake=lambda _: s3, failures=CLIENT_FAILURES),
         Patch(s3.get_object, failures=S3_FAILURES),
         Patch(s3.put_object, failures=S3_FAILURES),
@@ -399,7 +410,6 @@ def just_started(monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
     """What leaves Collmbo as if it had just started."""
 
     def start() -> None:
-        _open_streams.clear()
         file_cache_service._client.cache_clear()
         # The names are kept for the life of the process; every run reads
         # them again, so its calls line up with the first run's.
@@ -417,7 +427,6 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
     # its parts.
     monkeypatch.setattr(bolt_listeners, "SLACK_STREAM_BUFFER_SIZE", 1)
     monkeypatch.setattr(bolt_listeners, "FILE_INPUT_MODALITIES", ("image",))
-    monkeypatch.setattr(_files, "retry_delay_seconds", lambda _: 0)
     slack = FakeSlack()
     slack.files = files
     model = Model(reply)
@@ -489,7 +498,7 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
             assert not slack.open
 
     def no_reply_is_left_for_a_shutdown_to_close(result: Result):
-        assert not _open_streams
+        assert shutdown_finds_nothing_to_close(slack)
 
     def the_reaction_comes_off_unless_taking_it_off_failed(result: Result):
         if not result.failed_calls(to=slack.reactions_remove):
