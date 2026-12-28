@@ -22,6 +22,12 @@ from mcp.types import (
 )
 
 from app.mcp.tools_logic import (
+    TEXT_BLOB_MIME_TYPES,
+    _blob_text,
+    _block_file,
+    _block_text,
+    _decode,
+    _file_name,
     build_mcp_tool_name,
     parse_mcp_tool_name,
     render_tool_result,
@@ -349,3 +355,88 @@ def test_a_result_renders_as_its_blocks_one_per_line_and_their_files():
                 files,
             ), (picked, is_error, upload_files)
             assert result.model_dump() == given
+
+
+# --- reading one block --------------------------------------------------------------
+
+CONTENTS = (b"", b"a", b"ab", b"abc", "日本".encode(), b"\xff\xfe", bytes(range(256)))
+NOT_BASE64 = ("not base64!", "aGk=!", "aGk", "a", "aGk=\n")
+
+
+def _blob_resource(blob: str, mime_type: str | None) -> BlobResourceContents:
+    return BlobResourceContents(uri="file:///r", mime_type=mime_type, blob=blob)
+
+
+def test_a_blob_reads_as_text_only_when_its_media_type_is_text():
+    texts = (
+        *TEXT_BLOB_MIME_TYPES,
+        "text/plain",
+        "text/csv",
+        "image/svg+xml",
+        "a/b+json",
+    )
+    binaries = (None, "", "image/png", "application/pdf", "context/plain", "json")
+    for content in CONTENTS:
+        blob = base64.b64encode(content).decode()
+        for mime_type in texts:
+            text = _blob_text(_blob_resource(blob, mime_type))
+            assert text is not None
+            # What is no UTF-8 is marked, and everything else comes through.
+            assert "�" in text or text.encode() == content
+        for mime_type in binaries:
+            assert _blob_text(_blob_resource(blob, mime_type)) is None
+    for blob, mime_type in itertools.product(NOT_BASE64, texts):
+        assert _blob_text(_blob_resource(blob, mime_type)) is None
+
+
+def test_content_decodes_to_the_bytes_it_was_unless_there_are_none():
+    for content in CONTENTS:
+        assert _decode(base64.b64encode(content).decode()) == (content or None)
+    for data in NOT_BASE64:
+        assert _decode(data) is None
+
+
+def test_a_file_is_named_by_its_uri_or_else_by_its_kind():
+    names = {
+        "a.txt": "a.txt",
+        "report%20v1.pdf": "report v1.pdf",
+        "%E6%97%A5.md": "日.md",
+        "noext": "noext",
+    }
+    folders = ("file:///", "file:///dir/", "https://host/a/b/")
+    for (written, name), folder, mime_type, after in itertools.product(
+        names.items(), folders, (None, "image/png"), ("", "?v=1", "#top")
+    ):
+        assert _file_name(f"{folder}{written}{after}", mime_type, "resource") == name
+    extensions = {"image/png": ".png", "audio/mpeg": ".mp3", "x/unknown": "", None: ""}
+    for (mime_type, extension), uri, fallback in itertools.product(
+        extensions.items(), (None, *folders, "https://host"), ("image", "resource")
+    ):
+        assert _file_name(uri, mime_type, fallback) == f"{fallback}{extension}"
+
+
+def test_a_block_is_the_file_it_carries_if_any():
+    for block, _, _, file in BLOCKS:
+        given = block.model_dump()
+        assert _block_file(block) == file
+        assert block.model_dump() == given
+    # A text is a file of the same bytes as the blob that holds it.
+    for text in ("a", "日本", "a\nb"):
+        blob = base64.b64encode(text.encode()).decode()
+        as_blob = EmbeddedResource(
+            type="resource", resource=_blob_resource(blob, "text/plain")
+        )
+        assert _block_file(_resource(text, "file:///r")) == _block_file(as_blob)
+
+
+def test_a_block_says_its_text_or_that_it_was_there():
+    sent = FileOutput(name="報告.pdf", data=b"x")
+    for block, kept, uploaded, file in BLOCKS:
+        assert _block_text(block, None) == kept
+        assert _block_text(block, file) == uploaded
+        # A text says itself wherever the file went, and a note says where.
+        said = _block_text(block, sent)
+        if kept == f"[{block.type} omitted]":
+            assert said == f"[{block.type} sent to the thread as 報告.pdf]"
+        else:
+            assert said == kept

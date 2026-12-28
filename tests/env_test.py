@@ -1,3 +1,4 @@
+import logging
 import re
 from dataclasses import replace
 from itertools import combinations, product
@@ -9,6 +10,15 @@ from app.env import (
     DEFAULT_SYSTEM_PROMPT_TEMPLATE,
     DEFAULT_VECTOR_STORE_TOOL_DESCRIPTION,
     Env,
+    _get_bool,
+    _get_float,
+    _get_log_level,
+    _get_pattern,
+    _get_positive_float,
+    _get_positive_int,
+    _get_queue_url,
+    _get_str,
+    _refuse_renamed_settings,
     load_env,
     require_env,
 )
@@ -173,3 +183,109 @@ def test_a_required_variable_is_given_or_named_as_missing():
         else:
             with pytest.raises(ValueError, match=f"{name} must be set"):
                 require_env(environ, name)
+
+
+# --- reading one value --------------------------------------------------------------
+
+NAMES = ("ONE", "OTHER_SETTING")
+
+
+def _unset(name: str) -> list[dict[str, str]]:
+    """The environments in which a setting has no value."""
+    return [{}, {name: ""}, {"UNRELATED": "7"}]
+
+
+def test_only_a_setting_with_a_value_under_its_old_name_is_refused():
+    old_names = ("LITELLM_CALLBACK_MODULE_NAME", "LITELLM_DROP_PARAMS")
+    _refuse_renamed_settings({})
+    _refuse_renamed_settings(dict.fromkeys(SETTINGS, "x"))
+    _refuse_renamed_settings(dict.fromkeys(old_names, ""))
+    for old in old_names:
+        new = old.replace("LITELLM_", "LLM_")
+        assert new in SETTINGS
+        with pytest.raises(ValueError, match=f"^{old} is now {new}"):
+            _refuse_renamed_settings({old: "x"})
+
+
+def test_text_is_read_as_it_is_and_the_default_stands_in_for_none():
+    for name, default in product(NAMES, ("", "gpt")):
+        for text in ("a", " ", " 日本 ", "false", "0"):
+            assert _get_str({name: text}, name, default) == text
+        for environ in _unset(name):
+            assert _get_str(environ, name, default) == default
+
+
+def test_a_queue_url_is_read_as_it_is_or_refused():
+    for name in NAMES:
+        assert _get_queue_url({name: QUEUE_URL}, name) == QUEUE_URL
+        for environ in _unset(name):
+            assert _get_queue_url(environ, name) is None
+        for text in ("<queue-url>", "collmbo.fifo", "https://example.com/q"):
+            with pytest.raises(ValueError, match=f"^{name}: "):
+                _get_queue_url({name: text}, name)
+
+
+def test_a_count_is_a_whole_number_from_one_up():
+    for name, default in product(NAMES, (1, 256)):
+        for number in (1, 2, 10**20):
+            assert _get_positive_int({name: str(number)}, name, default) == number
+        for environ in _unset(name):
+            assert _get_positive_int(environ, name, default) == default
+        for text in ("0", "-1", "-100", "1.5", "1e3", "lots", " "):
+            with pytest.raises(ValueError, match=f"^{name} must be "):
+                _get_positive_int({name: text}, name, default)
+
+
+def test_a_number_is_read_as_written():
+    for name, default in product(NAMES, (0.0, 1.0)):
+        for number in (-1.5, 0.0, 0.7, 2.0, 1e-9):
+            assert _get_float({name: repr(number)}, name, default) == number
+        for environ in _unset(name):
+            assert _get_float(environ, name, default) == default
+        for text in ("warm", "1,5", "0x1", " "):
+            with pytest.raises(ValueError, match=f"^{name} must be a number"):
+                _get_float({name: text}, name, default)
+
+
+def test_a_duration_is_a_number_above_zero():
+    for name, default in product(NAMES, (0.5, 30.0)):
+        for number in (1e-9, 0.5, 90.0):
+            assert _get_positive_float({name: repr(number)}, name, default) == number
+        for environ in _unset(name):
+            assert _get_positive_float(environ, name, default) == default
+        for text in ("0", "-0.0", "-1e-9", "nan", "-inf", "soon"):
+            with pytest.raises(ValueError, match=f"^{name} must be "):
+                _get_positive_float({name: text}, name, default)
+
+
+def test_a_switch_is_on_or_off_in_any_case():
+    for name, default in product(NAMES, (True, False)):
+        for value, written in product((True, False), (str.lower, str.upper, str.title)):
+            assert _get_bool({name: written(str(value))}, name, default) is value
+        for environ in _unset(name):
+            assert _get_bool(environ, name, default) is default
+        for text in ("yes", "1", "0", "on", "true ", " "):
+            with pytest.raises(ValueError, match=f"^{name} must be 'true' or 'false'"):
+                _get_bool({name: text}, name, default)
+
+
+def test_a_log_level_is_one_logging_takes():
+    for name in NAMES:
+        for level in logging.getLevelNamesMapping():
+            assert _get_log_level({name: level}, name) == level
+        for environ in _unset(name):
+            assert _get_log_level(environ, name) == "INFO"
+        for text in ("debug", "VERBOSE", "10", " INFO"):
+            with pytest.raises(ValueError, match=f"^{name} must be a logging level"):
+                _get_log_level({name: text}, name)
+
+
+def test_a_pattern_is_read_as_written_when_it_compiles():
+    for name, default in product(NAMES, DEFAULT_REDACT_PATTERNS.values()):
+        for pattern in (r"\d+", "日本", "(?i)secret", " "):
+            assert _get_pattern({name: pattern}, name, default) == pattern
+        for environ in _unset(name):
+            assert _get_pattern(environ, name, default) == default
+        for text in ("(", "[a", "*", "(?P<x"):
+            with pytest.raises(ValueError, match=f"^{name} is not a valid regular"):
+                _get_pattern({name: text}, name, default)

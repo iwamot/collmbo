@@ -14,9 +14,17 @@ from litellm.types.utils import ChatCompletionMessageToolCall, Function
 from mcp.types import InputRequiredResult
 
 from app.elicitation_logic import (
+    BUTTON_ACTIONS,
     PausedCall,
     Problems,
     Question,
+    _buttons,
+    _clip,
+    _domain,
+    _escape,
+    _only_urls,
+    _section,
+    _url_block,
     answered_blocks,
     build_question_blocks,
     needs_time_zone,
@@ -30,6 +38,7 @@ from app.elicitation_logic import (
     show_problems,
     unanswerable_text,
 )
+from app.elicitation_logic import _button as build_button
 
 # --- the questions a server may ask -------------------------------------------------
 
@@ -608,3 +617,105 @@ def test_only_a_message_that_keeps_a_paused_reply_reads_as_one(around: dict):
         assert message == given
     for message in (None, "x", around, {**around, "metadata": None}):
         assert read_paused_metadata(message) is None
+
+
+# --- the parts, one by one -------------------------------------------------------------
+
+
+def test_the_domain_is_the_one_a_web_address_opens():
+    for scheme, before, port, path in product(
+        ("http", "https", "HTTPS"),
+        ("", "bank.example@", "user:pass@"),
+        ("", ":8080"),
+        ("", "/", "/a?b=c@d.example", "#x@d.example"),
+    ):
+        for host in ("evil.example", "EVIL.example", "日本.example"):
+            url = f"{scheme}://{before}{host}{port}{path}"
+            assert _domain(url) == host.lower(), url
+    for url in (
+        "",
+        "/login",
+        "evil.example",
+        "ftp://x",
+        "javascript:alert(1)",
+        "https://",
+    ):
+        assert not _domain(url), url
+
+
+def test_a_link_opens_and_shows_the_whole_url_with_its_domain():
+    paths = ("", "?a=1&b=<2>", "?y=|", "?q=日本", "|x|")
+    for domain, path in product(("a.example", "日本.example"), paths):
+        url = f"https://{domain}/{path}"
+        block = _url_block(url, block_id="url.3")
+        # A "|" would end the link where the words it shows begin.
+        link = url.replace("|", "%7C")
+        text = html.escape(f"{link}|{url}", quote=False)
+        assert block == _mrkdwn("url.3", f"<{text}>\nOpens *{domain}*")
+
+
+def test_the_buttons_give_each_answer_once():
+    for asks in _asks():
+        actions = _buttons(_questions(asks))
+        assert actions["type"] == "actions"
+        given = {button["action_id"]: button["value"] for button in actions["elements"]}
+        assert given == BUTTON_ACTIONS
+        accept, decline, cancel = (
+            button["text"]["text"] for button in actions["elements"]
+        )
+        # What is filled in is sent, and a link alone is approved.
+        filled_in = any(ask.schema is not None for ask in asks)
+        assert accept == ("Send" if filled_in else "Approve")
+        assert decline == ("Decline" if filled_in else "Reject")
+        assert cancel == "Cancel"
+
+
+def test_a_button_answers_as_its_action_does():
+    for (action_id, action), label, style in product(
+        BUTTON_ACTIONS.items(), ("Send", "送る"), (None, "primary", "danger")
+    ):
+        name = action_id.removeprefix("collmbo_elicitation_")
+        assert name == action
+        built = build_button(action_id, label, style=style)
+        assert built == _button(name, label, style)
+
+
+def test_questions_are_urls_alone_until_one_is_a_form():
+    links = [LOGIN.question(), TRICK.question()]
+    for size in range(4):
+        for picked in product(links, repeat=size):
+            assert _only_urls(picked)
+            for place in range(size + 1):
+                mixed = [*picked[:place], NAME.question(), *picked[place:]]
+                assert not _only_urls(mixed)
+
+
+def test_a_section_holds_its_text_up_to_what_slack_takes():
+    for block_id, length in product(("elicitation.head", "url.0"), (1, 2999, 3000)):
+        assert _section("日" * length, block_id=block_id) == _mrkdwn(
+            block_id, "日" * length
+        )
+    for length in (3001, 9000):
+        cut = _section("日" * length, block_id="url.0")["text"]["text"]
+        assert len(cut) == 3000
+        assert cut.strip("日") == "…"
+
+
+def test_escaped_text_holds_no_markup_and_reads_as_written():
+    for pieces in product(("&", "<", ">", "&lt;", "<@U1>", "日"), repeat=3):
+        text = "".join(pieces)
+        escaped = _escape(text)
+        assert "<" not in escaped
+        assert ">" not in escaped
+        assert html.unescape(escaped) == text
+
+
+def test_clipped_text_fits_and_shows_as_much_as_it_can():
+    for text, limit in product(("", "a", "abc", "日本語です", "x" * 50), (1, 3, 5, 49)):
+        clipped = _clip(text, limit)
+        if len(text) <= limit:
+            assert clipped == text
+        else:
+            assert len(clipped) == limit
+            assert clipped[-1] == "…"
+            assert text.startswith(clipped[:-1])
