@@ -3,7 +3,6 @@ This module provides logical functions for MCP tools.
 """
 
 import base64
-import binascii
 import mimetypes
 from copy import deepcopy
 from urllib.parse import unquote, urlparse
@@ -139,7 +138,7 @@ def _blob_text(resource: BlobResourceContents) -> str | None:
         return None
     try:
         data = base64.b64decode(resource.blob, validate=True)
-    except binascii.Error:
+    except ValueError:
         return None
     return data.decode("utf-8", errors="replace")
 
@@ -157,7 +156,7 @@ def _decode(data: str) -> bytes | None:
     """
     try:
         decoded = base64.b64decode(data, validate=True)
-    except binascii.Error:
+    except ValueError:
         return None
     return decoded or None
 

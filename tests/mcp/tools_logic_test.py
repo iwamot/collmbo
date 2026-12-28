@@ -288,6 +288,24 @@ BLOCKS: list[tuple[ContentBlock, str, str, FileOutput | None]] = [
         "[resource omitted]",
         None,
     ),
+    # Nor is content outside ASCII, which no base64 is.
+    (
+        EmbeddedResource(
+            type="resource",
+            resource=BlobResourceContents(
+                uri="file:///r", mime_type="text/plain", blob="日本"
+            ),
+        ),
+        "[resource omitted]",
+        "[resource omitted]",
+        None,
+    ),
+    (
+        ImageContent(type="image", data="日本", mime_type="image/png"),
+        "[image omitted]",
+        "[image omitted]",
+        None,
+    ),
     # Base64 with anything else in it is not read, even where the rest is.
     (
         EmbeddedResource(
