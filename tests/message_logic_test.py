@@ -1,10 +1,10 @@
 import json
 from collections.abc import Callable
 from copy import deepcopy
-from itertools import combinations, product
+from itertools import combinations, permutations, product
 
 import pytest
-from cobito import CONVERSE_FORMATS, FileToFetch, reply_payload_bytes
+from cobito import CONVERSE_FORMATS, FileToFetch, Modality, reply_payload_bytes
 from litellm.litellm_core_utils.prompt_templates.factory import (
     BedrockImageProcessor,
 )
@@ -13,6 +13,7 @@ from app.env import DEFAULT_REDACT_PATTERNS
 from app.message_logic import (
     FILE_BLOCK_OVERHEAD_BYTES,
     FileBlock,
+    _file_items_of,
     build_assistant_message,
     build_conversation_messages,
     build_file_block,
@@ -594,3 +595,28 @@ def test_every_format_reaches_bedrock_as_what_it_is_within_the_overhead_allowed(
                 len(json.dumps(sent)) - len(data) + len(", ")
                 <= FILE_BLOCK_OVERHEAD_BYTES
             ), format_
+
+
+def test_a_replys_files_are_parted_into_documents_and_media_in_order():
+    modalities: tuple[Modality, ...] = ("document", "document", "image", "video")
+    fetched = {
+        f"F{n}": FileBlock(modality=modality, item={"type": "file", "n": n})
+        for n, modality in enumerate(modalities)
+    }
+    given = deepcopy(fetched)
+    # A file that was not downloaded, and what is no file.
+    others: list[object] = [{"id": "F9"}, {"id": 1}, {}, "F1", None]
+    for size in range(len(fetched) + 1):
+        for picked in permutations(fetched, size):
+            for other in others:
+                files = [other, *({"id": each} for each in picked), other]
+                documents, media = _file_items_of({"files": files}, fetched)
+                assert [item["n"] for item in documents] == [
+                    int(each[1:]) for each in picked if each in ("F0", "F1")
+                ]
+                assert [item["n"] for item in media] == [
+                    int(each[1:]) for each in picked if each in ("F2", "F3")
+                ]
+    for reply in ({}, {"files": None}, {"files": "F1"}, {"files": {"id": "F1"}}):
+        assert _file_items_of(reply, fetched) == ([], [])
+    assert fetched == given
