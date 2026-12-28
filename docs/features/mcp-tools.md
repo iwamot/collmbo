@@ -66,7 +66,7 @@ An MCP server can stop a tool call to ask the user something first (elicitation,
 
 Once someone answers, the message records the answer and who gave it, and its buttons go. The reply goes on as the one who asked: in a DM, with their own OAuth servers.
 
-A question Collmbo cannot show in full is not asked, and the model is told why instead: a select with more than 100 options, a field of a kind Slack has no input for, more fields than one message holds, or input other than elicitation.
+A question Collmbo cannot show in full is not asked, and the model is told why instead: a select with more than 100 options, a field of a kind Slack has no input for, more fields than one message holds, a URL too long to show whole, or input other than elicitation.
 
 The waiting reply is kept in the asking message's metadata, which holds about 4 KB. A reply that does not fit (one that read long tool results, say) needs `PAUSED_RUN_BUCKET`, an Amazon S3 bucket's name, to be kept in; without it, the model is told the question could not be asked. Make the bucket private, and let it remove the replies nobody answered:
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import json
 from collections.abc import Iterator
 from copy import deepcopy
@@ -320,6 +321,23 @@ def test_a_message_slack_would_refuse_is_cut_short_or_not_asked():
         else:
             assert len(shown) == 3000
             assert shown == message[:2999] + "…"
+
+
+def test_a_url_is_shown_whole_with_its_domain_or_not_asked():
+    for length, character, others in product(
+        (1, 290, 1400, 1460, 1480, 9000), ("x", "&"), ((), (NAME,))
+    ):
+        url = "https://a.example/?" + character * length
+        asks = (*others, Asked("u", "Sign in", url=url))
+        blocks = build_question_blocks("S", _questions(asks))
+        # The link and the words around it, "&" being written as "&amp;".
+        needed = 2 * len(html.escape(url)) + len("<|>\nOpens *a.example*")
+        if needed > 3000:
+            assert blocks == "it asks to open a URL too long for Slack to show"
+            continue
+        assert isinstance(blocks, list)
+        shown = html.unescape(blocks[-2]["text"]["text"])
+        assert shown == f"<{url}|{url}>\nOpens *a.example*"
 
 
 CALL = ChatCompletionMessageToolCall(
