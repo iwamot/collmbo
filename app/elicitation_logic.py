@@ -9,8 +9,8 @@ keeps the paused reply in the message's metadata. Whoever in the thread
 presses a button answers every question at once, and the reply goes on
 from there.
 
-A request Collmbo cannot ask in full (a form Slack cannot show, or input
-other than elicitation) is not asked at all: the model is told why instead.
+A request Collmbo cannot ask in full (a form or a URL Slack cannot show, or
+input other than elicitation) is not asked at all: the model is told why instead.
 """
 
 from __future__ import annotations
@@ -179,7 +179,10 @@ def build_question_blocks(
                 )
             )
         if question.url is not None:
-            blocks.append(_url_block(question.url, block_id=f"url.{index}"))
+            url_block = _url_block(question.url, block_id=f"url.{index}")
+            if url_block is None:
+                return "it asks to open a URL too long for Slack to show"
+            blocks.append(url_block)
     blocks.append(_buttons(questions))
     if len(blocks) > _MAX_BLOCKS:
         return f"it has more fields than one Slack message can hold ({_MAX_BLOCKS})"
@@ -227,14 +230,15 @@ def read_input_request(
     )
 
 
-def _url_block(url: str, *, block_id: str) -> dict:
+def _url_block(url: str, *, block_id: str) -> dict | None:
     # The link shows the whole URL and the domain it opens, so the person can
-    # see where it goes before agreeing to open it.
+    # see where it goes before agreeing to open it. Cut short, it would do
+    # neither, so a URL too long for one section has no block.
     link = _escape(url).replace("|", "%7C")
-    return _section(
-        f"<{link}|{_escape(url)}>\nOpens *{_escape(str(_domain(url)))}*",
-        block_id=block_id,
-    )
+    text = f"<{link}|{_escape(url)}>\nOpens *{_escape(str(_domain(url)))}*"
+    if len(text) > _SECTION_TEXT_MAX:
+        return None
+    return _section(text, block_id=block_id)
 
 
 def _buttons(questions: Sequence[Question]) -> dict:
