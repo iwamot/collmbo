@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from typing import Self
 
 import aiohttp
@@ -213,6 +213,18 @@ class Model:
             self.streams.append(result)
         return result
 
+    async def answer_nothing(self, **kwargs: object) -> CustomStreamWrapper:
+        """A stream with no event in it, as of a page sent in the model's place."""
+
+        async def no_events() -> AsyncIterator[object]:
+            for event in ():
+                yield event
+
+        stream = await self.acompletion(**kwargs)
+        assert isinstance(stream, CustomStreamWrapper)
+        stream.completion_stream = no_events()
+        return stream
+
     async def close(self, stream: CustomStreamWrapper) -> None:
         # What is left open the event loop closes as it ends, from a task of
         # its own.
@@ -380,6 +392,7 @@ async def no_wait(delay: float) -> None:
 
 def patches(slack: FakeSlack, model: Model, s3: FakeS3) -> list[Patch]:
     closed = Failure(slack.close_itself, label="the message closed by Slack")
+    unanswered = Failure(model.answer_nothing, label="a stream with no event")
     return [
         Patch(slack.conversations_replies, failures=ANY_SLACK_CALL),
         Patch(slack.users_info, failures=ANY_SLACK_CALL),
@@ -392,7 +405,7 @@ def patches(slack: FakeSlack, model: Model, s3: FakeS3) -> list[Patch]:
         Patch(
             litellm.acompletion,
             fake=model.acompletion,
-            failures=[QUIET, LIMITED, UNREACHABLE, BROKEN, TOO_LONG],
+            failures=[QUIET, LIMITED, UNREACHABLE, BROKEN, TOO_LONG, unanswered],
         ),
         Patch(
             litellm.main.async_mock_completion_streaming_obj,

@@ -153,6 +153,29 @@ def read_turn(text: str, chunks: list) -> Turn:
     return Turn(message=message, tool_calls=tool_calls, skipped=skipped)
 
 
+class UnansweredError(RuntimeError):
+    """Raised when the model's stream ended with no answer in it."""
+
+
+def is_unanswered(turn: Turn, *, finished: bool) -> bool:
+    """
+    Tell whether a turn holds nothing because the model never answered.
+
+    What answers in the provider's place, such as a proxy's page sent with a
+    success status, holds no event, and LiteLLM ends its stream as it ends a
+    turn with no text. A model that chose to say nothing says that it finished.
+
+    Args:
+        turn (Turn): The turn, as read from the stream.
+        finished (bool): Whether the provider said why the turn ended.
+
+    Returns:
+        bool: True if the model gave no answer.
+    """
+    empty = not (turn.message["content"] or turn.tool_calls or turn.skipped)
+    return empty and not finished
+
+
 def without_thinking(messages: list[dict]) -> list[dict]:
     """
     Leave the model's thinking out of a turn kept for later.
