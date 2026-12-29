@@ -6,7 +6,7 @@ person comes back to.
 
 Collmbo asks AgentCore Identity again and again whether the person has signed
 in. The waiting ends when they have, past its time, or as soon as they press
-Cancel. Each run fails one of the askings, at every position and in every way
+Cancel, even if the token comes just then. Each run fails one of the askings, at every position and in every way
 it can fail.
 
 A failed asking ends the waiting with that failure, which is told apart from
@@ -32,6 +32,7 @@ from app.mcp.agentcore_service import (
     CancellableTokenPoller,
     OAuthPollingCancelled,
     OAuthPollingTimedOut,
+    SignIn,
 )
 from tests.oauth_enable_failures_test import (
     ANY_AWS_CALL,
@@ -67,7 +68,7 @@ def test_a_failed_asking_ends_the_waiting_with_that_failure(
     service = Service(lambda: "token")
     runs = run(
         CancellableTokenPoller.poll_for_token,
-        args=lambda: [CancellableTokenPoller(service.ask)],
+        args=lambda: [CancellableTokenPoller(service.ask, SignIn("U1:mail"))],
         patches=[Patch(service.ask, failures=ANY_AWS_CALL)],
         reset=[service],
     )
@@ -86,9 +87,16 @@ def test_a_failed_asking_ends_the_waiting_with_that_failure(
     assert checked == ASKINGS * len(ANY_AWS_CALL)
 
 
-@pytest.mark.parametrize("ended", [OAuthPollingTimedOut, OAuthPollingCancelled])
+@pytest.mark.parametrize(
+    ("ended", "token"),
+    [
+        (OAuthPollingTimedOut, None),
+        (OAuthPollingCancelled, None),
+        (OAuthPollingCancelled, "token"),
+    ],
+)
 def test_the_waiting_ends_at_its_time_or_as_soon_as_it_is_cancelled(
-    ended: type[Exception], monkeypatch: pytest.MonkeyPatch
+    ended: type[Exception], token: str | None, monkeypatch: pytest.MonkeyPatch
 ):
     cancels = ended is OAuthPollingCancelled
     monkeypatch.setattr(agentcore_service, "OAUTH_POLLING_INTERVAL_SECONDS", 0)
@@ -98,21 +106,23 @@ def test_the_waiting_ends_at_its_time_or_as_soon_as_it_is_cancelled(
     async def wait() -> None:
         loop = asyncio.get_running_loop()
 
-        def end_comes() -> None:
+        def end_comes() -> str | None:
             # Long before the next asking would.
             monkeypatch.setattr(
                 agentcore_service, "OAUTH_POLLING_INTERVAL_SECONDS", FAR_OFF
             )
             if cancels:
-                loop.call_soon_threadsafe(poller.cancel)
+                loop.call_soon_threadsafe(sign_in.cancel)
+            return token
 
         service = Service(end_comes)
-        poller = CancellableTokenPoller(service.ask)
+        sign_in = SignIn("U1:mail")
+        poller = CancellableTokenPoller(service.ask, sign_in)
         with pytest.raises(ended):
             async with asyncio.timeout(FAR_OFF / 2):
                 await poller.poll_for_token()
         assert service.asked == ASKINGS
-        assert poller.cancelled == cancels
+        assert sign_in.cancelled == cancels
 
     asyncio.run(wait())
 
@@ -160,16 +170,26 @@ def test_an_identity_token_is_given_only_once_the_way_back_is_allowed(
     )
 
 
-def start_again(*_: object, **__: object) -> None:
-    """The person cancels, and starts anew before the first waiting ends."""
-    assert agentcore_service.cancel_oauth_polling("U1", "mail")
-    agentcore_service.active_oauth_pollers["U1:mail"] = CancellableTokenPoller(
-        lambda: None
-    )
+def start_again() -> None:
+    """The person cancels, and starts anew before the first sign-in ends."""
+    agentcore_service.cancel_sign_in("U1", "mail")
+    agentcore_service.start_sign_in("U1", "mail")
+
+
+def start_again_early(*_: object, **__: object) -> str:
+    start_again()
+    return "identity-token"
+
+
+def start_again_late(*_: object, **__: object) -> None:
+    start_again()
     raise OAuthPollingCancelled
 
 
-STARTED_AGAIN = Failure(start_again, label="cancelled and started again")
+# Before there is a sign-in link, and while it shows.
+STARTED_AGAIN_EARLY = Failure(start_again_early, label="started again early")
+STARTED_AGAIN_LATE = Failure(start_again_late, label="started again late")
+STARTED_AGAIN = (STARTED_AGAIN_EARLY, STARTED_AGAIN_LATE)
 
 
 class Told:
@@ -193,16 +213,16 @@ class Told:
 def test_a_sign_in_ends_with_the_token_or_says_how_it_ended(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    monkeypatch.setattr(agentcore_service, "active_oauth_pollers", {})
+    monkeypatch.setattr(agentcore_service, "active_sign_ins", {})
     told = Told()
 
     runs = run(
         agentcore_service.initiate_oauth_flow_with_callback,
+        args=lambda: [agentcore_service.start_sign_in("U1", "mail")],
         kwargs={
             "region": "us-east-1",
             "workload_name": WORKLOAD,
             "user_id": "U1",
-            "server_name": "mail",
             "provider_name": "mail-provider",
             "scopes": [],
             "callback_url": CALLBACK,
@@ -219,39 +239,46 @@ def test_a_sign_in_ends_with_the_token_or_says_how_it_ended(
             Patch(
                 agentcore_service.create_workload_identity_token,
                 fake=lambda **_: "identity-token",
-                failures=ANY_AWS_CALL,
+                failures=[*ANY_AWS_CALL, STARTED_AGAIN_EARLY],
             ),
             Patch(
-                Identity.get_token, failures=[*ANY_AWS_CALL, TIMED_OUT, STARTED_AGAIN]
+                Identity.get_token,
+                failures=[*ANY_AWS_CALL, TIMED_OUT, STARTED_AGAIN_LATE],
             ),
         ],
-        reset=[told, agentcore_service.active_oauth_pollers.clear],
+        reset=[told, agentcore_service.active_sign_ins.clear],
     )
     next(runs)
     assert told.tokens == ["token"]
     assert told.timeouts == 0
     [(_, code)] = told.links
     assert len(code) == 8
-    assert agentcore_service.active_oauth_pollers == {}
+    assert agentcore_service.active_sign_ins == {}
 
     def only_a_sign_in_that_ended_raises_nothing(result: Result):
-        ended = result.failures()[0] in (TIMED_OUT, STARTED_AGAIN)
+        ended = result.failures()[0] in (TIMED_OUT, *STARTED_AGAIN)
         assert (result.raised is None) == ended
 
     def no_token_is_handed_over(result: Result):
         assert told.tokens == []
 
+    def no_link_is_shown_once_it_is_cancelled(result: Result):
+        if STARTED_AGAIN_EARLY in result.failures():
+            assert told.links == []
+
     def only_a_person_who_took_too_long_is_told_of(result: Result):
         assert told.timeouts == (TIMED_OUT in result.failures())
 
     def nobody_is_waited_for_but_whoever_started_again(result: Result):
-        waited = [p.cancelled for p in agentcore_service.active_oauth_pollers.values()]
-        assert waited == ([False] if STARTED_AGAIN in result.failures() else [])
+        waited = [s.cancelled for s in agentcore_service.active_sign_ins.values()]
+        again = result.failures()[0] in STARTED_AGAIN
+        assert waited == ([False] if again else [])
 
     check(
         runs,
         only_a_sign_in_that_ended_raises_nothing,
         no_token_is_handed_over,
+        no_link_is_shown_once_it_is_cancelled,
         only_a_person_who_took_too_long_is_told_of,
         nobody_is_waited_for_but_whoever_started_again,
     )

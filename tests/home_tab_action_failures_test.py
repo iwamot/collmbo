@@ -28,7 +28,6 @@ from app.bolt_listeners import (
 )
 from app.mcp import agentcore_service, config_service, oauth_tools_service
 from app.mcp import oauth_control_service as control
-from app.mcp.agentcore_logic import create_poller_key
 from app.mcp.config_logic import normalize_mcp_config
 from tests.home_tab_failures_test import ENDS, ERROR, HomeSlack
 from tests.oauth_enable_failures_test import Identity, list_tools
@@ -56,14 +55,14 @@ def configured(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(oauth_tools_service, "user_oauth_sessions", {})
     monkeypatch.setattr(control, "user_oauth_urls", {})
     monkeypatch.setattr(control, "user_oauth_verification_codes", {})
-    monkeypatch.setattr(agentcore_service, "active_oauth_pollers", {})
+    monkeypatch.setattr(agentcore_service, "active_sign_ins", {})
 
 
 def forget() -> None:
     oauth_tools_service.user_oauth_sessions.clear()
     control.user_oauth_urls.clear()
     control.user_oauth_verification_codes.clear()
-    agentcore_service.active_oauth_pollers.clear()
+    agentcore_service.active_sign_ins.clear()
 
 
 def signed_in() -> None:
@@ -71,14 +70,11 @@ def signed_in() -> None:
     oauth_tools_service.set_user_oauth_session(PERSON, SERVER, "token", ENDS)
 
 
-def waiting() -> agentcore_service.CancellableTokenPoller:
+def waiting() -> agentcore_service.SignIn:
     forget()
     control.set_user_oauth_url(PERSON, SERVER, LINK)
     control.set_user_oauth_oauth_verification_code(PERSON, SERVER, "12345678")
-    poller = agentcore_service.CancellableTokenPoller(lambda: None)
-    key = create_poller_key(PERSON, SERVER)
-    agentcore_service.active_oauth_pollers[key] = poller
-    return poller
+    return agentcore_service.start_sign_in(PERSON, SERVER)
 
 
 def session_left() -> dict:
@@ -162,10 +158,10 @@ def test_a_press_of_disable_ends_the_session_whatever_fails():
 
 def test_a_press_of_cancel_leaves_nothing_waiting_whatever_fails():
     slack = HomeSlack()
-    pollers: list[agentcore_service.CancellableTokenPoller] = []
+    sign_ins: list[agentcore_service.SignIn] = []
 
     def wait() -> None:
-        pollers.append(waiting())
+        sign_ins.append(waiting())
 
     runs = run(
         handle_cancel_mcp_oauth_action,
@@ -181,14 +177,14 @@ def test_a_press_of_cancel_leaves_nothing_waiting_whatever_fails():
     def nothing_waits_for_the_person(result: Result):
         assert not waits_for_the_person()
 
-    def the_polling_is_cancelled(result: Result):
-        assert pollers[-1].cancelled
-        assert not agentcore_service.active_oauth_pollers
+    def the_sign_in_is_cancelled(result: Result):
+        assert sign_ins[-1].cancelled
+        assert not agentcore_service.active_sign_ins
 
     check(
         runs,
         nothing_waits_for_the_person,
-        the_polling_is_cancelled,
+        the_sign_in_is_cancelled,
         *the_tab_promises(slack, "Enable"),
     )
 

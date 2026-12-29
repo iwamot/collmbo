@@ -2,15 +2,18 @@
 Service functions for MCP servers with OAuth authentication.
 """
 
+import logging
 import time
 from collections.abc import Awaitable, Callable
 
 from slack_sdk.web.async_client import AsyncWebClient
 
 from app.mcp.agentcore_service import (
-    cancel_oauth_polling,
-    get_oauth_polling_status,
+    SignIn,
+    cancel_sign_in,
+    end_sign_in,
     initiate_oauth_flow_with_callback,
+    start_sign_in,
 )
 from app.mcp.config_service import (
     get_agentcore_region,
@@ -26,11 +29,14 @@ from app.mcp.oauth_tools_service import (
     set_user_oauth_session,
 )
 
+logger = logging.getLogger(__name__)
+
 user_oauth_urls: dict[str, dict[str, str]] = {}
 user_oauth_verification_codes: dict[str, dict[str, str]] = {}
 
 
 def create_auth_url_callback(
+    sign_in: SignIn,
     client: AsyncWebClient,
     user_id: str,
     server_name: str,
@@ -40,6 +46,7 @@ def create_auth_url_callback(
     Create callback function for handling auth URL.
 
     Args:
+        sign_in (SignIn): The sign-in the URL is for.
         user_id (str): User ID.
         server_name (str): Server name.
         client: Slack WebClient instance.
@@ -50,8 +57,8 @@ def create_auth_url_callback(
     """
 
     async def on_auth_url_callback(auth_url: str, oauth_verification_code: str):
-        # Check if OAuth was cancelled before setting auth URL
-        if get_oauth_polling_status(user_id, server_name):
+        # A cancelled sign-in shows nothing more
+        if not sign_in.cancelled:
             set_user_oauth_url(
                 user_id=user_id,
                 server_name=server_name,
@@ -166,11 +173,14 @@ async def enable_user_oauth_session(
     server = get_oauth_server(server_index)
     server_name = server["name"]
 
+    # Under way before "Please wait..." shows, as it can be cancelled from then.
+    sign_in = start_sign_in(user_id, server_name)
     set_user_oauth_url_as_processing(user_id, server_name)
     try:
         await on_update(client, user_id)
 
         on_auth_url_callback = create_auth_url_callback(
+            sign_in=sign_in,
             client=client,
             user_id=user_id,
             server_name=server_name,
@@ -195,10 +205,10 @@ async def enable_user_oauth_session(
             raise ValueError(f"Invalid AgentCore provider for server: {server_name}")
 
         await initiate_oauth_flow_with_callback(
+            sign_in=sign_in,
             region=get_agentcore_region(),
             workload_name=get_workload_name(),
             user_id=user_id,
-            server_name=server_name,
             provider_name=provider_name,
             scopes=server.get("scopes", []),
             callback_url=get_oauth_callback_url(),
@@ -207,6 +217,12 @@ async def enable_user_oauth_session(
             on_timeout_callback=on_timeout_callback,
         )
     except Exception:
+        if sign_in.cancelled:
+            # The cancel cleared what was shown; what shows now may be of the
+            # next sign-in.
+            logger.info("A cancelled sign-in failed", exc_info=True)
+            return
+        end_sign_in(sign_in)
         # Nothing waits for the person to sign in any more: the Home tab
         # offers Enable again, with the error.
         clear_user_oauth_url(user_id, server_name)
@@ -243,7 +259,7 @@ async def cancel_user_oauth_polling(
     on_update: Callable[[AsyncWebClient, str], Awaitable[None]],
 ) -> None:
     """
-    Cancel OAuth polling for a user and server.
+    Cancel the sign-in under way for a user and server.
 
     Args:
         client: Slack WebClient instance.
@@ -254,8 +270,7 @@ async def cancel_user_oauth_polling(
     server = get_oauth_server(server_index)
     server_name = server["name"]
 
-    # Cancel the polling if it exists
-    cancel_oauth_polling(user_id, server_name)
+    cancel_sign_in(user_id, server_name)
 
     # Clear the OAuth URL and oauth_verification_code to reset the UI state
     clear_user_oauth_url(user_id, server_name)

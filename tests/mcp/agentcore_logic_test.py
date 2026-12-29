@@ -2,7 +2,7 @@ from itertools import product
 
 from app.mcp.agentcore_logic import (
     create_agentcore_user_id,
-    create_poller_key,
+    create_sign_in_key,
     split_agentcore_user_id,
 )
 
@@ -36,7 +36,7 @@ def test_a_user_id_splits_into_a_state_and_a_code_that_join_back_into_it():
         assert state + code == user_id, (slack_user_id, suffix)
 
 
-def test_no_two_sign_ins_are_waited_for_under_one_key():
+def test_no_two_sign_ins_are_under_way_under_one_key():
     # A server may be named anything; a Slack user ID holds no colon.
     pairs = list(product(["U1", "U12", "W1"], ["", "a", "2:a", ":a", "日本"]))
-    assert len({create_poller_key(*pair) for pair in pairs}) == len(pairs)
+    assert len({create_sign_in_key(*pair) for pair in pairs}) == len(pairs)
