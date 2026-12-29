@@ -29,26 +29,23 @@ def set_user_oauth_session(
     server_name: str,
     token: str,
     expires_at: int,
-    tools: list[dict] | None = None,
 ) -> None:
     """
     Set OAuth session for a specific user and server.
+
+    The session holds no tools until they are listed.
 
     Args:
         user_id (str): The user ID.
         server_name (str): The MCP server name.
         token (str): The OAuth token.
         expires_at (int): Unix timestamp when the token expires.
-        tools (list[dict] | None): Tools list to store with session.
     """
-    if tools is None:
-        tools = []
     if user_id not in user_oauth_sessions:
         user_oauth_sessions[user_id] = {}
     user_oauth_sessions[user_id][server_name] = {
         "token": token,
         "expires_at": expires_at,
-        "tools": tools,
     }
 
 
