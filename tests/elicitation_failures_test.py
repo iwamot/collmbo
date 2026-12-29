@@ -17,10 +17,11 @@ off unless taking it off is what failed; and every stream from the model
 is closed. Asking either posts the question, whose press can read back the
 paused reply, or leaves a failure note and no question. When the thread was
 more than the model takes, the reply goes on with only the posts it took.
-A press that fails
-before its answer is recorded leaves a failure note and the question as it
-was, so it can be pressed again; once the answer is recorded, the reply goes
-on, and ends whole or with a failure note. An answer that does not fit the
+A press that fails before its answer is recorded leaves a failure note and
+the question as it was, so it can be pressed again; once the answer is
+recorded, the reply goes on, and ends whole or with a failure note. When
+Slack does not say whether it was recorded, it is recorded again. A press of
+a question that was answered already does nothing. An answer that does not fit the
 question, here a number that is not one, goes on with nothing: the question
 shows what is wrong, or a failure note is left.
 """
@@ -52,7 +53,7 @@ from slack_bolt.context.async_context import AsyncBoltContext
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 from starlette.applications import Starlette
 
-from app import bolt_listeners, paused_run_service
+from app import bolt_listeners, elicitation_logic, paused_run_service
 from app.bolt_listeners import answer_elicitation, answer_in_thread
 from app.elicitation_logic import FIELD_ACTION_ID, Paused, read_paused_metadata
 from app.mcp import client_service, config_service, shared_tools_service
@@ -65,6 +66,7 @@ from tests.reply_failures_test import (
     BROKEN,
     CHANNEL,
     CUT_OFF,
+    GATEWAY_PAGE,
     LIMITED,
     MODEL,
     PERSON,
@@ -77,7 +79,9 @@ from tests.reply_failures_test import (
     FakeS3,
     FakeSlack,
     Model,
+    is_unanswered,
     just_started,
+    no_wait,
     response,
     shutdown_finds_nothing_to_close,
 )
@@ -171,6 +175,11 @@ class AskingSlack(FakeSlack):
         self.updated[str(kwargs["ts"])] = kwargs
         return response({"ok": True, "ts": kwargs["ts"]})
 
+    def update_unanswered(self, **kwargs: object) -> None:
+        """The message is updated, and a gateway answers before Slack says so."""
+        self.updated[str(kwargs["ts"])] = kwargs
+        raise GATEWAY_PAGE
+
     def asked(self) -> list[str]:
         """The messages that ask, by their ts."""
         return [ts for ts, sent in self.posted.items() if sent.get("metadata")]
@@ -223,6 +232,32 @@ ANY_REQUEST = [
 DELETE_FAILURE = Failure(PermissionError("read-only"))
 
 
+def update_patch(slack: AskingSlack) -> Patch:
+    updated = Failure(
+        slack.update_unanswered, label="the message updated with no answer"
+    )
+    return Patch(slack.chat_update, failures=[*ANY_SLACK_CALL, updated])
+
+
+def only_lost_answers_to_updates(slack: AskingSlack, result: Result) -> bool:
+    """Whether all that failed is Slack's answer to an update, and not in
+    all three tries."""
+    failures = result.failures()
+    return (
+        len(failures) < 3
+        and failures == result.failures(to=slack.chat_update)
+        and all(
+            is_unanswered(failure.effect) or failure.effect == slack.update_unanswered
+            for failure in failures
+        )
+    )
+
+
+def raised_by_the_last_failure(slack: AskingSlack, result: Result) -> object:
+    effect = result.failures()[-1].effect
+    return GATEWAY_PAGE if effect == slack.update_unanswered else effect
+
+
 def patches(slack: AskingSlack, model: CallingModel, s3: FakeS3) -> list[Patch]:
     slack_calls = (
         slack.conversations_replies,
@@ -231,12 +266,12 @@ def patches(slack: AskingSlack, model: CallingModel, s3: FakeS3) -> list[Patch]:
         slack.chat_appendStream,
         slack.chat_stopStream,
         slack.chat_postMessage,
-        slack.chat_update,
         slack.reactions_add,
         slack.reactions_remove,
     )
     return [
         *(Patch(call, failures=ANY_SLACK_CALL) for call in slack_calls),
+        update_patch(slack),
         Patch(
             model.acompletion,
             failures=[QUIET, LIMITED, UNREACHABLE, BROKEN],
@@ -269,6 +304,9 @@ def setting(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> 
     # Every append reaches Slack on its own, so the reply can fail between
     # its parts.
     monkeypatch.setattr(bolt_listeners, "SLACK_STREAM_BUFFER_SIZE", 1)
+    # LiteLLM sleeps in tasks of its own, so `asyncio.sleep` cannot be patched
+    # for the calls to come in the same order.
+    monkeypatch.setattr(elicitation_logic, "_SHOW_AGAIN_PAUSES", (0.0, 0.0))
     config = {"servers": [{"name": "desk", "url": URL, "auth_type": "none"}]}
     monkeypatch.setattr(config_service, "mcp_config", normalize_mcp_config(config))
     monkeypatch.setattr(shared_tools_service, "_loaded", {})
@@ -578,7 +616,7 @@ def test_an_answer_is_recorded_and_gone_on_with_or_its_failure_comes_out(
         },
         patches=[
             Patch(slack.conversations_replies, failures=ANY_SLACK_CALL),
-            Patch(slack.chat_update, failures=ANY_SLACK_CALL),
+            update_patch(slack),
             Patch(s3.get_object, failures=S3_FAILURES),
             Patch(bolt_listeners.answer_in_thread, fake=go_on),
         ],
@@ -593,14 +631,62 @@ def test_an_answer_is_recorded_and_gone_on_with_or_its_failure_comes_out(
     # Whoever pressed the button is told when nothing comes of it.
     assert reply["asked"] is True
 
-    def the_failure_comes_out(result: Result):
-        assert result.raised is result.failures()[0].effect
+    def a_lost_answer_to_the_update_is_gone_on_from(result: Result):
+        if only_lost_answers_to_updates(slack, result):
+            assert result.raised is None
+            assert ts in slack.updated
+            assert len(went_on) == 1
 
-    def nothing_is_recorded_or_gone_on_with(result: Result):
-        assert not slack.updated
-        assert not went_on
+    def any_other_failure_comes_out(result: Result):
+        if not only_lost_answers_to_updates(slack, result):
+            assert result.raised is raised_by_the_last_failure(slack, result)
 
-    check(runs, the_failure_comes_out, nothing_is_recorded_or_gone_on_with)
+    def nothing_is_gone_on_with_after_it(result: Result):
+        if result.raised is not None:
+            assert not went_on
+
+    check(
+        runs,
+        a_lost_answer_to_the_update_is_gone_on_from,
+        any_other_failure_comes_out,
+        nothing_is_gone_on_with_after_it,
+    )
+
+
+def test_an_answer_is_shown_in_three_tries_or_its_failure_comes_out():
+    slack = AskingSlack()
+    shown = {"text": "desk asks:", "blocks": [{"type": "divider"}]}
+    runs = run(
+        bolt_listeners._show_answer,
+        args=[slack],
+        kwargs={"channel_id": CHANNEL, "message_ts": POST, **shown},
+        patches=[update_patch(slack), Patch(asyncio.sleep, fake=no_wait)],
+        reset=[slack],
+    )
+    update = {"channel": CHANNEL, "ts": POST, **shown}
+    next(runs)
+    assert slack.updated == {POST: update}
+
+    def every_try_sends_the_same(result: Result):
+        tries = result.calls(to=slack.chat_update)
+        assert [call.kwargs for call in tries] == [update] * len(tries)
+
+    def a_lost_answer_leaves_it_shown(result: Result):
+        if only_lost_answers_to_updates(slack, result):
+            assert result.raised is None
+            assert slack.updated == {POST: update}
+
+    def it_gives_up_on_a_refusal_or_the_third_lost_answer(result: Result):
+        if not only_lost_answers_to_updates(slack, result):
+            assert result.raised is raised_by_the_last_failure(slack, result)
+            assert len(result.calls(to=slack.chat_update)) <= 3
+
+    check(
+        runs,
+        every_try_sends_the_same,
+        a_lost_answer_leaves_it_shown,
+        it_gives_up_on_a_refusal_or_the_third_lost_answer,
+    )
 
 
 def test_a_pause_is_set_aside_and_the_rest_of_the_reply_is_given_as_it_comes():
@@ -658,10 +744,11 @@ def answers_that_fit(
     def the_file_is_deleted_once_at_most(result: Result):
         assert len(desk.deleted) <= 1
 
-    # The answer was not recorded: the question is left as it was, to be
-    # pressed again, and nothing was done.
-    def an_answer_that_was_not_recorded_deletes_nothing(result: Result):
-        if not recorded():
+    # Slack never said the answer was recorded: the question may be left as
+    # it was, to be pressed again, and nothing was done.
+    def an_answer_not_known_to_be_recorded_deletes_nothing(result: Result):
+        tries = result.calls(to=slack.chat_update)
+        if tries == result.failed_calls(to=slack.chat_update):
             assert desk.deleted == []
 
     def an_answer_that_was_not_recorded_leaves_a_failure_note_unless_posting_it_failed(
@@ -670,6 +757,15 @@ def answers_that_fit(
         if not recorded():
             notes = notes_in(slack)
             assert len(notes) == 1 or result.raised is not None, slack.text()
+
+    # Slack may have taken the buttons away without saying so.
+    def a_lost_answer_to_the_record_leaves_the_tool_run_and_the_reply_given(
+        result: Result,
+    ):
+        if only_lost_answers_to_updates(slack, result):
+            assert desk.deleted == [model.file]
+            assert REPLY in slack.text()
+            assert not notes_in(slack)
 
     def a_reply_that_goes_on_and_leaves_no_note_ends_whole(result: Result):
         if recorded() and ended_without_a_note(result):
@@ -682,8 +778,9 @@ def answers_that_fit(
     return (
         the_reply_goes_on_as_the_one_who_asked,
         the_file_is_deleted_once_at_most,
-        an_answer_that_was_not_recorded_deletes_nothing,
+        an_answer_not_known_to_be_recorded_deletes_nothing,
         an_answer_that_was_not_recorded_leaves_a_failure_note_unless_posting_it_failed,
+        a_lost_answer_to_the_record_leaves_the_tool_run_and_the_reply_given,
         a_reply_that_goes_on_and_leaves_no_note_ends_whole,
         a_reply_that_goes_on_and_fails_leaves_one_note_at_most,
     )
@@ -719,7 +816,11 @@ def answers_that_do_not_fit(
             notes = notes_in(slack)
             if notes:
                 assert notes == [REPLY_FAILURE_TEXT], slack.text()
-                assert ts not in slack.updated
+                # Its buttons are there either way, to be pressed again.
+                if slack.update_unanswered not in [
+                    failure.effect for failure in result.failures()
+                ]:
+                    assert ts not in slack.updated
 
     return (
         nothing_is_deleted,

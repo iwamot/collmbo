@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from itertools import permutations, product
 from typing import Literal
 
+import aiohttp
 import pytest
 from cobito import Form, build_form_blocks, parse_form
 from litellm.types.utils import ChatCompletionMessageToolCall, Function
@@ -27,8 +28,10 @@ from app.elicitation_logic import (
     _section,
     _url_block,
     answered_blocks,
+    awaits_answer,
     build_question_blocks,
     needs_time_zone,
+    pause_before_showing_again,
     paused_metadata,
     question_text,
     read_answers,
@@ -42,6 +45,7 @@ from app.elicitation_logic import (
     unanswerable_text,
 )
 from app.elicitation_logic import _button as build_button
+from tests.reply_failures_test import GATEWAY_PAGE, TEXT_PAGE, slack_error
 
 # --- the questions a server may ask -------------------------------------------------
 
@@ -564,6 +568,53 @@ def test_an_answered_message_records_the_answer_and_who_gave_it():
                 blocks, _questions(asks), responses, action=action, user_id="U1"
             ) == _message(parts), (asks, fillings, action)
             assert (blocks, responses) == given
+
+
+def test_a_message_awaits_an_answer_until_it_records_one():
+    actions: list[Literal["accept", "decline", "cancel"]] = [
+        "accept",
+        "decline",
+        "cancel",
+    ]
+    for asks in _asks():
+        blocks, questions = _message(_parts(asks)), _questions(asks)
+        assert awaits_answer(blocks)
+        # What is wrong with a form is shown for the person to press again.
+        problems = Problems({ask.key: ["Fix it."] for ask in asks if ask.schema})
+        assert awaits_answer(show_problems(blocks, questions, problems))
+        for action in actions:
+            responses = {ask.key: {"action": action} for ask in asks}
+            answered = answered_blocks(
+                blocks, questions, responses, action=action, user_id="U1"
+            )
+            assert not awaits_answer(answered), (asks, action)
+    # Buttons of something else are not the question's.
+    assert not awaits_answer([])
+    assert not awaits_answer([{"type": "actions", "elements": []}, {"type": "divider"}])
+
+
+def test_an_answer_is_shown_again_after_longer_pauses_unless_slack_refused_it():
+    lost = [
+        aiohttp.ServerDisconnectedError(),
+        aiohttp.ClientConnectionError("connection reset"),
+        TimeoutError(),
+        GATEWAY_PAGE,
+        TEXT_PAGE,
+        # Slack says that part of what was asked may have been done.
+        slack_error("internal_error"),
+        slack_error("fatal_error"),
+    ]
+    # The SDK has waited out a rate limit already.
+    refusals = ["message_not_found", "cant_update_message", "ratelimited"]
+    for error in lost:
+        pauses = [pause_before_showing_again(error, tries=n) for n in range(1, 6)]
+        first, second, *rest = pauses
+        assert first is not None and second is not None
+        # The person who pressed is waiting meanwhile.
+        assert 0 < first < second < 5
+        assert rest == [None] * 3, "three tries in all"
+    for reason, tries in product(refusals, range(1, 6)):
+        assert pause_before_showing_again(slack_error(reason), tries=tries) is None
 
 
 # --- the paused reply ---------------------------------------------------------------------

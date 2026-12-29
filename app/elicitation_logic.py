@@ -25,6 +25,7 @@ from cobito import (
     Form,
     build_form_blocks,
     describe_answer,
+    may_have_gone_through,
     parse_form,
     read_form,
     replace_form_blocks,
@@ -52,6 +53,10 @@ BUTTON_ACTIONS: dict[str, Action] = {
 _ACTIONS_BLOCK_ID = "elicitation.actions"
 _MAX_BLOCKS = 50
 _SECTION_TEXT_MAX = 3000
+
+# How long to wait, in seconds, before showing an answer again: each time a
+# little longer, for Slack to recover, while the person waits.
+_SHOW_AGAIN_PAUSES = (1.0, 2.0)
 
 
 @dataclass(frozen=True)
@@ -438,6 +443,46 @@ def answered_blocks(
         )
         for block in answered
     ]
+
+
+def awaits_answer(blocks: Sequence[dict]) -> bool:
+    """
+    Tell whether an asking message is still to be answered.
+
+    A press can arrive after the answer, from someone whose Slack still showed
+    the buttons, and the message keeps its paused reply all the same.
+
+    Args:
+        blocks (Sequence[dict]): The message's blocks, as they are now.
+
+    Returns:
+        bool: True while the message has its buttons.
+    """
+    return any(
+        block.get("type") == "actions" and block.get("block_id") == _ACTIONS_BLOCK_ID
+        for block in blocks
+    )
+
+
+def pause_before_showing_again(error: Exception, *, tries: int) -> float | None:
+    """
+    Say how long to wait before showing an answer in its message again.
+
+    An update that got no answer from Slack may have taken the buttons away,
+    and then nobody can press again. Sending the same update again changes
+    nothing where it had gone through. One that Slack refused would be
+    refused again.
+
+    Args:
+        error (Exception): What the last try raised.
+        tries (int): How many tries there were.
+
+    Returns:
+        float | None: The seconds to wait, or None to give up.
+    """
+    if tries > len(_SHOW_AGAIN_PAUSES) or not may_have_gone_through(error):
+        return None
+    return _SHOW_AGAIN_PAUSES[tries - 1]
 
 
 def _only_urls(questions: Sequence[Question]) -> bool:
