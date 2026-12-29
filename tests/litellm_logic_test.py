@@ -1,8 +1,15 @@
 from itertools import product
 
 import litellm
+from cobito import TextDelta, Thinking
 from litellm.exceptions import MidStreamFallbackError
-from litellm.types.utils import Delta, ModelResponse, StreamingChoices
+from litellm.types.utils import (
+    ChatCompletionDeltaToolCall,
+    Delta,
+    Function,
+    ModelResponse,
+    StreamingChoices,
+)
 
 from app.litellm_logic import (
     extract_delta_content,
@@ -10,6 +17,8 @@ from app.litellm_logic import (
     is_final_chunk,
     is_model_timeout,
     is_reasoning_chunk,
+    read_chunk,
+    read_turn,
 )
 
 CONTENTS = [None, "", "Hello", "17", "日本\n"]
@@ -59,6 +68,88 @@ def test_a_chunk_is_the_last_when_it_says_why_the_reply_ended():
     for content, reasoning, finish in product(CONTENTS, REASONINGS, FINISHES):
         chunk = _chunk(_delta(content, reasoning, False), finish)
         assert is_final_chunk(chunk) is (finish is not None), chunk
+
+
+def test_a_turn_shows_its_text_in_order_and_that_it_thinks_once():
+    said = list(product(["", "Hello", "日本\n"], REASONINGS))
+    chunks = [_chunk(_delta(content, why, False)) for content, why in said]
+    for size in range(1, 4):
+        for picked in product(range(len(said)), repeat=size):
+            thinking, text = False, ""
+            events: list[Thinking | TextDelta] = []
+            for i in picked:
+                reading = read_chunk(chunks[i], thinking=thinking)
+                thinking = reading.thinking
+                text += reading.text
+                events += reading.events
+            whole = "".join(said[i][0] for i in picked)
+            assert text == whole
+            shown = [event for event in events if isinstance(event, TextDelta)]
+            # Empty text would close the thinking task.
+            assert all(event.text for event in shown)
+            assert "".join(event.text for event in shown) == whole
+            thoughts = [i for i in picked if said[i][1] is not None]
+            started = [event for event in events if isinstance(event, Thinking)]
+            assert [event.thinking_id for event in started] == [
+                chunks[i].id for i in thoughts[:1]
+            ]
+            if thoughts:
+                # It shows before the text of the chunk it came with.
+                before = "".join(
+                    said[i][0] for i in picked[: picked.index(thoughts[0])]
+                )
+                ahead = events[: events.index(started[0])]
+                assert "".join(e.text for e in ahead if isinstance(e, TextDelta)) == (
+                    before
+                )
+
+
+def test_a_turn_is_read_until_a_chunk_with_text_ends_it():
+    for content, reasoning, finish, thinking in product(
+        CONTENTS, REASONINGS, FINISHES, [False, True]
+    ):
+        chunk = _chunk(_delta(content, reasoning, False), finish)
+        # The usage can follow an end that carries no text.
+        ends = finish is not None and content is not None
+        assert read_chunk(chunk, thinking=thinking).last is ends, chunk
+    for chunk, thinking in product(EMPTY, [False, True]):
+        reading = read_chunk(chunk, thinking=thinking)
+        assert reading.events == ()
+        assert (reading.text, reading.thinking, reading.last) == ("", thinking, False)
+
+
+def _call_chunk(index: int, name: str) -> ModelResponse:
+    call = ChatCompletionDeltaToolCall(
+        id=f"c{index}",
+        function=Function(name=name, arguments="{}"),
+        type="function",
+        index=index,
+    )
+    return _chunk(Delta(role="assistant", content=None, tool_calls=[call]))
+
+
+def test_a_turn_ends_the_reply_unless_it_calls_tools():
+    for text, count in product(["", "Hello"], range(4)):
+        names = [f"tool{i}" for i in range(count)]
+        chunks = [
+            _chunk(Delta(role="assistant", content=text)),
+            *(_call_chunk(i, name) for i, name in enumerate(names)),
+            _chunk(Delta(), "tool_calls" if names else "stop"),
+        ]
+        turn = read_turn(text, chunks)
+        assert turn.message["role"] == "assistant"
+        assert turn.message["content"] == text
+        assert turn.skipped == []
+        if not names:
+            assert turn.tool_calls is None
+            assert "tool_calls" not in turn.message
+            continue
+        assert turn.tool_calls is not None
+        assert [call.function.name for call in turn.tool_calls] == names
+        # The conversation keeps the calls their answers will name.
+        assert [
+            (c["id"], c["function"]["name"]) for c in turn.message["tool_calls"]
+        ] == [(call.id, call.function.name) for call in turn.tool_calls]
 
 
 def test_only_the_model_not_answering_in_time_is_a_model_timeout():

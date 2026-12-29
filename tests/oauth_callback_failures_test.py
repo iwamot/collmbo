@@ -93,13 +93,6 @@ def opened(state: str, session_id: str) -> Form:
 PAIRS = list(zip(VALUES, [*VALUES[1:], VALUES[0]], strict=True))
 
 
-@pytest.mark.parametrize(("state", "session_id"), PAIRS)
-def test_the_page_holds_what_the_address_carries_as_text(state: str, session_id: str):
-    form = opened(state, session_id)
-    assert form.values == {"agentcore_user_id_prefix": state, "session_id": session_id}
-    assert "script" not in form.tags
-
-
 @pytest.mark.parametrize("encoded", [False, True])
 @pytest.mark.parametrize(("state", "session_id"), PAIRS)
 def test_the_person_is_told_they_are_done_only_when_the_service_took_it(

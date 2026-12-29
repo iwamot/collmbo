@@ -37,6 +37,7 @@ from app.elicitation_logic import (
     read_questions,
     replies_until,
     resumed_inputs,
+    resumed_tool_calls,
     show_problems,
     unanswerable_text,
 )
@@ -560,6 +561,28 @@ def test_an_answered_message_records_the_answer_and_who_gave_it():
 
 
 # --- the paused reply ---------------------------------------------------------------------
+
+
+def test_a_paused_reply_goes_on_with_its_calls_in_order():
+    assert resumed_tool_calls(None) == []
+    calls = [
+        ChatCompletionMessageToolCall(
+            id=f"c{i}", function=Function(name=name, arguments=arguments)
+        )
+        for i, (name, arguments) in enumerate(
+            [("n_0_delete", '{"file": "a"}'), ("weather", "{}"), ("gone", "{")]
+        )
+    ]
+    for size in range(1, 4):
+        for picked in permutations(calls, size):
+            kept = tuple(call.model_dump() for call in picked)
+            resumed = Resumed(
+                # What a message's metadata gives back is JSON.
+                tool_calls=tuple(json.loads(json.dumps(kept))),
+                input_responses={},
+                request_state=None,
+            )
+            assert resumed_tool_calls(resumed) == list(picked)
 
 
 def test_the_server_is_given_the_answers_and_the_state_it_left():

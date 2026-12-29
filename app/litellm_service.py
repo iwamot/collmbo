@@ -10,14 +10,13 @@ from importlib import import_module
 from typing import cast
 
 import litellm
-from cobito import ReplyEvent, TextDelta, Thinking
+from cobito import ReplyEvent
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.types.utils import (
-    ChatCompletionMessageToolCall,
     ModelResponse,
 )
 
-from app.elicitation_logic import Paused, Resumed
+from app.elicitation_logic import Paused, Resumed, resumed_tool_calls
 from app.env import (
     LLM_CALLBACK_MODULE_NAME,
     LLM_DROP_PARAMS,
@@ -27,19 +26,15 @@ from app.env import (
     LLM_TIMEOUT_SECONDS,
 )
 from app.litellm_logic import (
-    extract_delta_content,
-    extract_message_from_chunks,
-    is_final_chunk,
-    is_reasoning_chunk,
+    read_chunk,
+    read_turn,
 )
-from app.message_logic import build_assistant_message
 from app.tools_logic import (
     AbandonReply,
     ContinueReply,
     RejectedToolCallsError,
     collect_tool_names,
     decide_after_tool_calls,
-    split_tool_calls,
 )
 from app.tools_service import (
     PauseReply,
@@ -181,11 +176,7 @@ async def stream_reply_events(
     """
     start = len(messages) if turn_start is None else turn_start
     rejected_tool_rounds = 0
-    tool_calls = (
-        []
-        if resumed is None
-        else [ChatCompletionMessageToolCall(**call) for call in resumed.tool_calls]
-    )
+    tool_calls = resumed_tool_calls(resumed)
     while True:
         tools = get_all_tools(channel=channel, user_id=user_id)
         if not tool_calls:
@@ -195,41 +186,29 @@ async def stream_reply_events(
                 user=user_id,
                 tools=tools,
             )
-            assistant_message = build_assistant_message()
-            response_chunks: list = []
+            chunks: list[ModelResponse] = []
+            text = ""
             thinking = False
             # The stream is left at its final chunk, and the reply may be read
             # no further, so it is closed here rather than whenever it is
             # collected.
             async with stream:
                 async for chunk in stream:
-                    response_chunks.append(chunk)
-                    chunk_response = cast("ModelResponse", chunk)
-                    if not thinking and is_reasoning_chunk(chunk_response):
-                        # Only that the model thinks shows, never what.
-                        thinking = True
-                        yield Thinking(thinking_id=chunk.id)
-                    delta_content = extract_delta_content(chunk_response)
-                    if delta_content is None:
-                        continue
-                    if delta_content:
-                        # A reasoning chunk carries empty text, which would
-                        # close the thinking task as text would.
-                        assistant_message["content"] += delta_content
-                        yield TextDelta(text=delta_content)
-                    if is_final_chunk(chunk_response):
+                    chunks.append(cast("ModelResponse", chunk))
+                    reading = read_chunk(chunks[-1], thinking=thinking)
+                    thinking = reading.thinking
+                    text += reading.text
+                    for event in reading.events:
+                        yield event
+                    if reading.last:
                         break
-            messages.append(assistant_message)
-
-            response_message = extract_message_from_chunks(response_chunks)
-            if response_message is None or response_message.tool_calls is None:
-                return
-            assistant_message["tool_calls"] = response_message.model_dump()[
-                "tool_calls"
-            ]
-            tool_calls, skipped = split_tool_calls(response_message)
-            for skipped_call in skipped:
+            turn = read_turn(text, chunks)
+            messages.append(turn.message)
+            for skipped_call in turn.skipped:
                 logger.warning("Skipped non-function tool call: %s", skipped_call)
+            if turn.tool_calls is None:
+                return
+            tool_calls = turn.tool_calls
 
         rejections: list[str] = []
         async with aclosing(

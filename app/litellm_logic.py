@@ -2,9 +2,21 @@
 This module contains logic related to LiteLLM.
 """
 
+from dataclasses import dataclass, field
+
 import litellm
+from cobito import TextDelta, Thinking
 from litellm.exceptions import MidStreamFallbackError, Timeout
-from litellm.types.utils import Choices, Message, ModelResponse
+from litellm.types.utils import (
+    ChatCompletionMessageCustomToolCall,
+    ChatCompletionMessageToolCall,
+    Choices,
+    Message,
+    ModelResponse,
+)
+
+from app.message_logic import build_assistant_message
+from app.tools_logic import split_tool_calls
 
 
 def extract_delta_content(chunk: ModelResponse) -> str | None:
@@ -53,6 +65,82 @@ def is_final_chunk(chunk: ModelResponse) -> bool:
         bool: True if the chunk is the final chunk, False otherwise.
     """
     return chunk.choices[0].get("finish_reason") is not None
+
+
+@dataclass(frozen=True)
+class ChunkReading:
+    """What one chunk of a streamed turn gives."""
+
+    # What the reader is shown, in order.
+    events: tuple[Thinking | TextDelta, ...]
+    # The text to add to the turn's.
+    text: str
+    # Whether the turn is known to be thinking, from this chunk or before.
+    thinking: bool
+    # Whether nothing after the chunk needs reading.
+    last: bool
+
+
+def read_chunk(chunk: ModelResponse, *, thinking: bool) -> ChunkReading:
+    """
+    Read a chunk of a streamed turn.
+
+    Only that the model thinks shows, never what, and once in a turn.
+
+    Args:
+        chunk (ModelResponse): The chunk of model response.
+        thinking (bool): Whether an earlier chunk of the turn was thinking.
+
+    Returns:
+        ChunkReading: What to show, the text to keep, and whether to read on.
+    """
+    events: list[Thinking | TextDelta] = []
+    if not thinking and is_reasoning_chunk(chunk):
+        thinking = True
+        events.append(Thinking(thinking_id=chunk.id))
+    text = extract_delta_content(chunk)
+    # A reasoning chunk carries empty text, which would close the thinking
+    # task as text would.
+    if text:
+        events.append(TextDelta(text=text))
+    return ChunkReading(
+        events=tuple(events),
+        text=text or "",
+        thinking=thinking,
+        last=text is not None and is_final_chunk(chunk),
+    )
+
+
+@dataclass(frozen=True)
+class Turn:
+    """A turn the model finished."""
+
+    # The assistant message, as the conversation keeps it.
+    message: dict
+    # The calls to run before the next turn; None when the reply ends here.
+    tool_calls: list[ChatCompletionMessageToolCall] | None = None
+    # The calls that are not to functions, which nothing can run.
+    skipped: list[ChatCompletionMessageCustomToolCall] = field(default_factory=list)
+
+
+def read_turn(text: str, chunks: list) -> Turn:
+    """
+    Read a finished turn as its message and the tool calls it asks for.
+
+    Args:
+        text (str): The text the turn streamed.
+        chunks (list): Every chunk of the turn.
+
+    Returns:
+        Turn: The turn.
+    """
+    message = build_assistant_message(text)
+    response_message = extract_message_from_chunks(chunks)
+    if response_message is None or response_message.tool_calls is None:
+        return Turn(message=message)
+    message["tool_calls"] = response_message.model_dump()["tool_calls"]
+    tool_calls, skipped = split_tool_calls(response_message)
+    return Turn(message=message, tool_calls=tool_calls, skipped=skipped)
 
 
 def is_model_timeout(error: BaseException) -> bool:
