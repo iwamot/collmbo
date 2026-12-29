@@ -90,18 +90,13 @@ async def call_litellm_completion(
         # cut off by this.
         "timeout": LLM_TIMEOUT_SECONDS,
         "aws_region_name": os.environ.get("AWS_REGION_NAME"),
+        "additional_drop_params": list(LLM_DROP_PARAMS),
     }
 
     if tools is not None:
         kwargs["tools"] = tools
 
-    additional_kwargs: dict[str, list[str]] = {}
-    if LLM_DROP_PARAMS is not None:
-        additional_kwargs["additional_drop_params"] = [
-            param.strip() for param in LLM_DROP_PARAMS.split(",")
-        ]
-
-    return await litellm.acompletion(**kwargs, **additional_kwargs)
+    return await litellm.acompletion(**kwargs)
 
 
 async def start_litellm_stream(

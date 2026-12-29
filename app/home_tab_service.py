@@ -31,13 +31,10 @@ async def get_user_timezone(client: AsyncWebClient, user_id: str) -> str:
     """
     try:
         user_info = await client.users_info(user=user_id)
-        if user_info.get("ok"):
-            user_data = user_info.get("user")
-            if user_data and hasattr(user_data, "get"):
-                return user_data.get("tz", "UTC")
+        return user_info["user"].get("tz", "UTC")
     except Exception:
         logger.debug("Failed to get user timezone", exc_info=True)
-    return "UTC"
+        return "UTC"
 
 
 async def update_home_tab(
