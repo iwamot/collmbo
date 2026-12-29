@@ -1,3 +1,4 @@
+import json
 from itertools import product
 
 import litellm
@@ -123,10 +124,10 @@ def test_a_turn_is_read_until_a_chunk_with_text_ends_it():
         assert (reading.text, reading.thinking, reading.last) == ("", thinking, False)
 
 
-def _call_chunk(index: int, name: str) -> ModelResponse:
+def _call_chunk(index: int, name: str, arguments: str = "{}") -> ModelResponse:
     call = ChatCompletionDeltaToolCall(
         id=f"c{index}",
-        function=Function(name=name, arguments="{}"),
+        function=Function(name=name, arguments=arguments),
         type="function",
         index=index,
     )
@@ -158,6 +159,21 @@ def test_a_turn_ends_the_reply_unless_it_calls_tools():
         assert [
             (c["id"], c["function"]["name"]) for c in turn.message["tool_calls"]
         ] == [(call.id, call.function.name) for call in turn.tool_calls]
+
+
+def test_a_call_is_run_as_the_model_wrote_it_and_kept_as_a_json_object():
+    # The second is cut short, as by the token limit.
+    written = ['{"city": "東京"}', '{"city": "東', "[1]"]
+    for size in range(1, 4):
+        for picked in product(written, repeat=size):
+            chunks = [
+                *(_call_chunk(i, "tool", raw) for i, raw in enumerate(picked)),
+                _chunk(Delta(), "tool_calls"),
+            ]
+            turn = read_turn("", chunks)
+            assert [call.function.arguments for call in turn.tool_calls] == [*picked]
+            for raw, kept in zip(picked, turn.message["tool_calls"], strict=True):
+                assert isinstance(json.loads(kept["function"]["arguments"]), dict), raw
 
 
 def test_a_turn_that_calls_tools_keeps_its_thinking_and_one_kept_for_later_does_not():
