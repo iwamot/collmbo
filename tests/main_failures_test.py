@@ -4,10 +4,10 @@ Slack, its socket and the queue are fakes. Each run fails one of the calls,
 in every way it can fail, and once more each call that failure brought about.
 
 Starting to read the queue gives the reading or fails, and then nothing is
-read. A start that cannot connect raises, so that the container is started
-again, and waits for no signal. Once Collmbo was asked to stop, it ends
-without raising whatever fails: nobody is waited for to sign in, and a
-half-streamed reply is closed, unless Slack refused to.
+read. A start that cannot tell whose the token is, or cannot connect, raises,
+so that the container is started again, and waits for no signal. Once Collmbo
+was asked to stop, it ends without raising whatever fails: nobody is waited
+for to sign in, and a half-streamed reply is closed, unless Slack refused to.
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from botocore.exceptions import NoCredentialsError
 from cobito import SHUTDOWN_TEXT, RotatingChatStream
 from footfault import Failure, Patch, Result, check, run
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
+from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
 import main
@@ -43,6 +44,7 @@ from tests.reply_failures_test import (
 
 QUEUE_URL = "https://sqs.us-east-1.amazonaws.com/123456789012/requests.fifo"
 HALF = "It is half"
+IDENTITY = response({"ok": True, "team_id": TEAM, "user_id": BOT})
 SOCKET_FAILURES = [
     Failure(aiohttp.ClientConnectionError("connection reset")),
     Failure(TimeoutError()),
@@ -69,6 +71,10 @@ async def nothing(*_: object) -> None:
     pass
 
 
+async def auth_test(_: AsyncWebClient) -> AsyncSlackResponse:
+    return IDENTITY
+
+
 @pytest.mark.usefixtures("configured")
 def test_a_failed_start_raises_and_a_stop_ends_what_is_in_flight():
     slack = FakeSlack()
@@ -92,6 +98,7 @@ def test_a_failed_start_raises_and_a_stop_ends_what_is_in_flight():
     runs = run(
         main.main,
         patches=[
+            Patch(AsyncWebClient.auth_test, fake=auth_test, failures=ANY_SLACK_CALL),
             Patch(connect, fake=nothing, failures=SOCKET_FAILURES),
             Patch(main.wait_for_shutdown_signal, fake=work_then_stop),
             Patch(
@@ -109,12 +116,17 @@ def test_a_failed_start_raises_and_a_stop_ends_what_is_in_flight():
     )
 
     def started(result: Result) -> bool:
-        return not result.failed_calls(to=connect)
+        starting = (AsyncWebClient.auth_test, connect)
+        return not any(result.failed_calls(to=call) for call in starting)
 
     def a_failed_start_raises_and_waits_for_no_signal(result: Result):
         if not started(result):
             assert result.raised is result.failures()[0].effect
             assert not result.calls(to=main.wait_for_shutdown_signal)
+
+    def nothing_connects_without_knowing_whose_token_it_is(result: Result):
+        if result.failed_calls(to=AsyncWebClient.auth_test):
+            assert not result.calls(to=connect)
 
     def a_stop_raises_nothing(result: Result):
         if started(result):
@@ -137,6 +149,7 @@ def test_a_failed_start_raises_and_a_stop_ends_what_is_in_flight():
     check(
         runs,
         a_failed_start_raises_and_waits_for_no_signal,
+        nothing_connects_without_knowing_whose_token_it_is,
         a_stop_raises_nothing,
         a_stop_ends_every_waiting_for_a_person,
         a_stop_closes_the_reply_with_a_note_unless_slack_refused,
@@ -150,22 +163,17 @@ def test_the_queue_is_read_or_starting_to_fails_and_nothing_is():
         def receive_message(self, **_: str | int) -> dict:
             return {}
 
-    class Slack(FakeSlack):
-        async def auth_test(self, **_: object) -> AsyncSlackResponse:
-            return response({"ok": True, "team_id": TEAM, "user_id": BOT})
-
-    slack = Slack()
+    slack = FakeSlack()
     queue = Queue()
     runs = run(
         main.start_polling,
-        args=[slack, BOT_AUTH, QUEUE_URL],
+        args=[slack, BOT_AUTH, IDENTITY, QUEUE_URL],
         patches=[
             Patch(
                 boto3.client,
                 fake=lambda *_, **__: queue,
                 failures=[Failure(NoCredentialsError)],
             ),
-            Patch(slack.auth_test, failures=ANY_SLACK_CALL),
             Patch(main.poll_queue, fake=nothing),
         ],
     )
@@ -182,7 +190,8 @@ def test_the_queue_is_read_or_starting_to_fails_and_nothing_is():
 
 
 def test_without_a_queue_nothing_is_read():
-    assert asyncio.run(main.start_polling(FakeSlack(), BOT_AUTH, None)) is None
+    slack = FakeSlack()
+    assert asyncio.run(main.start_polling(slack, BOT_AUTH, IDENTITY, None)) is None
 
 
 def test_an_event_is_acknowledged_or_the_failure_comes_out():
