@@ -107,11 +107,11 @@ def server_that(mode: str) -> MCPServer:
     return server
 
 
-# How a request fails: it cannot connect, the answer does not come in time,
-# the connection is cut while it comes, or the server has a bad moment.
+# How a request fails: it cannot connect, the answer does not come in time
+# (httpx2 gives that no message), the connection is cut while it comes, or the server has a bad moment.
 ANY_REQUEST = [
     Failure(httpx2.ConnectError("connection refused")),
-    Failure(httpx2.ReadTimeout("timed out")),
+    Failure(httpx2.ReadTimeout("")),
     Failure(httpx2.RemoteProtocolError("peer closed connection")),
     Failure(httpx2.Response(503), label="503"),
 ]
@@ -258,7 +258,7 @@ LISTING = Patch(
     Client.list_tools,
     fake=give_page,
     failures=[
-        Failure(httpx2.ReadTimeout("timed out")),
+        Failure(httpx2.ReadTimeout("")),
         Failure(httpx2.ConnectError("connection refused")),
     ],
 )
@@ -345,7 +345,7 @@ def test_a_call_refused_for_its_headers_is_sent_once_more_with_the_tools_listed_
                 failures=[
                     MISMATCH,
                     Failure(MCPError(code=INVALID_REQUEST, message="no")),
-                    Failure(httpx2.ReadTimeout("timed out")),
+                    Failure(httpx2.ReadTimeout("")),
                 ],
             ),
             LISTING,
@@ -455,7 +455,9 @@ def test_a_call_gives_one_result_unless_its_session_cannot_be_opened(
         if failed_once_open(result):
             assert result.raised is None
             assert result.return_value.is_error
-            assert "Tool execution failed" in text(result), text(result)
+            before, _, why = text(result).partition("Tool execution failed: ")
+            assert not before, text(result)
+            assert why, "the model is told what failed"
 
     def a_tool_that_failed_gives_the_failure(result: Result):
         if TOOL_FAILURE in result.failures():
