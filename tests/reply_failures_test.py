@@ -86,7 +86,7 @@ IMAGE_FILE = {
 }
 
 
-def response(data: dict[str, object]) -> AsyncSlackResponse:
+def response(data: dict[str, object], status_code: int = 200) -> AsyncSlackResponse:
     return AsyncSlackResponse(
         client=None,
         http_verb="POST",
@@ -94,7 +94,7 @@ def response(data: dict[str, object]) -> AsyncSlackResponse:
         req_args={},
         data=data,
         headers={},
-        status_code=200,
+        status_code=status_code,
     )
 
 
@@ -145,9 +145,7 @@ class FakeSlack(AsyncWebClient):
         return response({"ok": True, "ts": ts})
 
     async def chat_stopStream(self, **kwargs: object) -> AsyncSlackResponse:
-        ts = self._open(kwargs.get("ts"))
-        self.messages[ts] += markdown(kwargs.get("chunks"))
-        self.open.discard(ts)
+        ts = self._stop(kwargs.get("ts"), kwargs.get("chunks"))
         return response({"ok": True, "ts": ts})
 
     async def chat_postMessage(self, **kwargs: object) -> AsyncSlackResponse:
@@ -170,6 +168,17 @@ class FakeSlack(AsyncWebClient):
         """Slack has closed the message itself, and says so to the call."""
         self.open.discard(str(kwargs["ts"]))
         raise slack_error("message_not_in_streaming_state")
+
+    def stop_unanswered(self, **kwargs: object) -> None:
+        """The message closes, and a gateway answers before Slack says so."""
+        self._stop(kwargs.get("ts"), kwargs.get("chunks"))
+        raise GATEWAY_PAGE
+
+    def _stop(self, ts: object, chunks: object) -> str:
+        ts = self._open(ts)
+        self.messages[ts] += markdown(chunks)
+        self.open.discard(ts)
+        return ts
 
     def _open(self, ts: object) -> str:
         if not isinstance(ts, str) or ts not in self.open:
@@ -249,15 +258,27 @@ class Model:
         return len(self.streams) - len(self.closed)
 
 
-# How any Slack call fails: Slack answers with an error, the connection
-# drops again after the SDK's one retry, or the call times out.
-ANY_SLACK_CALL = [
-    Failure(slack_error("internal_error")),
+# What the SDK raises when a gateway's page comes in place of Slack's answer:
+# it keeps nothing of an HTML one. A plain-text one that comes with status 200
+# it takes for a JSON object.
+GATEWAY_PAGE = SlackApiError("The request to the Slack API failed.", response({}, 504))
+TEXT_PAGE = AttributeError("'str' object has no attribute 'get'")
+# How any Slack call fails: Slack refuses it, or no answer of Slack comes, as
+# the connection drops again after the SDK's one retry, the call times out, or
+# something in between answers.
+NO_SLACK_ANSWER = [
     Failure(aiohttp.ServerDisconnectedError()),
     Failure(TimeoutError()),
+    Failure(GATEWAY_PAGE),
+    Failure(TEXT_PAGE),
 ]
+ANY_SLACK_CALL = [Failure(slack_error("ratelimited")), *NO_SLACK_ANSWER]
 # A message that is full refuses what would make it longer.
 FULL = Failure(slack_error("msg_too_long"))
+
+
+def is_unanswered(effect: object) -> bool:
+    return any(effect is failure.effect for failure in NO_SLACK_ANSWER)
 
 
 def notes_left(slack: FakeSlack, result: Result) -> tuple[int, ...]:
@@ -265,10 +286,15 @@ def notes_left(slack: FakeSlack, result: Result) -> tuple[int, ...]:
     match [failure.effect for failure in result.failures(to=slack.chat_stopStream)]:
         # Slack closing the message itself right after a close got no answer looks
         # the same as that close having gone through with the note.
-        case [*_, aiohttp.ClientError() | TimeoutError(), last] if (
-            last == slack.close_itself
-        ):
+        case [*_, lost, last] if is_unanswered(lost) and last == slack.close_itself:
             return (0, 1)
+        # One close went through with the note and no answer, and the other
+        # failed too, so nothing tells that the note is there, and it is posted
+        # as well.
+        case [*_, slack.stop_unanswered, _]:
+            return (1, 2)
+        case [*_, lost, slack.stop_unanswered] if is_unanswered(lost):
+            return (1, 2)
         # A note that moved on from a full message is in the new one from the start,
         # and is posted as well when Slack will not close that.
         case [*_, full, _] if full is FULL.effect:
@@ -400,13 +426,17 @@ async def no_wait(delay: float) -> None:
 
 def patches(slack: FakeSlack, model: Model, s3: FakeS3) -> list[Patch]:
     closed = Failure(slack.close_itself, label="the message closed by Slack")
+    stopped = Failure(slack.stop_unanswered, label="the message closed with no answer")
     unanswered = Failure(model.answer_nothing, label="a stream with no event")
     return [
         Patch(slack.conversations_replies, failures=ANY_SLACK_CALL),
         Patch(slack.users_info, failures=ANY_SLACK_CALL),
         Patch(slack.chat_startStream, failures=ANY_SLACK_CALL),
         Patch(slack.chat_appendStream, failures=[*ANY_SLACK_CALL, FULL, closed]),
-        Patch(slack.chat_stopStream, failures=[*ANY_SLACK_CALL, FULL, closed]),
+        Patch(
+            slack.chat_stopStream,
+            failures=[*ANY_SLACK_CALL, FULL, closed, stopped],
+        ),
         Patch(slack.chat_postMessage, failures=ANY_SLACK_CALL),
         Patch(slack.reactions_add, failures=ANY_SLACK_CALL),
         Patch(slack.reactions_remove, failures=ANY_SLACK_CALL),
