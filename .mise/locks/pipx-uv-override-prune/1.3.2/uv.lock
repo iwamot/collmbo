@@ -11,7 +11,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "uv-override-prune", specifier = "==1.3.1" }]
+requires-dist = [{ name = "uv-override-prune", specifier = "==1.3.2" }]
 
 [[package]]
 name = "packaging"
@@ -33,13 +33,13 @@ wheels = [
 
 [[package]]
 name = "uv-override-prune"
-version = "1.3.1"
+version = "1.3.2"
 source = { registry = "https://pypi.org/simple/" }
 dependencies = [
     { name = "packaging" },
     { name = "tomlkit" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/fd/aa/0340f1924135a7396475b3367594155f2e5bdfcb5600b9ad98c9518e9e4d/uv_override_prune-1.3.1.tar.gz", hash = "sha256:b4ce89eefd179b5abf19b9cfdce8a93b4d71e89f82904ae7829618e2f2034463", size = 76001, upload-time = "2026-12-29T11:19:05.463Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/1d/9d/a505c4c4609583cd49e0db325af93248b370dcb99153e69b1aa35ac9f34e/uv_override_prune-1.3.2.tar.gz", hash = "sha256:c62bc64a185f21fe1eaf29d9509e8722ea26c294edb7f9fc25a4df29e10d3892", size = 79277, upload-time = "2026-12-29T14:18:08.154Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e7/2f/f2c2ac7e75621236c9c46dde20786b7b35e8f8a07ae1d0e6921b231fac3c/uv_override_prune-1.3.1-py3-none-any.whl", hash = "sha256:dcc92cfdaaee61018b73db70beda0b6c000edb225c57a371f4181131b6131a20", size = 25999, upload-time = "2026-12-29T11:19:04.396Z" },
+    { url = "https://files.pythonhosted.org/packages/e7/66/7b0b734cfa6c4ec2ab101d620178cb5e0ed86ce91bce1364d5f3995298c4/uv_override_prune-1.3.2-py3-none-any.whl", hash = "sha256:2fac3329f12da7927b70391f79e72247d3aef9bcf1024540c60431a1b1d7ee1a", size = 26866, upload-time = "2026-12-29T14:18:07.137Z" },
 ]
