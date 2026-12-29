@@ -85,6 +85,8 @@ def test_a_post_the_bot_cannot_tell_is_for_it_leaves_nothing(
     async def answer(**kwargs: object) -> None:
         waiting = kwargs["waiting_ts"]
         assert isinstance(waiting, str)
+        # The post mentions nobody, so the model may leave it at that.
+        assert kwargs["asked"] is False
         answered.append(waiting)
 
     # The next post is answered here too, once the run is over.

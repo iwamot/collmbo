@@ -36,7 +36,11 @@ from cobito import (
 from slack_bolt.context.async_context import AsyncBoltContext
 from slack_sdk.web.async_client import AsyncWebClient
 
-from app.bolt_logic import extract_bot_scopes_from_context, extract_user_id_from_context
+from app.bolt_logic import (
+    extract_bot_scopes_from_context,
+    extract_user_id_from_context,
+    is_asked_directly,
+)
 from app.elicitation_logic import (
     BUTTON_ACTIONS,
     Paused,
@@ -182,6 +186,7 @@ async def respond_to_new_post(
         reply_thread_ts=reply_thread_ts,
         waiting_ts=payload["ts"],
         read_replies=read_replies,
+        asked=is_asked_directly(payload, bot_user_id=context.bot_user_id),
     )
 
 
@@ -240,6 +245,7 @@ async def answer_queued_request(
         reply_thread_ts=thread_ts,
         waiting_ts=thread_ts,
         read_replies=read_replies,
+        asked=True,
         request=request,
     )
 
@@ -257,6 +263,7 @@ async def answer_in_thread(
     reply_thread_ts: str,
     waiting_ts: str,
     read_replies: Callable[[], Awaitable[list[dict]]],
+    asked: bool,
     request: QueuedRequest | None = None,
     turn: list[dict] | None = None,
     resumed: Resumed | None = None,
@@ -283,6 +290,8 @@ async def answer_in_thread(
         waiting_ts (str): The post to mark while the reply is worked on.
         read_replies (Callable[[], Awaitable[list[dict]]]): Reads the
             conversation, as Slack replies in chronological order.
+        asked (bool): Whether someone asked the bot itself, and so is told
+            when the model writes nothing.
         request (QueuedRequest | None): The request from outside Slack the
             reply answers, if any, kept with a paused reply to read the
             conversation the same way again.
@@ -377,6 +386,7 @@ async def answer_in_thread(
                     user_id=user_id,
                     messages=messages,
                     pause=pause,
+                    asked=asked,
                     resumed=resumed,
                     turn_start=turn_start,
                 )
@@ -576,6 +586,8 @@ async def _answer_elicitation(
         reply_thread_ts=run["thread_ts"],
         waiting_ts=message_ts,
         read_replies=read_replies,
+        # Whoever pressed the button waits for what comes of it.
+        asked=True,
         request=request,
         turn=run["turn"],
         resumed=Resumed(

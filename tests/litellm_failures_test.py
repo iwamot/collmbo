@@ -89,6 +89,7 @@ def test_a_reply_that_fails_leaves_no_part_of_a_turn_and_no_open_stream(
             "user_id": PERSON,
             "messages": messages,
             "pause": no_pause,
+            "asked": True,
         },
         patches=[
             Patch(

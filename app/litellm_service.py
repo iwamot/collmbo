@@ -10,7 +10,7 @@ from importlib import import_module
 from typing import cast
 
 import litellm
-from cobito import ReplyEvent
+from cobito import FileOutput, ReplyEvent, TextDelta
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.types.utils import (
     ModelResponse,
@@ -27,9 +27,12 @@ from app.env import (
     LLM_TIMEOUT_SECONDS,
 )
 from app.litellm_logic import (
+    EMPTY_REPLY_TEXT,
     UnansweredError,
     is_unanswered,
+    needs_empty_reply_note,
     read_chunk,
+    read_finish_reason,
     read_turn,
 )
 from app.tools_logic import (
@@ -142,6 +145,7 @@ async def stream_reply_events(
     user_id: str | None,
     messages: list[dict],
     pause: PauseReply,
+    asked: bool,
     resumed: Resumed | None = None,
     turn_start: int | None = None,
 ) -> AsyncGenerator[ReplyEvent | Paused]:
@@ -152,7 +156,9 @@ async def stream_reply_events(
     them, yielding each as it starts and ends, and starts the next turn; a
     turn without them ends the reply. The turns' assistant and tool messages
     are appended to `messages`. A tool call that stops for the user's input
-    pauses the reply, which ends on `Paused`. A caller that stops reading
+    pauses the reply, which ends on `Paused`. A reply that ends with nothing
+    written may end on a note saying so (see `needs_empty_reply_note`), which
+    is not kept in `messages`. A caller that stops reading
     before the end closes it, and it closes the model's stream it was reading.
 
     Args:
@@ -161,6 +167,8 @@ async def stream_reply_events(
             conversation; None for a request from outside Slack.
         messages (list[dict]): The conversation so far.
         pause (PauseReply): Keeps a paused reply.
+        asked (bool): Whether someone asked the bot itself, and so waits for
+            an answer.
         resumed (Resumed | None): The answer a paused reply goes on with:
             its tool calls run first, the paused one with the answer.
         turn_start (int | None): Where the reply's own messages start in
@@ -175,6 +183,7 @@ async def stream_reply_events(
     """
     start = len(messages) if turn_start is None else turn_start
     rejected_tool_rounds = 0
+    sent_file = False
     tool_calls = resumed_tool_calls(resumed)
     # The same for the whole reply, though the servers' tools may be loaded
     # again meanwhile: Claude refuses its thinking back with other tools.
@@ -198,7 +207,7 @@ async def stream_reply_events(
             async with stream:
                 async for chunk in stream:
                     chunks.append(cast("ModelResponse", chunk))
-                    reading = read_chunk(chunks[-1], thinking=thinking)
+                    reading = read_chunk(chunks[-1], thinking=thinking, said=text)
                     thinking = reading.thinking
                     text += reading.text
                     for event in reading.events:
@@ -217,6 +226,18 @@ async def stream_reply_events(
             for skipped_call in turn.skipped:
                 logger.warning("Skipped non-function tool call: %s", skipped_call)
             if not turn.tool_calls:
+                finish_reason = read_finish_reason(chunks)
+                if needs_empty_reply_note(
+                    messages[start:],
+                    sent_file=sent_file,
+                    finish_reason=finish_reason,
+                    asked=asked,
+                ):
+                    logger.warning(
+                        "The model ended without a reply (finish reason: %s)",
+                        finish_reason,
+                    )
+                    yield TextDelta(text=EMPTY_REPLY_TEXT)
                 return
             tool_calls = turn.tool_calls
 
@@ -235,6 +256,7 @@ async def stream_reply_events(
         ) as events:
             async for event in events:
                 yield event
+                sent_file = sent_file or isinstance(event, FileOutput)
                 if isinstance(event, Paused):
                     return
         tool_calls = []

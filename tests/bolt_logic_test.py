@@ -7,6 +7,7 @@ from slack_bolt.authorization import AuthorizeResult
 from app.bolt_logic import (
     extract_bot_scopes_from_context,
     extract_user_id_from_context,
+    is_asked_directly,
     should_skip_event,
 )
 
@@ -42,6 +43,27 @@ def test_only_an_edit_or_a_deletion_of_a_message_is_skipped():
         skipped = should_skip_event(body, payload)
         assert bool(skipped) is (is_event and edits), (body, payload)
         assert (body, payload) == given
+
+
+def test_the_bot_is_asked_by_a_mention_of_it_or_in_a_dm():
+    texts = {
+        "<@U0BOT0001> what time is it?": True,
+        "thanks, <@U0BOT0001>": True,
+        # Someone else, a name typed out, and nobody.
+        "<@U0AAA0001> lunch?": False,
+        "<@U0BOT00012> lunch?": False,
+        "@collmbo lunch?": False,
+        "U0BOT0001": False,
+        "": False,
+    }
+    # Slack's names for the kinds of conversation; "mpim" is a group DM.
+    kinds = ["channel", "group", "mpim", "im"]
+    for (text, mentions), kind, thread in product(
+        texts.items(), kinds, [{}, {"thread_ts": "1700000000.000100"}]
+    ):
+        payload = {"type": "message", "text": text, "channel_type": kind, **thread}
+        asked = is_asked_directly(payload, bot_user_id="U0BOT0001")
+        assert asked is (mentions or kind == "im"), payload
 
 
 def test_whoever_acted_comes_before_the_user_of_the_event():

@@ -17,11 +17,12 @@ is what failed, and every stream from the model must be closed by the time
 the handler returns, not left for the event loop to close once nothing
 refers to it. The reply raises only when its failure note could not be
 posted, and then the thread holds the part that arrived. Otherwise the
-thread must end with either the whole reply or the part that arrived
-followed by one note: the timeout note when the model did not answer in time
-on either try, and the failure note otherwise. One failure before anything
-arrived is sent again unless the model did not answer in time, so it leaves
-the whole reply; a thread of one post has nothing to cut for a third try.
+thread must end with either the whole reply (or, when the model wrote
+nothing, the note that says so) or the part that arrived followed by one
+note: the timeout note when the model did not answer in time on either try,
+and the failure note otherwise. One failure before anything arrived is sent
+again unless the model did not answer in time, so it leaves the whole reply;
+a thread of one post has nothing to cut for a third try.
 The model is never asked without the image: a download that fails for good
 fails the reply before it starts, and the bucket keeps only the image as
 downloaded.
@@ -60,6 +61,7 @@ from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
 from app import bolt_listeners, file_cache_service
 from app.bolt_listeners import answer_in_thread
+from app.litellm_logic import EMPTY_REPLY_TEXT
 
 TEAM = "T0AAA0001"
 CHANNEL = "C0AAA0001"
@@ -204,7 +206,13 @@ class Model:
 
     def answer(self, messages: object) -> str | ModelResponse:
         """What it answers the messages with."""
-        return self.reply
+        if self.reply:
+            return self.reply
+        # LiteLLM takes an empty mock response for none at all.
+        message = {"role": "assistant", "content": ""}
+        return ModelResponse(
+            choices=[{"index": 0, "finish_reason": "stop", "message": message}]
+        )
 
     async def acompletion(self, **kwargs: object) -> object:
         messages = kwargs.get("messages")
@@ -437,7 +445,7 @@ def just_started(monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
 
 
 @pytest.mark.parametrize("files", [[], [IMAGE_FILE]], ids=["no file", "an image"])
-@pytest.mark.parametrize("reply", ["It is half past nine.", "Hi."])
+@pytest.mark.parametrize("reply", ["It is half past nine.", "Hi.", ""])
 def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
     reply: str, files: list[dict[str, object]], monkeypatch: pytest.MonkeyPatch
 ):
@@ -473,6 +481,7 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
             "reply_thread_ts": POST,
             "waiting_ts": POST,
             "read_replies": read_replies,
+            "asked": True,
         },
         patches=patches(slack, model, s3),
         reset=[slack, model, s3, just_started(monkeypatch)],
@@ -480,7 +489,8 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
     next(runs)
     whole = slack.text()
     copies = dict(s3.objects)
-    assert whole == reply
+    # Whoever asked is told when the model wrote nothing.
+    assert whole == (reply or EMPTY_REPLY_TEXT)
     assert len(model.streams) == 1
     assert model.left_open() == 0, "the finished reply's stream is closed"
     assert (image in model.requests[0]) == bool(files)
@@ -612,7 +622,13 @@ def test_one_failed_call_leaves_the_reply_or_a_note_and_nothing_open(
         the_note_is_the_timeout_note_when_the_model_was_quiet_or_the_failure_note,
         the_note_is_left_once,
         the_note_follows_the_part_that_arrived,
-        one_failure_of_the_model_is_sent_again_unless_it_was_quiet,
+        # With nothing written, no failure comes after a part of the reply,
+        # so any but a quiet model leaves the whole of it.
+        *(
+            [one_failure_of_the_model_is_sent_again_unless_it_was_quiet]
+            if reply
+            else []
+        ),
         a_reply_with_no_note_is_whole,
         failed_markers_leave_the_whole_reply,
         one_full_message_leaves_the_whole_reply,

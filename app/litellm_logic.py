@@ -18,6 +18,10 @@ from litellm.types.utils import (
 from app.message_logic import build_assistant_message
 from app.tools_logic import arguments_to_send_back, split_tool_calls
 
+# For a reply the model ended without writing anything. It stands beside the
+# notes of cobito (REPLY_FAILURE_TEXT and the like) and reads as they do.
+EMPTY_REPLY_TEXT = ":warning: The model ended without a reply. Please ask again."
+
 
 def extract_delta_content(chunk: ModelResponse) -> str | None:
     """
@@ -81,15 +85,18 @@ class ChunkReading:
     last: bool
 
 
-def read_chunk(chunk: ModelResponse, *, thinking: bool) -> ChunkReading:
+def read_chunk(chunk: ModelResponse, *, thinking: bool, said: str) -> ChunkReading:
     """
     Read a chunk of a streamed turn.
 
-    Only that the model thinks shows, never what, and once in a turn.
+    Only that the model thinks shows, never what, and once in a turn. Blank
+    text waits for the words after it, so that a turn without any leaves no
+    blank message.
 
     Args:
         chunk (ModelResponse): The chunk of model response.
         thinking (bool): Whether an earlier chunk of the turn was thinking.
+        said (str): The text of the turn's earlier chunks.
 
     Returns:
         ChunkReading: What to show, the text to keep, and whether to read on.
@@ -102,7 +109,10 @@ def read_chunk(chunk: ModelResponse, *, thinking: bool) -> ChunkReading:
     # A reasoning chunk carries empty text, which would close the thinking
     # task as text would.
     if text:
-        events.append(TextDelta(text=text))
+        if said.strip():
+            events.append(TextDelta(text=text))
+        elif text.strip():
+            events.append(TextDelta(text=said + text))
     return ChunkReading(
         events=tuple(events),
         text=text or "",
@@ -174,6 +184,51 @@ def is_unanswered(turn: Turn, *, finished: bool) -> bool:
     """
     empty = not (turn.message["content"] or turn.tool_calls or turn.skipped)
     return empty and not finished
+
+
+def read_finish_reason(chunks: list[ModelResponse]) -> str | None:
+    """
+    Read why a turn ended.
+
+    Args:
+        chunks (list[ModelResponse]): Every chunk of the turn.
+
+    Returns:
+        str | None: The reason, as LiteLLM names it for every provider; None
+            when no chunk gave one.
+    """
+    reasons = [
+        chunk.choices[0].get("finish_reason") for chunk in chunks if chunk.choices
+    ]
+    return next((reason for reason in reversed(reasons) if reason is not None), None)
+
+
+def needs_empty_reply_note(
+    turn: list[dict], *, sent_file: bool, finish_reason: str | None, asked: bool
+) -> bool:
+    """
+    Tell whether a reply that ended is to say that the model wrote nothing.
+
+    A model that ends of its own accord ("stop") may have chosen to say
+    nothing, as the system prompt can ask of it where people talk to each
+    other. So such an end is noted only for someone who asked the bot. Any
+    other end, such as the token limit or a content filter, is no choice of
+    the model's.
+
+    Args:
+        turn (list[dict]): The reply's messages, from its first.
+        sent_file (bool): Whether the reply sent a file to the thread.
+        finish_reason (str | None): Why the last turn ended.
+        asked (bool): Whether someone asked the bot itself.
+
+    Returns:
+        bool: True if the thread needs the note.
+    """
+    wrote = any(
+        message["role"] == "assistant" and message["content"].strip()
+        for message in turn
+    )
+    return not wrote and not sent_file and (asked or finish_reason != "stop")
 
 
 def without_thinking(messages: list[dict]) -> list[dict]:
