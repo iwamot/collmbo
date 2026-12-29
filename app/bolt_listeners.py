@@ -50,7 +50,7 @@ from app.elicitation_logic import (
     read_answers,
     read_paused_metadata,
     read_questions,
-    replies_until,
+    replies_between,
     show_problems,
 )
 from app.env import (
@@ -327,31 +327,34 @@ async def answer_in_thread(
         # may already have run, and neither is the model going quiet past its
         # timeout, which no overflow causes.
 
-        async def pause(call: PausedCall, turn_so_far: list[dict]) -> Paused | None:
-            metadata = await keep_paused_run(
-                {
-                    "channel": channel_id,
-                    "thread_ts": reply_thread_ts,
-                    "user_id": user_id,
-                    "until_ts": until_ts,
-                    "request": None if request is None else asdict(request),
-                    "turn": without_thinking(turn_so_far),
-                    "tool_calls": list(call.tool_calls),
-                    "server": call.server_name,
-                    "result": call.result,
-                }
-            )
-            if metadata is None:
-                return None
-            return Paused(
-                blocks=call.blocks,
-                text=question_text(call.server_name, call.questions),
-                metadata=metadata,
-            )
-
         async def send(
             sent: list[dict], metadata: dict | None, arrival: Arrival
         ) -> None:
+            async def pause(call: PausedCall, turn_so_far: list[dict]) -> Paused | None:
+                metadata = await keep_paused_run(
+                    {
+                        "channel": channel_id,
+                        "thread_ts": reply_thread_ts,
+                        "user_id": user_id,
+                        # The reply goes on with what this try sent, not
+                        # with what was left out for the model to take it.
+                        "from_ts": sent[0].get("ts", waiting_ts),
+                        "until_ts": until_ts,
+                        "request": None if request is None else asdict(request),
+                        "turn": without_thinking(turn_so_far),
+                        "tool_calls": list(call.tool_calls),
+                        "server": call.server_name,
+                        "result": call.result,
+                    }
+                )
+                if metadata is None:
+                    return None
+                return Paused(
+                    blocks=call.blocks,
+                    text=question_text(call.server_name, call.questions),
+                    metadata=metadata,
+                )
+
             messages = build_conversation_messages(
                 sent,
                 bot_user_id=bot_user_id,
@@ -552,7 +555,10 @@ async def _answer_elicitation(
             channel_id=run["channel"],
             user_id=presser,
         )
-        kept = replies_until(replies, run["until_ts"])
+        # A reply paused by a version that did not keep "from_ts" has none.
+        kept = replies_between(
+            replies, from_ts=run.get("from_ts"), until_ts=run["until_ts"]
+        )
         if request is None:
             return kept
         return add_request(kept, request, bot_user_id=bot_user_id)

@@ -15,7 +15,9 @@ Whatever fails, the file is never deleted without the answer, and never
 twice; no streamed message is left open; the reaction that went on comes
 off unless taking it off is what failed; and every stream from the model
 is closed. Asking either posts the question, whose press can read back the
-paused reply, or leaves a failure note and no question. A press that fails
+paused reply, or leaves a failure note and no question. When the thread was
+more than the model takes, the reply goes on with only the posts it took.
+A press that fails
 before its answer is recorded leaves a failure note and the question as it
 was, so it can be pressed again; once the answer is recorded, the reply goes
 on, and ends whole or with a failure note. An answer that does not fit the
@@ -64,6 +66,7 @@ from tests.reply_failures_test import (
     CHANNEL,
     CUT_OFF,
     LIMITED,
+    MODEL,
     PERSON,
     POST,
     QUIET,
@@ -84,6 +87,10 @@ URL = "http://127.0.0.1:8000/mcp"
 BUCKET = "paused"
 REPLY = "Deleted it."
 NOT_DONE = "Could not delete it."
+# What the thread's first post says, and the post after it.
+FIRST = "what time is it?"
+LAST = "And delete the file."
+LAST_POST = "1700000000.000200"
 # Someone else in the channel, who may answer for the person too.
 COLLEAGUE = "U0AAA0002"
 NOTES = (REPLY_FAILURE_TEXT, TIMEOUT_TEXT)
@@ -149,7 +156,11 @@ class AskingSlack(FakeSlack):
     async def conversations_replies(self, **kwargs: object) -> AsyncSlackResponse:
         if self.question is not None and kwargs.get("ts") == self.question["ts"]:
             return response({"ok": True, "messages": [self.question]})
-        return await super().conversations_replies(**kwargs)
+        thread = await super().conversations_replies(**kwargs)
+        messages = thread["messages"]
+        assert isinstance(messages, list)
+        after = {"type": "message", "user": PERSON, "ts": LAST_POST, "text": LAST}
+        return response({"ok": True, "messages": [*messages, after]})
 
     async def chat_postMessage(self, **kwargs: object) -> AsyncSlackResponse:
         posted = await super().chat_postMessage(**kwargs)
@@ -172,8 +183,14 @@ class CallingModel(Model):
         super().__init__(REPLY)
         self.tool = ""
         self.file = ""
+        # Whether it takes only one of the thread's two posts.
+        self.takes_one = False
 
     def answer(self, messages: object) -> str | ModelResponse:
+        if self.takes_one and FIRST in str(messages):
+            raise litellm.ContextWindowExceededError(
+                "too long", model=MODEL, llm_provider="openai"
+            )
         told = [
             str(message.get("content"))
             for message in (messages if isinstance(messages, list) else [])
@@ -429,6 +446,10 @@ def test_asking_posts_a_question_its_press_can_read_or_leaves_a_note(
                     kept = s3.objects[payload["run_key"]]
                     run = json.loads(kept)
                 assert run["thread_ts"] == POST
+                # The last try the model took is what the reply goes on with.
+                whole = FIRST in model.requests[-1]
+                assert run["from_ts"] == (POST if whole else LAST_POST)
+                assert run["until_ts"] == LAST_POST
 
     def a_question_comes_with_no_failure_note(result: Result):
         if result.raised is None and slack.asked():
@@ -473,8 +494,10 @@ class Pressed(NamedTuple):
 
 
 def pressed(setting: Setting, typed: str) -> Pressed:
-    """A press of Send on the question asking posts with nothing failing."""
+    """A press of Send on the question asking posts, once the model took the
+    thread's last post."""
     slack = setting.slack
+    setting.model.takes_one = True
 
     async def ask() -> None:
         await setting.servers.start(serve())
