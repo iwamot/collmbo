@@ -151,6 +151,9 @@ async def _open_session(
                 mode="auto",
                 elicitation_callback=_refuse_elicitation,
                 cache=cache,
+                # Only the content is read. A result refused for its structured
+                # content would be told as a failure of a tool that has run.
+                validate_tool_results=False,
             ) as client:
                 opened = True
                 yield client
