@@ -13,7 +13,7 @@ when the error could not be published either.
 from __future__ import annotations
 
 import pytest
-from footfault import Patch, Result, check, run
+from footfault import Failure, Patch, Result, check, run
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
@@ -26,6 +26,10 @@ from tests.reply_failures_test import ANY_SLACK_CALL, PERSON, response
 ERROR = "A system error occurred."
 # 2100-01-01 00:00:00 UTC, which is 09:00:00 in Tokyo.
 ENDS = 4102444800
+# Slack answers, with no time zone in what it knows of the person.
+NO_ZONE = Failure(
+    response({"ok": True, "user": {"id": PERSON, "tz": None}}), label="no time zone"
+)
 
 
 class HomeSlack(AsyncWebClient):
@@ -66,7 +70,7 @@ def test_opening_home_shows_the_servers_or_an_error(monkeypatch: pytest.MonkeyPa
         handle_app_home_opened,
         kwargs={"client": slack, "event": {"type": "app_home_opened", "user": PERSON}},
         patches=[
-            Patch(slack.users_info, failures=ANY_SLACK_CALL),
+            Patch(slack.users_info, failures=[*ANY_SLACK_CALL, NO_ZONE]),
             Patch(slack.views_publish, failures=ANY_SLACK_CALL),
         ],
         reset=[slack],
@@ -126,7 +130,7 @@ def test_a_time_zone_that_cannot_be_read_is_utc():
     runs = run(
         get_user_timezone,
         args=[slack, PERSON],
-        patches=[Patch(slack.users_info, failures=ANY_SLACK_CALL)],
+        patches=[Patch(slack.users_info, failures=[*ANY_SLACK_CALL, NO_ZONE])],
     )
     assert next(runs).return_value == "Asia/Tokyo"
 
@@ -146,7 +150,7 @@ def test_updating_home_fails_only_when_it_could_not_be_published(
         update_home_tab,
         args=[slack, PERSON],
         patches=[
-            Patch(slack.users_info, failures=ANY_SLACK_CALL),
+            Patch(slack.users_info, failures=[*ANY_SLACK_CALL, NO_ZONE]),
             Patch(slack.views_publish, failures=ANY_SLACK_CALL),
         ],
         reset=[slack],

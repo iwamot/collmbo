@@ -31,7 +31,8 @@ async def get_user_timezone(client: AsyncWebClient, user_id: str) -> str:
     """
     try:
         user_info = await client.users_info(user=user_id)
-        return user_info["user"].get("tz", "UTC")
+        # Slack gives null for a user who has none.
+        return user_info["user"].get("tz") or "UTC"
     except Exception:
         logger.debug("Failed to get user timezone", exc_info=True)
         return "UTC"
