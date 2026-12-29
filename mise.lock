@@ -784,74 +784,74 @@ url_api = "https://api.github.com/repos/github/gh-actions-lock/releases/assets/7
 provenance = "github-attestations"
 
 [[tools."github:iwamot/gitignore-prune"]]
-version = "1.0.7"
+version = "1.0.8"
 backend = "github:iwamot/gitignore-prune"
-specifiers = ["v1.0.7"]
+specifiers = ["v1.0.8"]
 
 [tools."github:iwamot/gitignore-prune"."platforms.linux-arm64"]
-checksum = "sha256:4918309b705fbaf68392fd5836920a3e5405887f91cbe0c08edb154bbfcda7b2"
-url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.7/gitignore-prune_1.0.7_linux_arm64.tar.gz"
-url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/963827130"
+checksum = "sha256:5978787b8daa33bf07afff565bef6d4c008de6f55b27d9abf2a98689229e6396"
+url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.8/gitignore-prune_1.0.8_linux_arm64.tar.gz"
+url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/965497697"
 provenance = "github-attestations"
 
 [tools."github:iwamot/gitignore-prune"."platforms.linux-arm64-musl"]
-checksum = "sha256:4918309b705fbaf68392fd5836920a3e5405887f91cbe0c08edb154bbfcda7b2"
-url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.7/gitignore-prune_1.0.7_linux_arm64.tar.gz"
-url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/963827130"
+checksum = "sha256:5978787b8daa33bf07afff565bef6d4c008de6f55b27d9abf2a98689229e6396"
+url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.8/gitignore-prune_1.0.8_linux_arm64.tar.gz"
+url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/965497697"
 provenance = "github-attestations"
 
 [tools."github:iwamot/gitignore-prune"."platforms.linux-x64"]
-checksum = "sha256:c35ec1d8b6cb2f8ec169012bcc4a0da59003309ff0f5ead5ac90a3d97906bb07"
-url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.7/gitignore-prune_1.0.7_linux_amd64.tar.gz"
-url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/963827123"
+checksum = "sha256:3690d82c1dae3c2b683ab2e6350381da9fc6627e2580e59b6065bfe55bd78803"
+url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.8/gitignore-prune_1.0.8_linux_amd64.tar.gz"
+url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/965497700"
 provenance = "github-attestations"
 
 [tools."github:iwamot/gitignore-prune"."platforms.linux-x64-baseline"]
-checksum = "sha256:c35ec1d8b6cb2f8ec169012bcc4a0da59003309ff0f5ead5ac90a3d97906bb07"
-url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.7/gitignore-prune_1.0.7_linux_amd64.tar.gz"
-url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/963827123"
+checksum = "sha256:3690d82c1dae3c2b683ab2e6350381da9fc6627e2580e59b6065bfe55bd78803"
+url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.8/gitignore-prune_1.0.8_linux_amd64.tar.gz"
+url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/965497700"
 provenance = "github-attestations"
 
 [tools."github:iwamot/gitignore-prune"."platforms.linux-x64-musl"]
-checksum = "sha256:c35ec1d8b6cb2f8ec169012bcc4a0da59003309ff0f5ead5ac90a3d97906bb07"
-url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.7/gitignore-prune_1.0.7_linux_amd64.tar.gz"
-url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/963827123"
+checksum = "sha256:3690d82c1dae3c2b683ab2e6350381da9fc6627e2580e59b6065bfe55bd78803"
+url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.8/gitignore-prune_1.0.8_linux_amd64.tar.gz"
+url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/965497700"
 provenance = "github-attestations"
 
 [tools."github:iwamot/gitignore-prune"."platforms.linux-x64-musl-baseline"]
-checksum = "sha256:c35ec1d8b6cb2f8ec169012bcc4a0da59003309ff0f5ead5ac90a3d97906bb07"
-url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.7/gitignore-prune_1.0.7_linux_amd64.tar.gz"
-url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/963827123"
+checksum = "sha256:3690d82c1dae3c2b683ab2e6350381da9fc6627e2580e59b6065bfe55bd78803"
+url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.8/gitignore-prune_1.0.8_linux_amd64.tar.gz"
+url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/965497700"
 provenance = "github-attestations"
 
 [tools."github:iwamot/gitignore-prune"."platforms.macos-arm64"]
-checksum = "sha256:73ecb73d510906c8173eb5987c8ad76069b675b6d9ddb6fab9ee511ea92798c3"
-url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.7/gitignore-prune_1.0.7_darwin_arm64.tar.gz"
-url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/963827250"
+checksum = "sha256:9cbb88b36910be67e53579b0e13efae8f374571e8d26becd0df53d984833a3c2"
+url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.8/gitignore-prune_1.0.8_darwin_arm64.tar.gz"
+url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/965497699"
 provenance = "github-attestations"
 
 [tools."github:iwamot/gitignore-prune"."platforms.macos-x64"]
-checksum = "sha256:296e5b9cb6da610c20ba9ce419c18dae22ae066c850d0dc809701e296587c077"
-url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.7/gitignore-prune_1.0.7_darwin_amd64.tar.gz"
-url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/963827121"
+checksum = "sha256:dc989780ca70155b409a0da3dee645f89b5c65cfc25ff0ec827181cfc22e3982"
+url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.8/gitignore-prune_1.0.8_darwin_amd64.tar.gz"
+url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/965497694"
 provenance = "github-attestations"
 
 [tools."github:iwamot/gitignore-prune"."platforms.macos-x64-baseline"]
-checksum = "sha256:296e5b9cb6da610c20ba9ce419c18dae22ae066c850d0dc809701e296587c077"
-url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.7/gitignore-prune_1.0.7_darwin_amd64.tar.gz"
-url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/963827121"
+checksum = "sha256:dc989780ca70155b409a0da3dee645f89b5c65cfc25ff0ec827181cfc22e3982"
+url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.8/gitignore-prune_1.0.8_darwin_amd64.tar.gz"
+url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/965497694"
 provenance = "github-attestations"
 
 [tools."github:iwamot/gitignore-prune"."platforms.windows-x64"]
-checksum = "sha256:2ab4ff0347f47eae6785b81b637ea7392156f583e764ea09c5175001ca586346"
-url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.7/gitignore-prune_1.0.7_windows_amd64.zip"
-url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/963827128"
+checksum = "sha256:22ed85dec522d2941631dccc51759c24e43484fa36800dddd2d76bff0e638b63"
+url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.8/gitignore-prune_1.0.8_windows_amd64.zip"
+url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/965497815"
 provenance = "github-attestations"
 
 [tools."github:iwamot/gitignore-prune"."platforms.windows-x64-baseline"]
-checksum = "sha256:2ab4ff0347f47eae6785b81b637ea7392156f583e764ea09c5175001ca586346"
-url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.7/gitignore-prune_1.0.7_windows_amd64.zip"
-url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/963827128"
+checksum = "sha256:22ed85dec522d2941631dccc51759c24e43484fa36800dddd2d76bff0e638b63"
+url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.8/gitignore-prune_1.0.8_windows_amd64.zip"
+url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/965497815"
 provenance = "github-attestations"
 
 [[tools."github:jdx/arbitre"]]
