@@ -6,6 +6,7 @@ Collmbo works fine with defaults, but you can customize its behavior by setting 
 - `FILE_BUCKET` (An Amazon S3 bucket to [keep copies of Slack files](../features/file-input.md#keeping-copies-in-s3) in, so each is downloaded once.)
 - `LLM_DROP_PARAMS` (Comma-separated list of parameters to drop when calling LiteLLM. Example: `"temperature"`)
 - `LLM_MAX_TOKENS` (The most tokens the model may write in one turn. For some models this includes their thinking. Lower it for a model whose limit is smaller. Default: `8000`)
+- `LLM_REASONING_EFFORT` (How much a model that thinks does so before it answers: `low`, `medium`, `high` or another value [LiteLLM takes](https://docs.litellm.ai/docs/reasoning_content) for your model. Not sent unless set, which leaves it to the model. More thinking uses more of `LLM_MAX_TOKENS`.)
 - `LLM_TEMPERATURE` (Not sent unless set, which leaves it to the model. Some models take no temperature.)
 - `LLM_TIMEOUT_SECONDS` (How long to wait for the model to send the next piece of a reply. A reply that keeps streaming is never cut off.)
 - `LOG_LEVEL` (Logging level for Collmbo's own logs, including those of cobito, the package that holds its Slack side. Default: `INFO`)

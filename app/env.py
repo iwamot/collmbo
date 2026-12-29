@@ -52,6 +52,9 @@ class Env:
     llm_temperature: float | None
     # What the model may write in one turn, its thinking included.
     llm_max_tokens: int
+    # None leaves how much the model thinks to the model. Which values it
+    # takes is LiteLLM's to say, as they differ from model to model.
+    llm_reasoning_effort: str | None
     llm_callback_module_name: str | None
     llm_drop_params: str | None
     # Logging level for Collmbo's own loggers: the `app` package, the entry
@@ -114,6 +117,7 @@ def load_env(environ: Mapping[str, str]) -> Env:
         llm_timeout_seconds=_get_positive_float(environ, "LLM_TIMEOUT_SECONDS", 30.0),
         llm_temperature=_get_float(environ, "LLM_TEMPERATURE"),
         llm_max_tokens=_get_positive_int(environ, "LLM_MAX_TOKENS", 8000),
+        llm_reasoning_effort=environ.get("LLM_REASONING_EFFORT") or None,
         llm_callback_module_name=environ.get("LLM_CALLBACK_MODULE_NAME") or None,
         llm_drop_params=environ.get("LLM_DROP_PARAMS") or None,
         log_level=_get_log_level(environ, "LOG_LEVEL"),
@@ -269,6 +273,7 @@ LLM_MODEL = ENV.llm_model
 LLM_TIMEOUT_SECONDS = ENV.llm_timeout_seconds
 LLM_TEMPERATURE = ENV.llm_temperature
 LLM_MAX_TOKENS = ENV.llm_max_tokens
+LLM_REASONING_EFFORT = ENV.llm_reasoning_effort
 LLM_CALLBACK_MODULE_NAME = ENV.llm_callback_module_name
 LLM_DROP_PARAMS = ENV.llm_drop_params
 SLACK_STREAM_BUFFER_SIZE = ENV.slack_stream_buffer_size
