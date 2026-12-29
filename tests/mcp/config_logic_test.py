@@ -165,16 +165,47 @@ def test_a_normalized_config_keeps_what_it_gives_and_fills_in_the_rest():
         "oauth_callback_url": "https://example.com/callback",
     }
     assert normalize_mcp_config(None) == defaults
-    for kept in product([False, True], repeat=len(given)):
-        raw = {key: given[key] for key, keep in zip(given, kept) if keep}
+    # YAML reads a key written without a value as None.
+    for written in product(["left out", "no value", "value"], repeat=len(given)):
+        raw = {
+            key: given[key] if how == "value" else None
+            for key, how in zip(given, written, strict=True)
+            if how != "left out"
+        }
         # A key the config does not know is dropped.
         raw["other_key"] = "value"
+        before = deepcopy(raw)
         expected = {
-            key: given[key] if keep else defaults[key] for key, keep in zip(given, kept)
+            key: given[key] if how == "value" else defaults[key]
+            for key, how in zip(given, written, strict=True)
         }
         assert normalize_mcp_config(raw) == expected, raw
+        assert raw == before
     assert (DEFAULT_AUTH_SESSION_DURATION_MINUTES, DEFAULT_WORKLOAD_NAME) == (
         30,
         "Collmbo",
     )
     assert DEFAULT_AGENTCORE_REGION == "us-west-2"
+
+
+def test_a_servers_key_with_no_value_is_the_same_as_one_left_out():
+    server = {
+        "name": "GitHub",
+        "url": "https://example.com",
+        "auth_type": "user_federation",
+        "agentcore_provider": "github",
+        "scopes": ["repo"],
+        "additional_headers": {"X-Team": "a"},
+        "token_env": "TOKEN",
+        "upload_files": True,
+    }
+    optional = list(server)[2:]
+    for given in product([False, True], repeat=len(optional)):
+        empty = [key for key, keep in zip(optional, given, strict=True) if not keep]
+        left_out = {key: value for key, value in server.items() if key not in empty}
+        no_value = {**server, **dict.fromkeys(empty)}
+        # The one beside it is not touched.
+        assert normalize_mcp_config({"servers": [no_value, server]})["servers"] == [
+            left_out,
+            server,
+        ]
