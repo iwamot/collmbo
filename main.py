@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import signal
+from collections.abc import Awaitable, Callable
 
 import boto3
 from cobito import (
@@ -22,9 +23,11 @@ from cobito import (
 )
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from slack_bolt.app.async_app import AsyncApp
+from slack_bolt.authorization import AuthorizeResult
 from slack_bolt.context.ack.async_ack import AsyncAck
 from slack_sdk.http_retry.builtin_async_handlers import AsyncRateLimitErrorRetryHandler
 from slack_sdk.web.async_client import AsyncWebClient
+from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
 from app.bolt_listeners import (
     answer_elicitation,
@@ -64,14 +67,27 @@ async def main() -> None:
     logging.getLogger("cobito").setLevel(ENV.log_level)
     logger.setLevel(ENV.log_level)
 
-    app = create_bolt_app(slack_bot_token)
+    # Given only the token, Bolt asks Slack whose it is when the first event
+    # arrives, and drops the event when that fails. So Collmbo asks before it
+    # connects, where a failure ends the start, and Bolt is given the answer.
+    async def authorize() -> AuthorizeResult:
+        return AuthorizeResult.from_auth_test_response(
+            auth_test_response=identity,
+            bot_token=slack_bot_token,
+            bot_scopes=identity.headers.get("x-oauth-scopes"),
+        )
+
+    app = create_bolt_app(slack_bot_token, authorize)
     app.client.retry_handlers.append(AsyncRateLimitErrorRetryHandler(max_retry_count=2))
+    identity = await app.client.auth_test()
 
     refresh = await start_shared_mcp_tools_refresh_loop()
 
     slack_handler = AsyncSocketModeHandler(app, slack_app_token)
     await slack_handler.connect_async()
-    polling = await start_polling(app.client, slack_bot_token, ENV.sqs_queue_url)
+    polling = await start_polling(
+        app.client, slack_bot_token, identity, ENV.sqs_queue_url
+    )
     await wait_for_shutdown_signal()
     if polling is not None:
         polling.cancel()
@@ -90,18 +106,22 @@ async def main() -> None:
 
 
 async def start_polling(
-    client: AsyncWebClient, slack_bot_token: str, queue_url: str | None
+    client: AsyncWebClient,
+    slack_bot_token: str,
+    identity: AsyncSlackResponse,
+    queue_url: str | None,
 ) -> asyncio.Task[None] | None:
     """
     Start answering the requests that arrive on SQS_QUEUE_URL's queue.
 
-    Nothing starts when the queue is not set. The workspace, Collmbo's own
-    user ID and the bot token's scopes are read once here: a queued request
-    comes with none of the context a Slack event carries.
+    Nothing starts when the queue is not set. A queued request comes with
+    none of the context a Slack event carries, so the workspace, Collmbo's own
+    user ID and the bot token's scopes come from what Slack said of the token.
 
     Args:
         client (AsyncWebClient): The Slack AsyncWebClient instance.
         slack_bot_token (str): The bot token, for downloading files.
+        identity (AsyncSlackResponse): Slack's answer to auth.test.
         queue_url (str | None): The queue's URL, if one is set.
 
     Returns:
@@ -111,7 +131,6 @@ async def start_polling(
     if not queue_url:
         return None
     sqs = boto3.client("sqs", region_name=queue_region(queue_url))
-    identity = await client.auth_test()
     team_id = identity["team_id"]
     bot_user_id = identity["user_id"]
     bot_scopes = scopes_from_header(identity.headers.get("x-oauth-scopes", ""))
@@ -131,12 +150,16 @@ async def start_polling(
     return asyncio.create_task(poll_queue(sqs, queue_url, client, answer))
 
 
-def create_bolt_app(slack_bot_token: str) -> AsyncApp:
+def create_bolt_app(
+    slack_bot_token: str, authorize: Callable[[], Awaitable[AuthorizeResult]]
+) -> AsyncApp:
     """
     Create and configure a Slack Bolt app instance.
 
     Args:
         slack_bot_token (str): The Slack bot token for authentication.
+        authorize (Callable[[], Awaitable[AuthorizeResult]]): Tells Bolt whose
+            the bot token is, for each event.
 
     Returns:
         AsyncApp: The configured Slack Bolt app instance.
@@ -144,6 +167,7 @@ def create_bolt_app(slack_bot_token: str) -> AsyncApp:
     app = AsyncApp(
         token=slack_bot_token,
         before_authorize=before_authorize,
+        authorize=authorize,
         process_before_response=True,
     )
     app.event("message")(ack=just_ack, lazy=[respond_to_new_post])
