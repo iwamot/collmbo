@@ -201,6 +201,31 @@ def decode_tool_call(
     return DecodedToolCall(arguments=parsed)
 
 
+def arguments_to_send_back(arguments: str) -> str:
+    """
+    Give a tool call's arguments in a form every provider takes back.
+
+    The conversation goes back to the model with the calls it made, and Claude
+    takes only a JSON object as a call's input. Arguments that are not one,
+    such as those cut short by the token limit, are wrapped in one, under the
+    key Anthropic suggests for them.
+
+    Args:
+        arguments (str): The raw JSON arguments from the model.
+
+    Returns:
+        str: The arguments as they are when they are a JSON object, or a JSON
+            object that holds them.
+    """
+    try:
+        parsed = json.loads(arguments)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, dict):
+        return arguments
+    return json.dumps({"INVALID_JSON": arguments}, ensure_ascii=False)
+
+
 @dataclass(frozen=True)
 class SearchCall:
     """A tool call that searches the knowledge base."""

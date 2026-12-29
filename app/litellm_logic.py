@@ -16,7 +16,7 @@ from litellm.types.utils import (
 )
 
 from app.message_logic import build_assistant_message
-from app.tools_logic import split_tool_calls
+from app.tools_logic import arguments_to_send_back, split_tool_calls
 
 
 def extract_delta_content(chunk: ModelResponse) -> str | None:
@@ -141,6 +141,10 @@ def read_turn(text: str, chunks: list) -> Turn:
     if response_message is None or not response_message.tool_calls:
         return Turn(message=message)
     message["tool_calls"] = response_message.model_dump()["tool_calls"]
+    for call in message["tool_calls"]:
+        if "function" in call:
+            function = call["function"]
+            function["arguments"] = arguments_to_send_back(function["arguments"])
     # Claude goes on from its thinking only when it is sent back as it came.
     thinking_blocks = getattr(response_message, "thinking_blocks", None)
     if thinking_blocks:

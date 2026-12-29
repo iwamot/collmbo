@@ -26,6 +26,7 @@ from app.tools_logic import (
     ToolAnswer,
     UserServerCall,
     answer_from_server,
+    arguments_to_send_back,
     collect_tool_names,
     decide_after_tool_calls,
     decode_tool_call,
@@ -440,3 +441,16 @@ def test_the_function_calls_of_a_message_are_set_apart_in_order():
                 ids = [f"c{i}" for i, kind in enumerate(kinds) if kind == wanted]
                 assert [call.id for call in parted] == ids, kinds
             assert message.model_dump() == given
+
+
+def test_arguments_go_back_as_a_json_object_that_keeps_what_the_model_wrote():
+    objects = ["{}", ' {"city": "東京"}\n', '{"a": {"b": [1, null]}}']
+    # The other JSON values, and objects cut short at every length.
+    others = ["[1]", '"text"', "17", "true", "null", "\\", 'say "hi"']
+    cut = [whole.strip()[:size] for whole in objects for size in range(1, 6)]
+    for arguments in objects:
+        assert arguments_to_send_back(arguments) == arguments
+    for arguments in others + [text for text in cut if text != "{}"]:
+        sent = json.loads(arguments_to_send_back(arguments))
+        assert isinstance(sent, dict)
+        assert list(sent.values()) == [arguments]
