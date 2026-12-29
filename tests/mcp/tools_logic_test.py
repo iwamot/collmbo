@@ -4,6 +4,7 @@ Tests for MCP tools logic module.
 
 import base64
 import itertools
+import json
 import re
 from copy import deepcopy
 
@@ -28,6 +29,9 @@ from app.mcp.tools_logic import (
     _block_text,
     _decode,
     _file_name,
+    _link_text,
+    _own_text,
+    _structured_text,
     build_mcp_tool_name,
     parse_mcp_tool_name,
     render_tool_result,
@@ -326,8 +330,8 @@ BLOCKS: list[tuple[ContentBlock, str, str, FileOutput | None]] = [
     ),
     (
         ResourceLink(type="resource_link", name="doc", uri="https://x"),
-        "[resource_link omitted]",
-        "[resource_link omitted]",
+        "[resource_link] doc <https://x>",
+        "[resource_link] doc <https://x>",
         None,
     ),
 ]
@@ -355,6 +359,75 @@ def test_a_result_renders_as_its_blocks_one_per_line_and_their_files():
                 files,
             ), (picked, is_error, upload_files)
             assert result.model_dump() == given
+
+
+# Any JSON value may be structured content on protocol 2026-07-28, and an
+# object on the ones before.
+STRUCTURED = [
+    {"city": "奈良", "n": 1.5, "a": [None, True, '"\n']},
+    {},
+    [],
+    [{"a": 1}],
+    "日本",
+    "",
+    0,
+    False,
+    None,
+]
+BLANK_TEXTS = [_text(""), _text(" \n"), _resource(""), _blob(b"", "text/plain")]
+
+
+# The blocks that give the model text to read, and the ones that do not.
+TELLING = [block for block, kept, *_ in BLOCKS if kept and not kept.startswith("[")]
+SILENT = [block for block, *_ in BLOCKS if block not in TELLING] + BLANK_TEXTS
+
+
+def test_structured_content_is_told_once_whether_or_not_the_server_repeats_it():
+    contents = [
+        picked
+        for n in range(3)
+        for picked in itertools.product([*TELLING, *SILENT], repeat=n)
+    ]
+    for value, content in itertools.product(STRUCTURED, contents):
+        result = CallToolResult(content=list(content), structured_content=value)
+        told = _structured_text(result)
+        if any(block in TELLING for block in content):
+            assert told is None, content
+        else:
+            assert told is not None, content
+            assert json.dumps(json.loads(told)) == json.dumps(value)
+        assert _structured_text(CallToolResult(content=list(content))) is None
+
+
+def test_a_result_with_no_text_ends_with_its_structured_content():
+    image, link = _png(), ResourceLink(name="doc", uri="https://x")
+    for value, is_error in itertools.product(STRUCTURED, [False, True]):
+        written = json.dumps(value, ensure_ascii=False)
+        opening = "Tool error: " if is_error else ""
+        for content, before in (
+            ([], ""),
+            (BLANK_TEXTS, ""),
+            ([image], "[image omitted]\n"),
+            ([link, *BLANK_TEXTS], "[resource_link] doc <https://x>\n"),
+        ):
+            result = CallToolResult(
+                content=[*content], structured_content=value, is_error=is_error
+            )
+            given = result.model_dump()
+            assert render_tool_result(result, upload_files=False) == (
+                f"{opening}{before}{written}",
+                [],
+            )
+            assert result.model_dump() == given
+        # The server repeated it, in its own spelling.
+        repeated = json.dumps(value, indent=1)
+        result = CallToolResult(
+            content=[_text(repeated)], structured_content=value, is_error=is_error
+        )
+        assert render_tool_result(result, upload_files=True) == (
+            f"{opening}{repeated}",
+            [],
+        )
 
 
 # --- reading one block --------------------------------------------------------------
@@ -413,6 +486,27 @@ def test_a_file_is_named_by_its_uri_or_else_by_its_kind():
         extensions.items(), (None, *folders, "https://host"), ("image", "resource")
     ):
         assert _file_name(uri, mime_type, fallback) == f"{fallback}{extension}"
+
+
+def test_a_block_holds_the_text_it_carries_and_no_note():
+    for block, kept, *_ in BLOCKS:
+        noted = kept.startswith("[")
+        assert _own_text(block) == (None if noted else kept)
+
+
+def test_a_link_says_its_name_its_uri_and_its_description():
+    for name, title, description, uri in itertools.product(
+        ["main.rs", "日本"],
+        [None, "", "The entry point"],
+        [None, "", "Primary application entry point"],
+        ["file:///project/src/main.rs", "https://x/a?b=1#(c)", "urn:x:y"],
+    ):
+        link = ResourceLink(name=name, title=title, description=description, uri=uri)
+        said = _link_text(link)
+        # The title is the one to display, where there is one.
+        assert (title or name) in said
+        assert f"<{uri}>" in said
+        assert said.endswith(f": {description}" if description else f"<{uri}>")
 
 
 def test_a_block_is_the_file_it_carries_if_any():

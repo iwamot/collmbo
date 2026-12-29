@@ -56,6 +56,8 @@ servers:
 
 Every image, audio, and embedded resource (text or binary) in the server's tool results is then posted to the thread, under the last part of the resource's URI or a name from its media type, and the note tells the model where it went. Text resources still reach the model as text too. Resource links and empty content are not posted.
 
+A link to a resource reaches the model as its title or name, URI, and description. Structured content reaches it as JSON when the result holds no text.
+
 ## Questions from Tools
 
 An MCP server can stop a tool call to ask the user something first (elicitation, in protocol 2026-07-28): a form to fill in, or a web page to open, such as a sign-in. Collmbo asks it in the thread, in a message that names the server, and the reply waits until someone in the thread answers. It then goes on from the tool call, with the answer.
