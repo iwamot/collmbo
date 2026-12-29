@@ -225,6 +225,7 @@ def route_tool_call(
     tools_module_name: str | None,
     user_id: str | None,
     env: Mapping[str, str],
+    paused_before: bool,
 ) -> RejectedToolCall | SearchCall | ClassicCall | UserServerCall | SharedServerCall:
     """
     Decide where a tool call from the model goes, and with what.
@@ -238,17 +239,24 @@ def route_tool_call(
         tools_module_name (str | None): The operator's module of tools.
         user_id (str | None): The user the call is made for.
         env (Mapping[str, str]): Environment mapping to resolve tokens from.
+        paused_before (bool): Whether the call stopped for the user's input
+            before, and now goes on with it.
 
     Returns:
         RejectedToolCall | SearchCall | ClassicCall | UserServerCall |
         SharedServerCall: The call to make, or the reason it is rejected.
     """
+    spec_name, auth_type, server_index = parse_mcp_tool_name(name)
+    if paused_before and auth_type == "user_federation":
+        # It was offered before it paused. The user's session can have ended
+        # while it waited, and its tools with it; making the call is what
+        # tells the user to sign in again.
+        tool_names |= {name}
     decoded = decode_tool_call(name=name, arguments=arguments, tool_names=tool_names)
     if isinstance(decoded, RejectedToolCall):
         return decoded
     if name == VECTOR_STORE_TOOL_NAME:
         return SearchCall(query=decoded.arguments.get("query", ""))
-    spec_name, auth_type, server_index = parse_mcp_tool_name(name)
     if auth_type == "none":
         server = no_auth_servers[server_index]
         return SharedServerCall(

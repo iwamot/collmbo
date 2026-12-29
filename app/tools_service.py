@@ -259,6 +259,7 @@ async def process_tool_call(
         tools_module_name=TOOLS_MODULE_NAME,
         user_id=user_id,
         env=os.environ,
+        paused_before=resumed is not None,
     )
     rejected: str | None = None
     match route:

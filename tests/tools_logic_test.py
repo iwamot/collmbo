@@ -199,6 +199,7 @@ def _route(
     offered: list[str] = ROUTED,
     module: str | None = "tools",
     user: str | None = "U1",
+    paused_before: bool = False,
 ):
     return route_tool_call(
         name=name,
@@ -209,6 +210,7 @@ def _route(
         tools_module_name=module,
         user_id=user,
         env=ENV,
+        paused_before=paused_before,
     )
 
 
@@ -277,6 +279,20 @@ def test_a_call_that_cannot_be_made_is_rejected_and_goes_nowhere():
         for user in (None, ""):
             owned = MCP_NAMES.get(name, ("", "", 0))[1] == "user_federation"
             assert (_route(name, user=user) == unknown) is owned
+
+
+def test_a_paused_call_to_a_persons_own_server_goes_on_though_they_signed_out():
+    # Their tools are offered only while they are signed in.
+    others = [name for name in ROUTED if name not in MCP_NAMES]
+    for name, user in product(ROUTED, ("U1", None)):
+        offered = _route(name, user=user, paused_before=True)
+        assert offered == _route(name, user=user), name
+        gone = [other for other in others if other != name]
+        route = _route(name, offered=gone, user=user, paused_before=True)
+        if MCP_NAMES.get(name, ("", "", 0))[1] == "user_federation":
+            assert route == offered, name
+        else:
+            assert route == RejectedToolCall(reason=f"Unknown tool: {name}")
 
 
 def test_a_search_without_a_query_searches_for_nothing():
