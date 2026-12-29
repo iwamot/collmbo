@@ -2,6 +2,8 @@
 This module contains the logic for responding to new Slack posts.
 """
 
+import asyncio
+import itertools
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 from contextlib import aclosing
@@ -49,7 +51,9 @@ from app.elicitation_logic import (
     Question,
     Resumed,
     answered_blocks,
+    awaits_answer,
     needs_time_zone,
+    pause_before_showing_again,
     question_text,
     read_answers,
     read_paused_metadata,
@@ -530,6 +534,9 @@ async def _answer_elicitation(
     if message is None or payload is None:
         logger.warning("Pressed a question that keeps no paused reply")
         return
+    if not awaits_answer(message["blocks"]):
+        logger.info("Pressed a question that was answered already")
+        return
     run = await load_paused_run(payload)
     # Only questions that could be read were asked and kept.
     questions = cast("list[Question]", read_questions(run["result"]["inputRequests"]))
@@ -547,9 +554,10 @@ async def _answer_elicitation(
             blocks=show_problems(message["blocks"], questions, responses),
         )
         return
-    await client.chat_update(
-        channel=channel_id,
-        ts=message_ts,
+    await _show_answer(
+        client,
+        channel_id=channel_id,
+        message_ts=message_ts,
         text=message.get("text", ""),
         blocks=answered_blocks(
             message["blocks"], questions, responses, action=action, user_id=presser
@@ -596,6 +604,33 @@ async def _answer_elicitation(
             request_state=run["result"].get("requestState"),
         ),
     )
+
+
+async def _show_answer(
+    client: AsyncWebClient,
+    *,
+    channel_id: str,
+    message_ts: str,
+    text: str,
+    blocks: list[dict],
+) -> None:
+    # The buttons may be gone though Slack did not say so, and with them the
+    # way to press again, so the same update is sent until Slack answers.
+    for tries in itertools.count(1):
+        try:
+            await client.chat_update(
+                channel=channel_id, ts=message_ts, text=text, blocks=blocks
+            )
+            return
+        except Exception as error:
+            pause = pause_before_showing_again(error, tries=tries)
+            if pause is None:
+                raise
+            logger.warning(
+                "No answer to showing what was answered; sending it again",
+                exc_info=True,
+            )
+            await asyncio.sleep(pause)
 
 
 async def gather_conversation(
