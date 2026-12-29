@@ -3,8 +3,12 @@ This module provides logical functions for MCP tools.
 """
 
 import base64
+import hashlib
 import mimetypes
+import re
+from collections.abc import Iterable, Sequence
 from copy import deepcopy
+from itertools import count
 from urllib.parse import unquote, urlparse
 
 from cobito import FileOutput
@@ -23,6 +27,18 @@ from mcp.types import (
 MCP_TOOL_NAME_SEPARATOR = "_"
 
 AUTH_TYPE_ABBREVIATIONS = {"none": "n", "user_federation": "u", "bearer": "b"}
+
+# The function names every provider takes. OpenAI and Amazon Bedrock allow 64
+# characters and Anthropic 128, all of the same few; MCP allows 128, and dots.
+MODEL_TOOL_NAME_MAX = 64
+_MODEL_TOOL_NAME = re.compile(rf"[A-Za-z0-9_-]{{1,{MODEL_TOOL_NAME_MAX}}}")
+_REFUSED_CHARACTER = re.compile(r"[^A-Za-z0-9_-]")
+_DIGEST_LENGTH = 8
+
+# Where a tool offered under another name than its own, as its server lists
+# it, keeps its own. The key is not part of the OpenAI tool format, so it is
+# taken off before the tool goes to the model.
+OWN_NAME_KEY = "mcp_name"
 
 
 def build_mcp_tool_name(spec_name: str, auth_type: str, server_index: int) -> str:
@@ -72,19 +88,89 @@ def parse_mcp_tool_name(tool_name: str) -> tuple[str, str, int]:
     return MCP_TOOL_NAME_SEPARATOR.join(parts[2:]), auth_type, int(index)
 
 
-def transform_mcp_spec_to_classic_tool(
-    *,
-    mcp_spec: Tool,
-    auth_type: str,
-    server_index: int,
-) -> dict:
+def _rename_for_model(name: str, attempt: int) -> str:
+    """
+    Make a name every provider takes out of one that some refuse.
+
+    The digest tells apart names that become the same once their refused
+    characters are replaced or their ends are cut. It is of the name alone, so
+    the tool keeps its new name across restarts, which a paused reply outlives.
+
+    Args:
+        name (str): The name some provider refuses.
+        attempt (int): How many of the names made of it were taken.
+
+    Returns:
+        str: The new name.
+    """
+    seed = name if attempt == 0 else f"{name} {attempt}"
+    digest = hashlib.sha256(seed.encode()).hexdigest()[:_DIGEST_LENGTH]
+    kept = _REFUSED_CHARACTER.sub("_", name)[: MODEL_TOOL_NAME_MAX - len(digest) - 1]
+    return f"{kept}_{digest}"
+
+
+def assign_model_tool_names(names: Iterable[str]) -> dict[str, str]:
+    """
+    Give each of a server's tools a name of its own that every provider takes.
+
+    A name they all take is kept. The order of the names changes nothing.
+
+    Args:
+        names (Iterable[str]): The names `build_mcp_tool_name` built for the
+            server's tools.
+
+    Returns:
+        dict[str, str]: The name for the model by the name given.
+    """
+    unique = set(names)
+    assigned = {name: name for name in unique if _MODEL_TOOL_NAME.fullmatch(name)}
+    taken = set(assigned)
+    for name in sorted(unique - taken):
+        renamed = next(
+            candidate
+            for attempt in count()
+            if (candidate := _rename_for_model(name, attempt)) not in taken
+        )
+        assigned[name] = renamed
+        taken.add(renamed)
+    return assigned
+
+
+def transform_mcp_listing_to_classic_tools(
+    *, mcp_specs: Sequence[Tool], auth_type: str, server_index: int
+) -> list[dict]:
+    """
+    Transform the tools an MCP server lists to the classic tool format.
+
+    Args:
+        mcp_specs (Sequence[Tool]): The server's whole listing, as a tool's
+            name for the model is to be no other's.
+        auth_type (str): The authentication type (none, user_federation, bearer).
+        server_index (int): The index of the MCP server.
+
+    Returns:
+        list[dict]: The transformed tools, in the server's order.
+    """
+    built = [
+        build_mcp_tool_name(spec.name, auth_type, server_index) for spec in mcp_specs
+    ]
+    assigned = assign_model_tool_names(built)
+    tools: list[dict] = []
+    for spec, name in zip(mcp_specs, built, strict=True):
+        tool = transform_mcp_spec_to_classic_tool(mcp_spec=spec, name=assigned[name])
+        if assigned[name] != name:
+            tool[OWN_NAME_KEY] = spec.name
+        tools.append(tool)
+    return tools
+
+
+def transform_mcp_spec_to_classic_tool(*, mcp_spec: Tool, name: str) -> dict:
     """
     Transform an MCP tool specification to a classic tool format.
 
     Args:
         mcp_spec (Tool): The MCP tool specification.
-        auth_type (str): The authentication type (none, user_federation, bearer).
-        server_index (int): The index of the MCP server.
+        name (str): The name to offer the tool to the model under.
 
     Returns:
         dict: The transformed tool in classic format.
@@ -100,7 +186,7 @@ def transform_mcp_spec_to_classic_tool(
     return {
         "type": "function",
         "function": {
-            "name": build_mcp_tool_name(mcp_spec.name, auth_type, server_index),
+            "name": name,
             # A tool without a description still needs one for the model.
             "description": mcp_spec.description
             or f"Tool which performs {mcp_spec.name}",

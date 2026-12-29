@@ -17,7 +17,7 @@ from mcp.types import InputRequiredResult
 from app.elicitation_logic import PausedCall, read_input_request, unanswerable_text
 from app.mcp.cache_logic import cache_partition
 from app.mcp.config_logic import BearerServer, SharedServer, build_bearer_headers
-from app.mcp.tools_logic import parse_mcp_tool_name
+from app.mcp.tools_logic import OWN_NAME_KEY, parse_mcp_tool_name
 from app.vector_store_logic import VECTOR_STORE_TOOL_NAME
 
 
@@ -40,7 +40,9 @@ def tool_display_name(name: str) -> str:
     Name a tool the way its server or module named it.
 
     An MCP tool is offered to the model under a name that also carries its
-    auth type and server index; the reader sees only the tool's own name.
+    auth type and server index; the reader sees only the tool's own name. Of
+    a tool renamed for the model, this is not the name its server gave it:
+    `collect_tool_names` has that one.
 
     Args:
         name (str): The name the model called the tool by.
@@ -128,24 +130,45 @@ class RejectedToolCallsError(RuntimeError):
     """Raised when the model keeps issuing tool calls that cannot be dispatched."""
 
 
-def collect_tool_names(tools: list[dict]) -> frozenset[str]:
+def collect_tool_names(tools: list[dict]) -> dict[str, str]:
     """
     Collect the names of the tools offered to the model.
 
     Args:
-        tools (list[dict]): Tools in OpenAI tool format.
+        tools (list[dict]): Tools in OpenAI tool format, as they are loaded.
 
     Returns:
-        frozenset[str]: The tool names.
+        dict[str, str]: Each tool's own name, as its server or module named
+            it, by the name it is offered under.
     """
-    return frozenset(tool.get("function", {}).get("name", "") for tool in tools)
+    names = [tool.get("function", {}).get("name", "") for tool in tools]
+    return {
+        name: tool.get(OWN_NAME_KEY, tool_display_name(name))
+        for name, tool in zip(names, tools, strict=True)
+    }
+
+
+def tools_for_model(tools: list[dict]) -> list[dict]:
+    """
+    Leave out of the loaded tools what only Collmbo reads.
+
+    Args:
+        tools (list[dict]): The tools as they are loaded.
+
+    Returns:
+        list[dict]: The tools in OpenAI tool format.
+    """
+    return [
+        {key: value for key, value in tool.items() if key != OWN_NAME_KEY}
+        for tool in tools
+    ]
 
 
 def decode_tool_call(
     *,
     name: str,
     arguments: str,
-    tool_names: frozenset[str],
+    tool_names: Mapping[str, str],
 ) -> DecodedToolCall | RejectedToolCall:
     """
     Decide whether a tool call from the model can be dispatched.
@@ -158,7 +181,8 @@ def decode_tool_call(
     Args:
         name (str): The tool name the model called.
         arguments (str): The raw JSON arguments from the model.
-        tool_names (frozenset[str]): The names of the tools offered to the model.
+        tool_names (Mapping[str, str]): The own name of each tool offered to the
+            model, by the name it is offered under.
 
     Returns:
         DecodedToolCall | RejectedToolCall: The parsed arguments, or the reason
@@ -219,7 +243,7 @@ def route_tool_call(
     *,
     name: str,
     arguments: str,
-    tool_names: frozenset[str],
+    tool_names: Mapping[str, str],
     no_auth_servers: Sequence[SharedServer],
     bearer_servers: Sequence[BearerServer],
     tools_module_name: str | None,
@@ -233,7 +257,8 @@ def route_tool_call(
     Args:
         name (str): The tool name the model called.
         arguments (str): The raw JSON arguments from the model.
-        tool_names (frozenset[str]): The names of the tools offered to the model.
+        tool_names (Mapping[str, str]): The own name of each tool offered to the
+            model, by the name it is offered under.
         no_auth_servers (Sequence[SharedServer]): The no-auth MCP servers.
         bearer_servers (Sequence[BearerServer]): The bearer MCP servers.
         tools_module_name (str | None): The operator's module of tools.
@@ -251,10 +276,11 @@ def route_tool_call(
         # It was offered before it paused. The user's session can have ended
         # while it waited, and its tools with it; making the call is what
         # tells the user to sign in again.
-        tool_names |= {name}
+        tool_names = {name: spec_name, **tool_names}
     decoded = decode_tool_call(name=name, arguments=arguments, tool_names=tool_names)
     if isinstance(decoded, RejectedToolCall):
         return decoded
+    spec_name = tool_names[name]
     if name == VECTOR_STORE_TOOL_NAME:
         return SearchCall(query=decoded.arguments.get("query", ""))
     if auth_type == "none":

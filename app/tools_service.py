@@ -5,7 +5,7 @@ This module provides service functions for tools.
 import asyncio
 import logging
 import os
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from dataclasses import replace
 from importlib import import_module
 from types import ModuleType
@@ -144,7 +144,7 @@ async def process_tool_calls(
     tool_calls: list[ChatCompletionMessageToolCall],
     messages: list[dict],
     turn_start: int,
-    tool_names: frozenset[str],
+    tool_names: Mapping[str, str],
     rejections: list[str],
     pause: PauseReply,
     resumed: Resumed | None = None,
@@ -162,7 +162,8 @@ async def process_tool_calls(
         tool_calls (list[ChatCompletionMessageToolCall]): The calls.
         messages (list[dict]): The list of messages to include in the reply.
         turn_start (int): Where the reply's own messages start in `messages`.
-        tool_names (frozenset[str]): The names of the tools offered to the model.
+        tool_names (Mapping[str, str]): The own name of each tool offered to the
+            model, by the name it is offered under.
         rejections (list[str]): Collects the reasons of the tool calls that were
             rejected instead of dispatched.
         pause (PauseReply): Keeps a paused reply.
@@ -178,9 +179,10 @@ async def process_tool_calls(
     bearer_servers = get_bearer_servers()
 
     for index, tool_call in enumerate(tool_calls):
+        called = tool_call.function.name or ""
         yield ToolUse(
             tool_use_id=tool_call.id,
-            name=tool_display_name(tool_call.function.name or ""),
+            name=tool_names.get(called, tool_display_name(called)),
         )
         files: list[FileOutput] = []
         outcome = await process_tool_call(
@@ -223,7 +225,7 @@ async def process_tool_call(
     tool_call: ChatCompletionMessageToolCall,
     messages: list[dict],
     files: list[FileOutput],
-    tool_names: frozenset[str],
+    tool_names: Mapping[str, str],
     no_auth_servers: list[SharedServer],
     bearer_servers: list[BearerServer],
     resumed: Resumed | None = None,
@@ -237,7 +239,8 @@ async def process_tool_call(
         messages (list[dict]): The list of messages to include in the reply.
         files (list[FileOutput]): Collects the files the call sends to the
             thread.
-        tool_names (frozenset[str]): The names of the tools offered to the model.
+        tool_names (Mapping[str, str]): The own name of each tool offered to the
+            model, by the name it is offered under.
         no_auth_servers (list[SharedServer]): The list of no-auth MCP servers.
         bearer_servers (list[BearerServer]): The list of bearer MCP servers.
         resumed (Resumed | None): The answer to send with the call, when it

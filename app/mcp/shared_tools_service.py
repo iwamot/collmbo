@@ -20,7 +20,10 @@ from app.mcp.client_service import call_tool, list_all_tools
 from app.mcp.config_logic import SharedServer, build_bearer_headers
 from app.mcp.config_service import get_bearer_servers, get_no_auth_servers
 from app.mcp.oauth_tools_service import refresh_oauth_mcp_tools
-from app.mcp.tools_logic import render_tool_result, transform_mcp_spec_to_classic_tool
+from app.mcp.tools_logic import (
+    render_tool_result,
+    transform_mcp_listing_to_classic_tools,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -62,12 +65,9 @@ async def _load_server(
     except Exception:
         logger.warning("Failed to load MCP tools from %s", url, exc_info=True)
         return _Loaded([], now + SHORTEST_LISTING_SECONDS)
-    tools = [
-        transform_mcp_spec_to_classic_tool(
-            mcp_spec=tool, auth_type=auth_type, server_index=server_index
-        )
-        for tool in listing.tools
-    ]
+    tools = transform_mcp_listing_to_classic_tools(
+        mcp_specs=listing.tools, auth_type=auth_type, server_index=server_index
+    )
     return _Loaded(tools, now + listing.lifetime_seconds)
 
 
