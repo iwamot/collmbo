@@ -5,7 +5,7 @@
 name = "collmbo-deps"
 version = "0.0.0"
 description = "Dependency management only"
-requires-python = ">=3.14"
+requires-python = ">=3.15"
 dependencies = [
     "slack-bolt==1.31.2",
     "slack-sdk==3.53.0",
