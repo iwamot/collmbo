@@ -59,6 +59,7 @@ def test_opening_home_shows_the_servers_or_an_error(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(config_service, "mcp_config", normalize_mcp_config(config))
     monkeypatch.setattr(oauth_tools_service, "user_oauth_sessions", {})
     oauth_tools_service.set_user_oauth_session(PERSON, "mail", "token", ENDS)
+    oauth_tools_service.set_user_oauth_mcp_tools(PERSON, "mail", [], due_at=0.0)
     slack = HomeSlack()
 
     runs = run(

@@ -69,11 +69,13 @@ def session_tools_by_server(sessions: dict[str, dict]) -> dict[str, list[dict]]:
         sessions (dict[str, dict]): The user's sessions by server name.
 
     Returns:
-        dict[str, list[dict]]: The tools by server name.
+        dict[str, list[dict]]: The tools by server name. A server whose tools
+            are not listed yet is left out, unlike one that has none.
     """
     return {
-        server_name: session.get("tools", [])
+        server_name: session["tools"]
         for server_name, session in sessions.items()
+        if "tools" in session
     }
 
 

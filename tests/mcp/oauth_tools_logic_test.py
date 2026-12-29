@@ -67,9 +67,12 @@ def test_the_tools_of_the_sessions_are_given_by_server_and_in_a_row():
     for sessions in _signed_in(kinds):
         given = deepcopy(sessions)
         by_server = session_tools_by_server(sessions)
-        assert list(by_server) == list(given)
-        for name, session in given.items():
-            assert by_server[name] == session.get("tools", [])
+        # Tools not listed yet are not the same as no tools.
+        assert by_server == {
+            name: session["tools"]
+            for name, session in given.items()
+            if "tools" in session
+        }
         row = flatten_session_tools(sessions)
         for name in given:
             count = len(given[name].get("tools", []))
