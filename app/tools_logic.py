@@ -3,15 +3,22 @@ This module provides logical functions for tools.
 """
 
 import json
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 
+from cobito import FileOutput
 from litellm.types.utils import (
     ChatCompletionMessageCustomToolCall,
     ChatCompletionMessageToolCall,
     Message,
 )
+from mcp.types import InputRequiredResult
 
+from app.elicitation_logic import PausedCall, read_input_request, unanswerable_text
+from app.mcp.cache_logic import cache_partition
+from app.mcp.config_logic import BearerServer, SharedServer, build_bearer_headers
 from app.mcp.tools_logic import parse_mcp_tool_name
+from app.vector_store_logic import VECTOR_STORE_TOOL_NAME
 
 
 def is_mcp_tool_name(name: str) -> bool:
@@ -168,6 +175,149 @@ def decode_tool_call(
             reason=f"Invalid arguments for {name}: expected a JSON object"
         )
     return DecodedToolCall(arguments=parsed)
+
+
+@dataclass(frozen=True)
+class SearchCall:
+    """A tool call that searches the knowledge base."""
+
+    query: str
+
+
+@dataclass(frozen=True)
+class ClassicCall:
+    """A tool call that runs a function of the operator's module."""
+
+    module_name: str
+    arguments: dict
+
+
+@dataclass(frozen=True)
+class UserServerCall:
+    """A tool call to an MCP server the user signed in to."""
+
+    server_index: int
+    user_id: str
+    tool_name: str
+    arguments: dict
+
+
+@dataclass(frozen=True)
+class SharedServerCall:
+    """A tool call to an MCP server Collmbo calls on behalf of every user."""
+
+    server: SharedServer
+    # The credential the headers carry.
+    partition: str
+    tool_name: str
+    arguments: dict
+    # They can hold a token, which is not to be shown.
+    headers: dict[str, str] | None = field(default=None, repr=False)
+
+
+def route_tool_call(
+    *,
+    name: str,
+    arguments: str,
+    tool_names: frozenset[str],
+    no_auth_servers: Sequence[SharedServer],
+    bearer_servers: Sequence[BearerServer],
+    tools_module_name: str | None,
+    user_id: str | None,
+    env: Mapping[str, str],
+) -> RejectedToolCall | SearchCall | ClassicCall | UserServerCall | SharedServerCall:
+    """
+    Decide where a tool call from the model goes, and with what.
+
+    Args:
+        name (str): The tool name the model called.
+        arguments (str): The raw JSON arguments from the model.
+        tool_names (frozenset[str]): The names of the tools offered to the model.
+        no_auth_servers (Sequence[SharedServer]): The no-auth MCP servers.
+        bearer_servers (Sequence[BearerServer]): The bearer MCP servers.
+        tools_module_name (str | None): The operator's module of tools.
+        user_id (str | None): The user the call is made for.
+        env (Mapping[str, str]): Environment mapping to resolve tokens from.
+
+    Returns:
+        RejectedToolCall | SearchCall | ClassicCall | UserServerCall |
+        SharedServerCall: The call to make, or the reason it is rejected.
+    """
+    decoded = decode_tool_call(name=name, arguments=arguments, tool_names=tool_names)
+    if isinstance(decoded, RejectedToolCall):
+        return decoded
+    if name == VECTOR_STORE_TOOL_NAME:
+        return SearchCall(query=decoded.arguments.get("query", ""))
+    spec_name, auth_type, server_index = parse_mcp_tool_name(name)
+    if auth_type == "none":
+        server = no_auth_servers[server_index]
+        return SharedServerCall(
+            server=server,
+            partition=cache_partition(auth_type, server["name"], None),
+            tool_name=spec_name,
+            arguments=decoded.arguments,
+        )
+    if auth_type == "bearer":
+        bearer_server = bearer_servers[server_index]
+        return SharedServerCall(
+            server=bearer_server,
+            partition=cache_partition(auth_type, bearer_server["name"], None),
+            tool_name=spec_name,
+            arguments=decoded.arguments,
+            headers=build_bearer_headers(bearer_server, env),
+        )
+    if auth_type == "user_federation" and user_id:
+        return UserServerCall(
+            server_index=server_index,
+            user_id=user_id,
+            tool_name=spec_name,
+            arguments=decoded.arguments,
+        )
+    if not auth_type and tools_module_name is not None:
+        return ClassicCall(module_name=tools_module_name, arguments=decoded.arguments)
+    return RejectedToolCall(reason=f"Unknown tool: {name}")
+
+
+@dataclass(frozen=True)
+class ToolAnswer:
+    """What a tool call is answered with."""
+
+    content: str
+    # The files the call sends to the thread.
+    files: Sequence[FileOutput] = ()
+    # Whose request for the user's input was not asked, and why.
+    not_asked: str | None = None
+
+
+def answer_from_server(
+    outcome: tuple[str, list[FileOutput]] | InputRequiredResult,
+    *,
+    tool_call: ChatCompletionMessageToolCall,
+    server_name: str,
+) -> ToolAnswer | PausedCall:
+    """
+    Read what an MCP server gave as the answer to the call, or as a pause.
+
+    Args:
+        outcome (tuple[str, list[FileOutput]] | InputRequiredResult): The
+            response for the model and the files for the thread, or the
+            server's request for the user's input.
+        tool_call (ChatCompletionMessageToolCall): The call.
+        server_name (str): The server's name, to show who asks.
+
+    Returns:
+        ToolAnswer | PausedCall: The answer, which tells the model when the
+            user could not be asked; or the call, when the user is to be asked.
+    """
+    if not isinstance(outcome, InputRequiredResult):
+        content, files = outcome
+        return ToolAnswer(content=content, files=files)
+    asked = read_input_request(outcome, tool_call=tool_call, server_name=server_name)
+    if isinstance(asked, PausedCall):
+        return asked
+    return ToolAnswer(
+        content=unanswerable_text(asked), not_asked=f"{server_name}'s input: {asked}"
+    )
 
 
 def format_rejected_tool_calls(reasons: list[str]) -> str:

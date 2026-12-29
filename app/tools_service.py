@@ -12,18 +12,16 @@ from types import ModuleType
 
 from cobito import FileOutput, ToolResult, ToolUse
 from litellm.types.utils import ChatCompletionMessageToolCall
-from mcp.types import ElicitResult, InputRequiredResult, InputResponses
 
 from app.elicitation_logic import (
     Paused,
     PausedCall,
     Resumed,
-    read_input_request,
+    resumed_inputs,
     unanswerable_text,
 )
 from app.env import TOOLS_MODULE_NAME
-from app.mcp.cache_logic import cache_partition
-from app.mcp.config_logic import BearerServer, SharedServer, build_bearer_headers
+from app.mcp.config_logic import BearerServer, SharedServer
 from app.mcp.config_service import (
     get_bearer_servers,
     get_no_auth_servers,
@@ -39,12 +37,16 @@ from app.mcp.shared_tools_service import (
     get_shared_mcp_tools,
     process_shared_mcp_tool_call,
 )
-from app.mcp.tools_logic import parse_mcp_tool_name
 from app.message_logic import build_tool_message
 from app.tools_logic import (
+    ClassicCall,
     RejectedToolCall,
-    decode_tool_call,
-    is_mcp_tool_name,
+    SearchCall,
+    SharedServerCall,
+    ToolAnswer,
+    UserServerCall,
+    answer_from_server,
+    route_tool_call,
     split_classic_tools_by_mcp_collision,
     split_classic_tools_by_reserved_name,
     tool_display_name,
@@ -248,119 +250,78 @@ async def process_tool_call(
         for input the user is to be asked; or None when it was answered.
     """
     tool_name = tool_call.function.name or ""
-    decoded = decode_tool_call(
+    route = route_tool_call(
         name=tool_name,
         arguments=tool_call.function.arguments,
         tool_names=tool_names,
+        no_auth_servers=no_auth_servers,
+        bearer_servers=bearer_servers,
+        tools_module_name=TOOLS_MODULE_NAME,
+        user_id=user_id,
+        env=os.environ,
     )
-    if isinstance(decoded, RejectedToolCall):
-        logger.warning("Rejected tool call %s: %s", tool_call.id, decoded.reason)
-        messages.append(
-            build_tool_message(
-                tool_call_id=tool_call.id,
-                name=tool_name,
-                content=decoded.reason,
+    rejected: str | None = None
+    match route:
+        case RejectedToolCall(reason=rejected):
+            logger.warning("Rejected tool call %s: %s", tool_call.id, rejected)
+            answer = ToolAnswer(content=rejected)
+        case SearchCall(query=query):
+            answer = ToolAnswer(content=await run_vector_store_search(query))
+        case ClassicCall(module_name=module_name, arguments=arguments):
+            tools_module = import_module(module_name)
+            # Classic tools are plain functions; one that blocks must not hold up
+            # the other replies the event loop is serving.
+            response = await asyncio.to_thread(
+                process_classic_tool_call,
+                tools_module=tools_module,
+                tool_name=tool_name,
+                arguments=arguments,
             )
-        )
-        return decoded.reason
-    arguments = decoded.arguments
-
-    if tool_name == VECTOR_STORE_TOOL_NAME:
-        tool_response = await run_vector_store_search(arguments.get("query", ""))
-        tool_message = build_tool_message(
-            tool_call_id=tool_call.id,
-            name=tool_name,
-            content=tool_response,
-        )
-        messages.append(tool_message)
-        return None
-
-    if not is_mcp_tool_name(tool_name) and TOOLS_MODULE_NAME is not None:
-        tools_module = import_module(TOOLS_MODULE_NAME)
-        # Classic tools are plain functions; one that blocks must not hold up
-        # the other replies the event loop is serving.
-        tool_response = await asyncio.to_thread(
-            process_classic_tool_call,
-            tools_module=tools_module,
-            tool_name=tool_name,
-            arguments=arguments,
-        )
-        tool_message = build_tool_message(
-            tool_call_id=tool_call.id,
-            name=tool_name,
-            content=tool_response,
-        )
-        messages.append(tool_message)
-        return None
-
-    spec_name, auth_type, server_index = parse_mcp_tool_name(tool_name)
-    input_responses: InputResponses | None = (
-        None
-        if resumed is None
-        else {
-            key: ElicitResult.model_validate(response)
-            for key, response in resumed.input_responses.items()
-        }
-    )
-    request_state = None if resumed is None else resumed.request_state
-
-    if auth_type == "user_federation" and user_id:
-        server_name = get_oauth_server(server_index)["name"]
-        outcome = await process_oauth_mcp_tool_call(
-            tool_name=spec_name,
-            arguments=arguments,
-            user_id=user_id,
-            server_index=server_index,
-            input_responses=input_responses,
-            request_state=request_state,
-        )
-    else:
-        server = (
-            bearer_servers[server_index]
-            if auth_type == "bearer"
-            else no_auth_servers[server_index]
-        )
-        server_name = server["name"]
-        outcome = await process_shared_mcp_tool_call(
-            server_url=server["url"],
-            tool_name=spec_name,
-            arguments=arguments,
-            upload_files=server["upload_files"],
-            partition=cache_partition(auth_type, server_name, None),
-            headers=(
-                build_bearer_headers(bearer_servers[server_index], os.environ)
-                if auth_type == "bearer"
-                else None
-            ),
-            input_responses=input_responses,
-            request_state=request_state,
-        )
-
-    if isinstance(outcome, InputRequiredResult):
-        asked = read_input_request(
-            outcome, tool_call=tool_call, server_name=server_name
-        )
-        if isinstance(asked, PausedCall):
-            return asked
-        logger.warning("Did not ask for %s's input: %s", server_name, asked)
-        messages.append(
-            build_tool_message(
-                tool_call_id=tool_call.id,
-                name=tool_name,
-                content=unanswerable_text(asked),
+            answer = ToolAnswer(content=response)
+        case UserServerCall():
+            input_responses, request_state = resumed_inputs(resumed)
+            outcome = await process_oauth_mcp_tool_call(
+                tool_name=route.tool_name,
+                arguments=route.arguments,
+                user_id=route.user_id,
+                server_index=route.server_index,
+                input_responses=input_responses,
+                request_state=request_state,
             )
-        )
-        return None
-    tool_response, tool_files = outcome
-    files.extend(tool_files)
+            answer = answer_from_server(
+                outcome,
+                tool_call=tool_call,
+                server_name=get_oauth_server(route.server_index)["name"],
+            )
+        case SharedServerCall(server=server):
+            input_responses, request_state = resumed_inputs(resumed)
+            outcome = await process_shared_mcp_tool_call(
+                server_url=server["url"],
+                tool_name=route.tool_name,
+                arguments=route.arguments,
+                upload_files=server["upload_files"],
+                partition=route.partition,
+                headers=route.headers,
+                input_responses=input_responses,
+                request_state=request_state,
+            )
+            answer = answer_from_server(
+                outcome, tool_call=tool_call, server_name=server["name"]
+            )
+
+    if isinstance(answer, PausedCall):
+        return answer
+    if answer.not_asked is not None:
+        logger.warning("Did not ask for %s", answer.not_asked)
+    files.extend(answer.files)
     messages.append(
         build_tool_message(
             tool_call_id=tool_call.id,
             name=tool_name,
-            content=tool_response,
+            content=answer.content,
         )
     )
-    return None
+    return rejected
 
 
 def process_classic_tool_call(

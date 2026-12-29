@@ -31,7 +31,7 @@ from cobito import (
     show_form_problems,
 )
 from litellm.types.utils import ChatCompletionMessageToolCall
-from mcp.types import InputRequiredResult
+from mcp.types import ElicitResult, InputRequiredResult, InputResponses
 
 # The message metadata event that holds a paused reply.
 ELICITATION_EVENT_TYPE = "collmbo_elicitation"
@@ -442,6 +442,30 @@ def answered_blocks(
 
 def _only_urls(questions: Sequence[Question]) -> bool:
     return all(question.url is not None for question in questions)
+
+
+def resumed_inputs(
+    resumed: Resumed | None,
+) -> tuple[InputResponses | None, str | None]:
+    """
+    Read the answer a paused call goes on with as its server takes it.
+
+    Args:
+        resumed (Resumed | None): The answer, or None for a call that did
+            not pause.
+
+    Returns:
+        tuple[InputResponses | None, str | None]: The answer to each question
+            by its key, and the state the server gave; None for both when
+            the call did not pause.
+    """
+    if resumed is None:
+        return None, None
+    responses: InputResponses = {
+        key: ElicitResult.model_validate(response)
+        for key, response in resumed.input_responses.items()
+    }
+    return responses, resumed.request_state
 
 
 def unanswerable_text(reason: str) -> str:
