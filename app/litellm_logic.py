@@ -117,8 +117,8 @@ class Turn:
 
     # The assistant message, as the conversation keeps it.
     message: dict
-    # The calls to run before the next turn; None when the reply ends here.
-    tool_calls: list[ChatCompletionMessageToolCall] | None = None
+    # The calls to run before the next turn; the reply ends here without any.
+    tool_calls: list[ChatCompletionMessageToolCall] = field(default_factory=list)
     # The calls that are not to functions, which nothing can run.
     skipped: list[ChatCompletionMessageCustomToolCall] = field(default_factory=list)
 
@@ -136,7 +136,9 @@ def read_turn(text: str, chunks: list) -> Turn:
     """
     message = build_assistant_message(text)
     response_message = extract_message_from_chunks(chunks)
-    if response_message is None or response_message.tool_calls is None:
+    # LiteLLM gives an empty list when the chunks carried one, and None when
+    # they carried nothing; the turn calls no tool either way.
+    if response_message is None or not response_message.tool_calls:
         return Turn(message=message)
     message["tool_calls"] = response_message.model_dump()["tool_calls"]
     # Claude goes on from its thinking only when it is sent back as it came.
