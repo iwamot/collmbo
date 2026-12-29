@@ -11,7 +11,6 @@ import logging
 import os
 import re
 import signal
-import warnings
 
 import boto3
 from cobito import (
@@ -64,10 +63,6 @@ async def main() -> None:
     logging.getLogger("app").setLevel(ENV.log_level)
     logging.getLogger("cobito").setLevel(ENV.log_level)
     logger.setLevel(ENV.log_level)
-
-    # Suppress litellm's PydanticSerializationUnexpectedValue warnings
-    # https://github.com/BerriAI/litellm/issues/17631
-    warnings.filterwarnings("ignore", message="Pydantic serializer warnings")
 
     app = create_bolt_app(slack_bot_token)
     app.client.retry_handlers.append(AsyncRateLimitErrorRetryHandler(max_retry_count=2))
