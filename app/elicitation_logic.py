@@ -501,22 +501,29 @@ def unanswerable_text(reason: str) -> str:
     )
 
 
-def replies_until(replies: Sequence[dict], until_ts: str) -> list[dict]:
+def replies_between(
+    replies: Sequence[dict], *, from_ts: str | None, until_ts: str
+) -> list[dict]:
     """
-    Keep the replies a paused reply was answering: those up to its last one.
+    Keep the replies a paused reply was answering: those the model was sent.
 
-    What came after (the reply itself, the question, people's posts while
-    it waited) is not part of the conversation it goes on with.
+    What came before was more than the model takes. What came after (the
+    reply itself, the question, people's posts while it waited) is not part
+    of the conversation it goes on with.
 
     Args:
         replies (Sequence[dict]): The thread's replies.
+        from_ts (str | None): The ts of the first reply the model was sent;
+            None when the paused reply does not say, which keeps them from
+            the start.
         until_ts (str): The ts of the last reply it was answering.
 
     Returns:
-        list[dict]: The replies up to and including that one.
+        list[dict]: The replies from the first to the last, both included.
     """
+    since = Decimal(0) if from_ts is None else Decimal(from_ts)
     until = Decimal(until_ts)
-    return [reply for reply in replies if Decimal(reply["ts"]) <= until]
+    return [reply for reply in replies if since <= Decimal(reply["ts"]) <= until]
 
 
 def paused_metadata(payload: dict) -> dict:

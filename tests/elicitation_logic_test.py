@@ -35,7 +35,7 @@ from app.elicitation_logic import (
     read_input_request,
     read_paused_metadata,
     read_questions,
-    replies_until,
+    replies_between,
     resumed_inputs,
     resumed_tool_calls,
     show_problems,
@@ -622,21 +622,30 @@ def test_the_model_is_told_why_nobody_was_asked():
         )
 
 
-def test_the_replies_kept_are_those_up_to_the_last_one_being_answered():
+def test_the_replies_kept_are_those_from_the_first_sent_to_the_last():
     # Seconds and microseconds; as text, 10 comes before 9.
     times = [(1, 100), (1, 200), (1, 300), (9, 999_999), (10, 0), (10, 1)]
     replies = [{"ts": f"{s}.{us:06}", "text": f"{s} {us}"} for s, us in times]
     given = deepcopy(replies)
-    untils = [*times, (0, 0), (1, 150), (9, 500_000), (100, 0)]
-    for until, short in product(untils, [False, True]):
-        text = f"{until[0]}.{until[1]:06}"
-        if short:
-            # The same time, written without the zeros at its end.
-            text = text.rstrip("0").rstrip(".")
-        assert replies_until(replies, text) == [
-            reply for reply, time in zip(replies, times, strict=True) if time <= until
-        ], text
+    ends = [*times, (0, 0), (1, 150), (9, 500_000), (100, 0)]
+    for since, until, short in product([None, *ends], ends, [False, True]):
+        first, last = (
+            None if end is None else _written(*end, short=short)
+            for end in (since, until)
+        )
+        assert last is not None
+        assert replies_between(replies, from_ts=first, until_ts=last) == [
+            reply
+            for reply, time in zip(replies, times, strict=True)
+            if (since is None or since <= time) and time <= until
+        ], (first, last)
         assert replies == given
+
+
+def _written(seconds: int, micros: int, *, short: bool) -> str:
+    text = f"{seconds}.{micros:06}"
+    # The same time can be written without the zeros at its end.
+    return text.rstrip("0").rstrip(".") if short else text
 
 
 EVENT = "collmbo_elicitation"
