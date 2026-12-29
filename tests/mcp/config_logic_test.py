@@ -10,6 +10,7 @@ from app.mcp.config_logic import (
     DEFAULT_AUTH_SESSION_DURATION_MINUTES,
     DEFAULT_WORKLOAD_NAME,
     BearerServer,
+    _with_values,
     build_bearer_headers,
     get_bearer_servers_from_config,
     get_no_auth_servers_from_config,
@@ -209,3 +210,22 @@ def test_a_servers_key_with_no_value_is_the_same_as_one_left_out():
             left_out,
             server,
         ]
+
+
+def test_only_the_keys_written_without_a_value_are_left_out():
+    # What YAML reads a value as. Only null says that none was written: an empty
+    # one, a zero and a false were, and so was what holds a null.
+    null = (None, False)
+    given = ["", 0, False, [], {}, "x", [None], {"key": None}]
+    values = [null, *((value, True) for value in given)]
+    names = ("url", "日本", "")
+    for size in range(len(names) + 1):
+        for written in product(values, repeat=size):
+            keys = {name: value for name, (value, _) in zip(names, written)}
+            before = deepcopy(keys)
+            stays = [
+                (name, value) for name, (value, kept) in zip(names, written) if kept
+            ]
+            # As text, so that False and 0 are told apart.
+            assert repr(list(_with_values(keys).items())) == repr(stays)
+            assert keys == before
