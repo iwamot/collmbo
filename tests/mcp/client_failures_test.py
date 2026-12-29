@@ -14,7 +14,8 @@ tool failed or a request did. This holds too for a tool that first answers
 that it is still working, which has the call sent again, and for a tool whose
 arguments the server came to route by after its tools were listed: the call
 is refused for the headers it lacks, the tools are listed again, and the call
-is sent again.
+is sent again. And it holds for a tool whose answer is not in the shape it was
+listed with: the answer is given as it came.
 """
 
 from __future__ import annotations
@@ -72,6 +73,7 @@ clock = Clock()
 AT_ONCE = "answers at once"
 WORKS_FIRST = "works first"
 STALE = "refused for a stale listing"
+RESHAPED = "answers in another shape than listed"
 
 
 def server_that(mode: str) -> MCPServer:
@@ -96,7 +98,12 @@ def server_that(mode: str) -> MCPServer:
         """Tell the time."""
         return clock.read()
 
-    server.add_tool(now_routed if mode == STALE else now, name="now")
+    def now_reshaped(zone: str) -> CallToolResult:
+        """Tell the time."""
+        return CallToolResult(content=[TextContent(type="text", text=clock.read())])
+
+    tools = {STALE: now_routed, RESHAPED: now_reshaped}
+    server.add_tool(tools.get(mode, now), name="now")
     return server
 
 
@@ -374,15 +381,16 @@ def test_a_call_refused_for_its_headers_is_sent_once_more_with_the_tools_listed_
     )
 
 
-@pytest.mark.parametrize("mode", [AT_ONCE, WORKS_FIRST, STALE])
+@pytest.mark.parametrize("mode", [AT_ONCE, WORKS_FIRST, STALE, RESHAPED])
 def test_a_call_gives_one_result_unless_its_session_cannot_be_opened(
     mode: str, servers: Servers, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setattr(client_service, "STATE_ONLY_WAIT_SECONDS", 0)
     kept = type(client_service._LISTINGS)()
     monkeypatch.setattr(client_service, "_LISTINGS", kept)
-    if mode == STALE:
-        # Listed before the server came to route calls by the argument.
+    if mode in (STALE, RESHAPED):
+        # Listed before the server came to route calls by the argument, or to
+        # answer without the structured content its tool was listed with.
         async def list_them() -> None:
             await on_a_server(servers, AT_ONCE)()
             await list_all_tools(URL, None, PARTITION)
@@ -425,7 +433,7 @@ def test_a_call_gives_one_result_unless_its_session_cannot_be_opened(
         method(sending.args[1])
         for sending in happy.calls(to=httpx2.ASGITransport.handle_async_request)
     ]
-    assert sent.count("tools/call") == (1 if mode == AT_ONCE else 2)
+    assert sent.count("tools/call") == (2 if mode in (WORKS_FIRST, STALE) else 1)
     if mode == STALE:
         first = sent.index("tools/call")
         assert sent[first + 1 :] == ["tools/list", "tools/call"]
