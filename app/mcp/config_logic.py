@@ -167,22 +167,27 @@ def normalize_mcp_config(raw_mcp_config: dict | None) -> dict:
     """
     Normalize MCP configuration data with default values.
 
+    A key written without a value (`servers:`), which YAML reads as null,
+    means the same as a key left out, whether of the file or of a server.
+
     Args:
         raw_mcp_config (Optional[dict]): Raw configuration data from YAML, or None.
 
     Returns:
         dict: Normalized configuration with required keys and default values.
+            Every key it has, and every key of its servers, has a value.
     """
-    if raw_mcp_config is None:
-        raw_mcp_config = {}
+    config = _with_values(raw_mcp_config or {})
     return {
-        "servers": raw_mcp_config.get("servers", []),
-        "auth_session_duration_minutes": raw_mcp_config.get(
+        "servers": [_with_values(server) for server in config.get("servers", [])],
+        "auth_session_duration_minutes": config.get(
             "auth_session_duration_minutes", DEFAULT_AUTH_SESSION_DURATION_MINUTES
         ),
-        "workload_name": raw_mcp_config.get("workload_name", DEFAULT_WORKLOAD_NAME),
-        "agentcore_region": raw_mcp_config.get(
-            "agentcore_region", DEFAULT_AGENTCORE_REGION
-        ),
-        "oauth_callback_url": raw_mcp_config.get("oauth_callback_url", ""),
+        "workload_name": config.get("workload_name", DEFAULT_WORKLOAD_NAME),
+        "agentcore_region": config.get("agentcore_region", DEFAULT_AGENTCORE_REGION),
+        "oauth_callback_url": config.get("oauth_callback_url", ""),
     }
+
+
+def _with_values(keys: dict) -> dict:
+    return {key: value for key, value in keys.items() if value is not None}
