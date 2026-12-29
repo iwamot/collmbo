@@ -17,7 +17,10 @@ from app.mcp.oauth_tools_logic import (
     needs_tool_refresh,
     reauthorization_required_error,
 )
-from app.mcp.tools_logic import render_tool_result, transform_mcp_spec_to_classic_tool
+from app.mcp.tools_logic import (
+    render_tool_result,
+    transform_mcp_listing_to_classic_tools,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -138,8 +141,6 @@ async def fetch_mcp_oauth_tools(
     Returns:
         list[dict]: List of available tools.
     """
-    tools = []
-
     # Get server configuration for additional headers
     server_index = get_oauth_server_index(server_name)
     if server_index is None:
@@ -153,13 +154,11 @@ async def fetch_mcp_oauth_tools(
         server_url, headers, cache_partition("user_federation", server_name, user_id)
     )
 
-    for mcp_tool in listing.tools:
-        classic_tool = transform_mcp_spec_to_classic_tool(
-            mcp_spec=mcp_tool,
-            auth_type="user_federation",
-            server_index=server_index,
-        )
-        tools.append(classic_tool)
+    tools = transform_mcp_listing_to_classic_tools(
+        mcp_specs=listing.tools,
+        auth_type="user_federation",
+        server_index=server_index,
+    )
 
     set_user_oauth_mcp_tools(
         user_id=user_id,

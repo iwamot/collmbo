@@ -23,6 +23,7 @@ from mcp.types import (
 )
 
 from app.mcp.tools_logic import (
+    OWN_NAME_KEY,
     TEXT_BLOB_MIME_TYPES,
     _blob_text,
     _block_file,
@@ -31,10 +32,13 @@ from app.mcp.tools_logic import (
     _file_name,
     _link_text,
     _own_text,
+    _rename_for_model,
     _structured_text,
+    assign_model_tool_names,
     build_mcp_tool_name,
     parse_mcp_tool_name,
     render_tool_result,
+    transform_mcp_listing_to_classic_tools,
     transform_mcp_spec_to_classic_tool,
 )
 
@@ -124,6 +128,108 @@ def test_a_name_reads_as_what_it_was_written_for_and_any_other_as_nothing():
         assert parse_mcp_tool_name(name) == (read_by_hand(name) or ("", "", -1)), name
 
 
+# Names the MCP specification allows (up to 128 letters, digits, `_`, `-`, and
+# `.`), and ones it only advises against, by whether every provider takes them
+# after a server's marker: OpenAI's function names and Amazon Bedrock's tool
+# names are up to 64 letters, digits, `_`, and `-`.
+KEPT_NAMES = ["getUser", "DATA_EXPORT_v2", "admin_tools_list", "a-b", "9", "x" * 60]
+REFUSED_NAMES = [
+    "admin.tools.list",
+    "admin.tools_list",
+    "admin_tools.list",
+    "Admin.tools.list",
+    ".",
+    "..",
+    "x" * 61,
+    "x" * 127 + "a",
+    "x" * 127 + "b",
+    "a." * 64,
+    "a b",
+    "a/b",
+    "日本",
+    "日木",
+    "²",
+    "line\n",
+]
+EVERY_PROVIDER = re.compile(r"[a-zA-Z0-9_-]{1,64}")
+
+
+def _built(names: list[str], auth_type: str = "none", index: int = 0) -> list[str]:
+    return [build_mcp_tool_name(name, auth_type, index) for name in names]
+
+
+def test_a_renamed_tool_has_a_name_every_provider_takes_for_each_attempt():
+    made = {
+        _rename_for_model(name, attempt): (name, attempt)
+        for name in _built(REFUSED_NAMES)
+        for attempt in range(4)
+    }
+    assert len(made) == len(REFUSED_NAMES) * 4
+    for renamed, (name, attempt) in made.items():
+        assert EVERY_PROVIDER.fullmatch(renamed), renamed
+        assert _rename_for_model(name, attempt) == renamed
+        # It is still the same server's, and reads as the tool it is.
+        assert renamed.startswith("n_0_")
+    assert _rename_for_model("n_0_admin.tools.list", 0).startswith(
+        "n_0_admin_tools_list_"
+    )
+
+
+def test_every_tool_of_a_server_has_its_own_name_that_every_provider_takes():
+    names = [*KEPT_NAMES, *REFUSED_NAMES]
+    for auth_type, index in itertools.product(AUTH_TYPES, SERVER_INDEXES[:3]):
+        built = _built(names, auth_type, index)
+        assigned = assign_model_tool_names(built)
+        assert set(assigned) == set(built)
+        assert len(set(assigned.values())) == len(built)
+        for name, given in zip(names, built, strict=True):
+            assert EVERY_PROVIDER.fullmatch(assigned[given]), name
+            assert (assigned[given] == given) is (name in KEPT_NAMES), name
+            # It still says whose tool it is.
+            assert parse_mcp_tool_name(assigned[given])[1:] == (auth_type, index)
+            # Neither the server's other tools nor their order change it.
+            assert assign_model_tool_names([given]) == {given: assigned[given]}
+        assert assign_model_tool_names(reversed(built)) == assigned
+    assert assign_model_tool_names([]) == {}
+
+
+def test_a_name_made_for_one_tool_is_not_taken_from_another_that_has_it():
+    for name in _built(REFUSED_NAMES):
+        first, second = (_rename_for_model(name, attempt) for attempt in range(2))
+        for taken in ([first], [first, second]):
+            for listed in ([name, *taken], [*taken, name]):
+                assigned = assign_model_tool_names(listed)
+                assert {assigned[own] for own in taken} == set(taken)
+                assert assigned[name] not in taken
+                assert EVERY_PROVIDER.fullmatch(assigned[name])
+
+
+def test_a_listing_is_offered_in_order_and_a_renamed_tool_keeps_its_own_name():
+    names = [*KEPT_NAMES, *REFUSED_NAMES]
+    for listed, (auth_type, short), index in itertools.product(
+        ([], names, names[::-1]), AUTH_TYPES.items(), [0, 12]
+    ):
+        specs = [
+            Tool(name=name, description=f"does {name}", input_schema={})
+            for name in listed
+        ]
+        given = deepcopy(specs)
+        tools = transform_mcp_listing_to_classic_tools(
+            mcp_specs=specs, auth_type=auth_type, server_index=index
+        )
+        assert [tool["function"]["description"] for tool in tools] == [
+            f"does {name}" for name in listed
+        ]
+        for tool, name in zip(tools, listed, strict=True):
+            offered = tool["function"]["name"]
+            assert EVERY_PROVIDER.fullmatch(offered)
+            if offered == f"{short}_{index}_{name}":
+                assert set(tool) == {"type", "function"}
+            else:
+                assert tool[OWN_NAME_KEY] == name
+        assert specs == given
+
+
 # What a schema may leave out, with what it is given then.
 SCHEMA_TYPE: list[tuple[dict, dict]] = [
     ({}, {"type": "object"}),
@@ -149,21 +255,18 @@ def test_a_tool_is_offered_under_its_name_with_its_schema_made_whole():
     for (type_, whole_type), (properties, whole_properties), rest in itertools.product(
         SCHEMA_TYPE, SCHEMA_PROPERTIES, SCHEMA_REST
     ):
-        for name, description, (auth_type, short), index in itertools.product(
-            ["test_tool", "bare_tool"],
+        for name, description, offered in itertools.product(
+            ["test_tool", "admin.tools.list"],
             [None, "", "Test tool"],
-            AUTH_TYPES.items(),
-            [0, 2],
+            ["n_0_test_tool", "u_2_renamed"],
         ):
             schema = {**type_, **properties, **rest}
             spec = Tool(name=name, description=description, input_schema=schema)
             given = deepcopy(spec)
-            assert transform_mcp_spec_to_classic_tool(
-                mcp_spec=spec, auth_type=auth_type, server_index=index
-            ) == {
+            assert transform_mcp_spec_to_classic_tool(mcp_spec=spec, name=offered) == {
                 "type": "function",
                 "function": {
-                    "name": f"{short}_{index}_{name}",
+                    "name": offered,
                     # One without a description still has one for the model.
                     "description": description or f"Tool which performs {name}",
                     "parameters": {**whole_type, **whole_properties, **rest},
