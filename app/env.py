@@ -48,7 +48,9 @@ class Env:
     llm_model: str
     # How long to wait for the model's next streamed chunk.
     llm_timeout_seconds: float
-    llm_temperature: float
+    # None leaves the temperature to the model: some models take none.
+    llm_temperature: float | None
+    # What the model may write in one turn, its thinking included.
     llm_max_tokens: int
     llm_callback_module_name: str | None
     llm_drop_params: str | None
@@ -110,8 +112,8 @@ def load_env(environ: Mapping[str, str]) -> Env:
         ),
         llm_model=_get_str(environ, "LLM_MODEL", "gpt-5.5"),
         llm_timeout_seconds=_get_positive_float(environ, "LLM_TIMEOUT_SECONDS", 30.0),
-        llm_temperature=_get_float(environ, "LLM_TEMPERATURE", 1.0),
-        llm_max_tokens=_get_positive_int(environ, "LLM_MAX_TOKENS", 2048),
+        llm_temperature=_get_float(environ, "LLM_TEMPERATURE"),
+        llm_max_tokens=_get_positive_int(environ, "LLM_MAX_TOKENS", 8000),
         llm_callback_module_name=environ.get("LLM_CALLBACK_MODULE_NAME") or None,
         llm_drop_params=environ.get("LLM_DROP_PARAMS") or None,
         log_level=_get_log_level(environ, "LOG_LEVEL"),
@@ -211,10 +213,10 @@ def _get_positive_int(environ: Mapping[str, str], name: str, default: int) -> in
     return number
 
 
-def _get_float(environ: Mapping[str, str], name: str, default: float) -> float:
+def _get_float(environ: Mapping[str, str], name: str) -> float | None:
     value = environ.get(name)
     if not value:
-        return default
+        return None
     try:
         return float(value)
     except ValueError:
@@ -222,7 +224,9 @@ def _get_float(environ: Mapping[str, str], name: str, default: float) -> float:
 
 
 def _get_positive_float(environ: Mapping[str, str], name: str, default: float) -> float:
-    number = _get_float(environ, name, default)
+    number = _get_float(environ, name)
+    if number is None:
+        return default
     if not number > 0:
         raise ValueError(f"{name} must be greater than 0, got {number}")
     return number
