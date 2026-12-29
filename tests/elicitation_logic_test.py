@@ -502,7 +502,11 @@ def test_the_problems_of_each_form_are_shown_right_under_it():
                         "elements": [
                             {
                                 "type": "mrkdwn",
-                                "text": "\n".join(f":warning: {s}" for s in said),
+                                "text": "\n".join(
+                                    f":warning: {s.replace('<x>', '&lt;x&gt;')}"
+                                    for s in said
+                                ),
+                                "verbatim": True,
                             }
                         ],
                     }
@@ -541,7 +545,9 @@ def test_an_answered_message_records_the_answer_and_who_gave_it():
                     {
                         "type": "context",
                         "block_id": f"q{i}.receipt",
-                        "elements": [{"type": "mrkdwn", "text": receipt}],
+                        "elements": [
+                            {"type": "mrkdwn", "text": receipt, "verbatim": True}
+                        ],
                     }
                 ]
             # No buttons are left to press.
