@@ -13,6 +13,7 @@ from app.env import (
     _get_bool,
     _get_float,
     _get_log_level,
+    _get_names,
     _get_pattern,
     _get_positive_float,
     _get_positive_int,
@@ -32,7 +33,7 @@ DEFAULTS = Env(
     llm_max_tokens=8000,
     llm_reasoning_effort=None,
     llm_callback_module_name=None,
-    llm_drop_params=None,
+    llm_drop_params=(),
     log_level="INFO",
     deps_log_level="INFO",
     slack_stream_buffer_size=256,
@@ -93,7 +94,11 @@ SETTINGS: dict[str, tuple[str, list[tuple[str, object]], list[tuple[str, str]]]]
     "LLM_MAX_TOKENS": ("llm_max_tokens", COUNTS, NOT_COUNTS),
     "LLM_REASONING_EFFORT": ("llm_reasoning_effort", TEXT, []),
     "LLM_CALLBACK_MODULE_NAME": ("llm_callback_module_name", TEXT, []),
-    "LLM_DROP_PARAMS": ("llm_drop_params", TEXT, []),
+    "LLM_DROP_PARAMS": (
+        "llm_drop_params",
+        [("top_p", ("top_p",)), ("user, top_p", ("user", "top_p"))],
+        [],
+    ),
     "LOG_LEVEL": ("log_level", LEVELS, NOT_LEVELS),
     "DEPS_LOG_LEVEL": ("deps_log_level", LEVELS, NOT_LEVELS),
     "SLACK_STREAM_BUFFER_SIZE": ("slack_stream_buffer_size", COUNTS, NOT_COUNTS),
@@ -207,6 +212,17 @@ def test_only_a_setting_with_a_value_under_its_old_name_is_refused():
         assert new in SETTINGS
         with pytest.raises(ValueError, match=f"^{old} is now {new}"):
             _refuse_renamed_settings({old: "x"})
+
+
+def test_names_are_read_in_order_whatever_space_and_empty_ones_are_between():
+    pieces = ["", " ", "top_p", "tools[*].strict", "a b"]
+    for name, before, after in product(NAMES, ("", " ", "\n"), ("", "  ")):
+        for environ in _unset(name):
+            assert _get_names(environ, name) == ()
+        for given in product(pieces, repeat=3):
+            text = ",".join(before + piece + after for piece in given)
+            expected = tuple(piece for piece in given if piece.strip())
+            assert _get_names({name: text}, name) == expected, text
 
 
 def test_text_is_read_as_it_is_and_the_default_stands_in_for_none():

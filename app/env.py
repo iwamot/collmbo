@@ -56,7 +56,8 @@ class Env:
     # takes is LiteLLM's to say, as they differ from model to model.
     llm_reasoning_effort: str | None
     llm_callback_module_name: str | None
-    llm_drop_params: str | None
+    # The parameters LiteLLM leaves out of what it sends.
+    llm_drop_params: tuple[str, ...]
     # Logging level for Collmbo's own loggers: the `app` package, the entry
     # point, and `cobito`, which holds Collmbo's Slack side. Dependencies
     # follow `deps_log_level` instead.
@@ -119,7 +120,7 @@ def load_env(environ: Mapping[str, str]) -> Env:
         llm_max_tokens=_get_positive_int(environ, "LLM_MAX_TOKENS", 8000),
         llm_reasoning_effort=environ.get("LLM_REASONING_EFFORT") or None,
         llm_callback_module_name=environ.get("LLM_CALLBACK_MODULE_NAME") or None,
-        llm_drop_params=environ.get("LLM_DROP_PARAMS") or None,
+        llm_drop_params=_get_names(environ, "LLM_DROP_PARAMS"),
         log_level=_get_log_level(environ, "LOG_LEVEL"),
         deps_log_level=_get_log_level(environ, "DEPS_LOG_LEVEL"),
         slack_stream_buffer_size=_get_positive_int(
@@ -191,6 +192,11 @@ def require_env(environ: Mapping[str, str], name: str) -> str:
 
 def _get_str(environ: Mapping[str, str], name: str, default: str) -> str:
     return environ.get(name) or default
+
+
+def _get_names(environ: Mapping[str, str], name: str) -> tuple[str, ...]:
+    names = (part.strip() for part in environ.get(name, "").split(","))
+    return tuple(part for part in names if part)
 
 
 def _get_queue_url(environ: Mapping[str, str], name: str) -> str | None:
