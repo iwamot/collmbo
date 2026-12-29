@@ -22,6 +22,7 @@ from app.env import (
     LLM_DROP_PARAMS,
     LLM_MAX_TOKENS,
     LLM_MODEL,
+    LLM_REASONING_EFFORT,
     LLM_TEMPERATURE,
     LLM_TIMEOUT_SECONDS,
 )
@@ -81,6 +82,7 @@ async def call_litellm_completion(
         "messages": messages,
         "max_tokens": max_tokens,
         "temperature": temperature,
+        "reasoning_effort": LLM_REASONING_EFFORT,
         "user": user,
         "stream": stream,
         # Bounds the wait for the next streamed chunk (or for the whole
