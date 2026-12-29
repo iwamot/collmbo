@@ -324,6 +324,7 @@ class Asking(TypedDict):
     reply_thread_ts: str
     waiting_ts: str
     read_replies: Callable[[], Awaitable[list[dict]]]
+    asked: bool
 
 
 def asking(slack: AskingSlack) -> Asking:
@@ -345,6 +346,7 @@ def asking(slack: AskingSlack) -> Asking:
         "reply_thread_ts": POST,
         "waiting_ts": POST,
         "read_replies": read_replies,
+        "asked": True,
     }
 
 
@@ -588,6 +590,8 @@ def test_an_answer_is_recorded_and_gone_on_with_or_its_failure_comes_out(
     # It goes on as the one who asked, and shows live to the one who answered.
     assert (reply["user_id"], reply["recipient_user_id"]) == (PERSON, COLLEAGUE)
     assert (reply["reply_thread_ts"], reply["waiting_ts"]) == (POST, ts)
+    # Whoever pressed the button is told when nothing comes of it.
+    assert reply["asked"] is True
 
     def the_failure_comes_out(result: Result):
         assert result.raised is result.failures()[0].effect

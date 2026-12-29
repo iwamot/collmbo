@@ -24,6 +24,7 @@ from footfault import Result, check, run
 
 from app import bolt_listeners
 from app.bolt_listeners import answer_queued_request
+from app.litellm_logic import EMPTY_REPLY_TEXT
 from app.mcp import config_service, oauth_tools_service
 from app.mcp.config_logic import normalize_mcp_config
 from app.tools_service import get_all_tools
@@ -55,7 +56,10 @@ OWN_TOOL = {
 }
 
 
-def test_a_request_is_answered_with_no_ones_tools(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("reply", [REPLY, ""])
+def test_a_request_is_answered_with_no_ones_tools(
+    reply: str, monkeypatch: pytest.MonkeyPatch
+):
     monkeypatch.setattr(config_service, "mcp_config", normalize_mcp_config(None))
     monkeypatch.setattr(bolt_listeners, "open_file_cache", lambda _: None)
     session = {"expires_at": int(time.time()) + 3600, "tools": [OWN_TOOL]}
@@ -65,7 +69,7 @@ def test_a_request_is_answered_with_no_ones_tools(monkeypatch: pytest.MonkeyPatc
     # Answered for the person, the same thread would offer their tools.
     assert OWN_TOOL in get_all_tools(channel=DM, user_id=PERSON)
     slack = FakeSlack()
-    model = Model(REPLY)
+    model = Model(reply)
 
     runs = run(
         answer_queued_request,
@@ -82,7 +86,9 @@ def test_a_request_is_answered_with_no_ones_tools(monkeypatch: pytest.MonkeyPatc
         reset=[slack, model, just_started(monkeypatch)],
     )
     happy = next(runs)
-    assert slack.text() == REPLY
+    # A request asks the bot itself, so a model that wrote nothing is told of.
+    whole = reply or EMPTY_REPLY_TEXT
+    assert slack.text() == whole
     assert len(happy.calls(to=litellm.acompletion)) == 1
 
     def asked(result: Result) -> list[dict[str, object]]:
@@ -111,7 +117,7 @@ def test_a_request_is_answered_with_no_ones_tools(monkeypatch: pytest.MonkeyPatc
     def the_thread_ends_with_the_whole_reply_or_a_note(result: Result):
         if result.raised is None:
             text = slack.text()
-            assert text == REPLY or any(note in text for note in NOTES), text
+            assert text == whole or any(note in text for note in NOTES), text
 
     check(
         runs,

@@ -4,6 +4,7 @@ This module contains logic for handling Slack events and interactions.
 
 from collections.abc import Collection
 
+from cobito import is_post_in_dm, is_post_mentioned
 from slack_bolt.context.base_context import BaseContext
 from slack_bolt.request.payload_utils import is_event
 
@@ -24,6 +25,24 @@ def should_skip_event(body: dict, payload: dict) -> bool:
         and payload.get("type") == "message"
         and payload.get("subtype") in ["message_changed", "message_deleted"]
     )
+
+
+def is_asked_directly(payload: dict, *, bot_user_id: str | None) -> bool:
+    """
+    Tell whether a post turns to the bot itself.
+
+    The bot answers every post in a thread it is part of, and people talk to
+    each other there too. A mention or a DM leaves no doubt that whoever posted
+    waits for the bot.
+
+    Args:
+        payload (dict): The Slack post payload.
+        bot_user_id (str | None): The bot's own user ID.
+
+    Returns:
+        bool: True if the post mentions the bot or is in a DM with it.
+    """
+    return is_post_mentioned(bot_user_id, payload) or is_post_in_dm(payload)
 
 
 def extract_user_id_from_context(context: BaseContext) -> str | None:

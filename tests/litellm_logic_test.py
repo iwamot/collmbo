@@ -23,7 +23,9 @@ from app.litellm_logic import (
     is_model_timeout,
     is_reasoning_chunk,
     is_unanswered,
+    needs_empty_reply_note,
     read_chunk,
+    read_finish_reason,
     read_turn,
     without_thinking,
 )
@@ -78,14 +80,14 @@ def test_a_chunk_is_the_last_when_it_says_why_the_reply_ended():
 
 
 def test_a_turn_shows_its_text_in_order_and_that_it_thinks_once():
-    said = list(product(["", "Hello", "日本\n"], REASONINGS))
+    said = list(product(["", "\n\n", "Hello", "日本\n"], REASONINGS))
     chunks = [_chunk(_delta(content, why, False)) for content, why in said]
     for size in range(1, 4):
         for picked in product(range(len(said)), repeat=size):
             thinking, text = False, ""
             events: list[Thinking | TextDelta] = []
             for i in picked:
-                reading = read_chunk(chunks[i], thinking=thinking)
+                reading = read_chunk(chunks[i], thinking=thinking, said=text)
                 thinking = reading.thinking
                 text += reading.text
                 events += reading.events
@@ -94,7 +96,9 @@ def test_a_turn_shows_its_text_in_order_and_that_it_thinks_once():
             shown = [event for event in events if isinstance(event, TextDelta)]
             # Empty text would close the thinking task.
             assert all(event.text for event in shown)
-            assert "".join(event.text for event in shown) == whole
+            # Blank text alone would leave a blank message.
+            words = whole if whole.strip() else ""
+            assert "".join(event.text for event in shown) == words
             thoughts = [i for i in picked if said[i][1] is not None]
             started = [event for event in events if isinstance(event, Thinking)]
             assert [event.thinking_id for event in started] == [
@@ -107,7 +111,7 @@ def test_a_turn_shows_its_text_in_order_and_that_it_thinks_once():
                 )
                 ahead = events[: events.index(started[0])]
                 assert "".join(e.text for e in ahead if isinstance(e, TextDelta)) == (
-                    before
+                    before if before.strip() else ""
                 )
 
 
@@ -118,9 +122,9 @@ def test_a_turn_is_read_until_a_chunk_with_text_ends_it():
         chunk = _chunk(_delta(content, reasoning, False), finish)
         # The usage can follow an end that carries no text.
         ends = finish is not None and content is not None
-        assert read_chunk(chunk, thinking=thinking).last is ends, chunk
+        assert read_chunk(chunk, thinking=thinking, said="").last is ends, chunk
     for chunk, thinking in product(EMPTY, [False, True]):
-        reading = read_chunk(chunk, thinking=thinking)
+        reading = read_chunk(chunk, thinking=thinking, said="")
         assert reading.events == ()
         assert (reading.text, reading.thinking, reading.last) == ("", thinking, False)
 
@@ -219,6 +223,50 @@ def test_only_a_turn_with_nothing_in_it_and_no_end_was_never_answered():
         ]
         never = not text and not calls and not finished
         assert is_unanswered(read_turn(text, chunks), finished=finished) is never
+
+
+def test_a_turns_finish_reason_is_the_one_a_chunk_gives():
+    # Text before the end, and the usage and nothing after it.
+    before = [_chunk(Delta(content="Hello")), *EMPTY]
+    for reason, ahead, after in product(FINISHES, range(4), range(3)):
+        chunks = [*before[:ahead], _chunk(Delta(), reason), *EMPTY[:after]]
+        assert read_finish_reason(chunks) == reason
+    assert read_finish_reason([]) is None
+
+
+def test_a_reply_with_nothing_in_it_is_noted_unless_it_may_be_meant():
+    def says(content: str) -> dict:
+        return {"role": "assistant", "content": content}
+
+    # A tool's answer is not shown in the thread.
+    used_tool = {"role": "tool", "tool_call_id": "c0", "content": "It is noon."}
+    silent = [
+        [says("")],
+        [says("\n\n")],
+        [says(""), used_tool, says("")],
+        [says(" \n"), used_tool, says("\t")],
+    ]
+    spoken = [
+        [says("Hello")],
+        [says("Let me look."), used_tool, says("")],
+        [says(""), used_tool, says("日本\n")],
+    ]
+    cut = ["length", "content_filter", "tool_calls", None]
+    for sent_file, reason, asked in product(
+        [False, True], ["stop", *cut], [False, True]
+    ):
+        end = {"sent_file": sent_file, "finish_reason": reason, "asked": asked}
+        for turn in spoken:
+            assert not needs_empty_reply_note(turn, **end), (turn, end)
+        for turn in silent:
+            noted = needs_empty_reply_note(turn, **end)
+            if sent_file:
+                assert not noted, (turn, end)
+            elif reason in cut:
+                assert noted, (turn, end)
+            else:
+                # The model may have chosen silence, but not to who asked it.
+                assert noted is asked, (turn, end)
 
 
 def test_only_the_model_not_answering_in_time_is_a_model_timeout():
