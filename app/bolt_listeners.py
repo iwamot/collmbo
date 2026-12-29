@@ -73,7 +73,7 @@ from app.home_tab_logic import (
     extract_enable_server_index,
 )
 from app.home_tab_service import update_home_tab
-from app.litellm_logic import is_model_timeout
+from app.litellm_logic import is_model_timeout, without_thinking
 from app.litellm_service import stream_reply_events
 from app.mcp.oauth_control_service import (
     cancel_user_oauth_polling,
@@ -335,7 +335,7 @@ async def answer_in_thread(
                     "user_id": user_id,
                     "until_ts": until_ts,
                     "request": None if request is None else asdict(request),
-                    "turn": turn_so_far,
+                    "turn": without_thinking(turn_so_far),
                     "tool_calls": list(call.tool_calls),
                     "server": call.server_name,
                     "result": call.result,

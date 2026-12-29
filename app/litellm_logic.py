@@ -139,8 +139,31 @@ def read_turn(text: str, chunks: list) -> Turn:
     if response_message is None or response_message.tool_calls is None:
         return Turn(message=message)
     message["tool_calls"] = response_message.model_dump()["tool_calls"]
+    # Claude goes on from its thinking only when it is sent back as it came.
+    thinking_blocks = getattr(response_message, "thinking_blocks", None)
+    if thinking_blocks:
+        message["thinking_blocks"] = thinking_blocks
     tool_calls, skipped = split_tool_calls(response_message)
     return Turn(message=message, tool_calls=tool_calls, skipped=skipped)
+
+
+def without_thinking(messages: list[dict]) -> list[dict]:
+    """
+    Leave the model's thinking out of a turn kept for later.
+
+    Claude refuses thinking sent back after other tools or messages than it
+    had when it thought, and those can change by the time a reply goes on.
+
+    Args:
+        messages (list[dict]): The turn's messages.
+
+    Returns:
+        list[dict]: The messages, without the thinking.
+    """
+    return [
+        {key: value for key, value in message.items() if key != "thinking_blocks"}
+        for message in messages
+    ]
 
 
 def is_model_timeout(error: BaseException) -> bool:

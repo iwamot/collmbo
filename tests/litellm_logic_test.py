@@ -3,6 +3,10 @@ from itertools import product
 import litellm
 from cobito import TextDelta, Thinking
 from litellm.exceptions import MidStreamFallbackError
+from litellm.types.llms.openai import (
+    ChatCompletionRedactedThinkingBlock,
+    ChatCompletionThinkingBlock,
+)
 from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
     Delta,
@@ -19,6 +23,7 @@ from app.litellm_logic import (
     is_reasoning_chunk,
     read_chunk,
     read_turn,
+    without_thinking,
 )
 
 CONTENTS = [None, "", "Hello", "17", "日本\n"]
@@ -150,6 +155,39 @@ def test_a_turn_ends_the_reply_unless_it_calls_tools():
         assert [
             (c["id"], c["function"]["name"]) for c in turn.message["tool_calls"]
         ] == [(call.id, call.function.name) for call in turn.tool_calls]
+
+
+def test_a_turn_that_calls_tools_keeps_its_thinking_and_one_kept_for_later_does_not():
+    blocks: list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock] = [
+        ChatCompletionThinkingBlock(
+            type="thinking", thinking=thought, signature=signature
+        )
+        for thought, signature in [("", "c2ln"), ("Let me see.", "c2lnMg==")]
+    ]
+    for size, text, calls in product(range(3), ["", "Hello"], [False, True]):
+        chunks = [
+            *(
+                _chunk(Delta(role="assistant", content="", thinking_blocks=[block]))
+                for block in blocks[:size]
+            ),
+            _chunk(Delta(role="assistant", content=text)),
+            *([_call_chunk(0, "tool")] if calls else []),
+            _chunk(Delta(), "tool_calls" if calls else "stop"),
+        ]
+        message = read_turn(text, chunks).message
+        kept = [
+            (block["thinking"], block["signature"])
+            for block in message.get("thinking_blocks", [])
+        ]
+        assert kept == [
+            (block.get("thinking"), block.get("signature"))
+            for block in blocks[:size]
+            if calls
+        ]
+        before = dict(message)
+        [later] = without_thinking([message])
+        assert later == {k: v for k, v in before.items() if k != "thinking_blocks"}
+        assert message == before
 
 
 def test_only_the_model_not_answering_in_time_is_a_model_timeout():
