@@ -444,6 +444,23 @@ def _only_urls(questions: Sequence[Question]) -> bool:
     return all(question.url is not None for question in questions)
 
 
+def resumed_tool_calls(resumed: Resumed | None) -> list[ChatCompletionMessageToolCall]:
+    """
+    List the tool calls a paused reply goes on with.
+
+    Args:
+        resumed (Resumed | None): The answer, or None for a reply that did
+            not pause.
+
+    Returns:
+        list[ChatCompletionMessageToolCall]: The paused call first, then the
+            ones after it; none when the reply did not pause.
+    """
+    if resumed is None:
+        return []
+    return [ChatCompletionMessageToolCall(**call) for call in resumed.tool_calls]
+
+
 def resumed_inputs(
     resumed: Resumed | None,
 ) -> tuple[InputResponses | None, str | None]:
