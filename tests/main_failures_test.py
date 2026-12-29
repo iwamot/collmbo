@@ -57,7 +57,7 @@ def configured(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(main, "ENV", replace(main.ENV, sqs_queue_url=None))
     monkeypatch.setattr(config_service, "mcp_config", normalize_mcp_config(None))
     monkeypatch.setattr(shared_tools_service, "_loaded", {})
-    monkeypatch.setattr(agentcore_service, "active_oauth_pollers", {})
+    monkeypatch.setattr(agentcore_service, "active_sign_ins", {})
     loggers = [logging.getLogger(name) for name in ("app", "cobito", "main")]
     levels = [logger.level for logger in loggers]
     yield
@@ -72,7 +72,7 @@ async def nothing(*_: object) -> None:
 @pytest.mark.usefixtures("configured")
 def test_a_failed_start_raises_and_a_stop_ends_what_is_in_flight():
     slack = FakeSlack()
-    pollers: list[agentcore_service.CancellableTokenPoller] = []
+    sign_ins: list[agentcore_service.SignIn] = []
 
     async def work_then_stop() -> None:
         """What is in flight when the signal comes."""
@@ -86,9 +86,7 @@ def test_a_failed_start_raises_and_a_stop_ends_what_is_in_flight():
         )
         await streamer.append(markdown_text=HALF)
         for person in ("U1", "U2"):
-            poller = agentcore_service.CancellableTokenPoller(lambda: None)
-            agentcore_service.active_oauth_pollers[person] = poller
-            pollers.append(poller)
+            sign_ins.append(agentcore_service.start_sign_in(person, "mail"))
 
     connect = AsyncSocketModeHandler.connect_async
     runs = run(
@@ -105,8 +103,8 @@ def test_a_failed_start_raises_and_a_stop_ends_what_is_in_flight():
         ],
         reset=[
             slack,
-            pollers.clear,
-            agentcore_service.active_oauth_pollers.clear,
+            sign_ins.clear,
+            agentcore_service.active_sign_ins.clear,
         ],
     )
 
@@ -124,8 +122,8 @@ def test_a_failed_start_raises_and_a_stop_ends_what_is_in_flight():
 
     def a_stop_ends_every_waiting_for_a_person(result: Result):
         if started(result):
-            assert [poller.cancelled for poller in pollers] == [True, True]
-            assert agentcore_service.active_oauth_pollers == {}
+            assert [sign_in.cancelled for sign_in in sign_ins] == [True, True]
+            assert agentcore_service.active_sign_ins == {}
 
     def a_stop_closes_the_reply_with_a_note_unless_slack_refused(result: Result):
         if started(result) and not result.failed_calls(to=slack.chat_stopStream):

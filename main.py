@@ -38,7 +38,7 @@ from app.bolt_listeners import (
 from app.bolt_middlewares import before_authorize
 from app.elicitation_logic import BUTTON_ACTIONS, FIELD_ACTION_ID
 from app.env import ENV, require_env
-from app.mcp.agentcore_service import shutdown_all_oauth_pollers
+from app.mcp.agentcore_service import cancel_all_sign_ins
 from app.mcp.shared_tools_service import start_shared_mcp_tools_refresh_loop
 
 logger = logging.getLogger(__name__)
@@ -77,7 +77,7 @@ async def main() -> None:
         polling.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await polling
-    shutdown_all_oauth_pollers()
+    cancel_all_sign_ins()
     refresh.cancel()
     try:
         await slack_handler.close_async()
