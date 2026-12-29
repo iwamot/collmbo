@@ -40,7 +40,11 @@ import httpx
 import litellm
 import litellm.main
 import pytest
-from botocore.exceptions import ProfileNotFound
+from botocore.exceptions import (
+    ClientError,
+    EndpointConnectionError,
+    ProfileNotFound,
+)
 from cobito import (
     REPLY_FAILURE_TEXT,
     TIMEOUT_TEXT,
@@ -315,12 +319,8 @@ def download(_session: aiohttp.ClientSession, url: str, **_: object) -> Download
     return Download(200, "image/png", IMAGE)
 
 
-class S3Error(Exception):
-    """An S3 call's failure, carrying its code as botocore's ClientError does."""
-
-    def __init__(self, code: str) -> None:
-        super().__init__(code)
-        self.response = {"Error": {"Code": code}}
+def s3_error(code: str) -> ClientError:
+    return ClientError({"Error": {"Code": code, "Message": code}}, "S3")
 
 
 class Body:
@@ -340,7 +340,7 @@ class FakeS3:
     def get_object(self, **kwargs: str) -> GetObjectResponse:
         content = self.objects.get(kwargs["Key"])
         if content is None:
-            raise S3Error("NoSuchKey")
+            raise s3_error("NoSuchKey")
         return {"Body": Body(content)}
 
     def put_object(self, **kwargs: str | bytes) -> object:
@@ -370,8 +370,8 @@ DOWNLOAD_PASSING = [
 DOWNLOAD_LASTING = [answer_with(403), answer_with(200, "text/html")]
 # How an S3 call fails: the bucket refuses it, or it cannot be reached.
 S3_FAILURES = [
-    Failure(S3Error("AccessDenied")),
-    Failure(ConnectionError("endpoint unreachable")),
+    Failure(s3_error("AccessDenied")),
+    Failure(EndpointConnectionError(endpoint_url="https://s3.amazonaws.com")),
 ]
 
 

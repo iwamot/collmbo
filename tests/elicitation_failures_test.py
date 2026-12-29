@@ -217,7 +217,7 @@ class CallingModel(Model):
 # come in time, or the connection is cut while it comes.
 ANY_REQUEST = [
     Failure(httpx2.ConnectError("connection refused")),
-    Failure(httpx2.ReadTimeout("timed out")),
+    Failure(httpx2.ReadTimeout("")),
     Failure(httpx2.RemoteProtocolError("peer closed connection")),
 ]
 DELETE_FAILURE = Failure(PermissionError("read-only"))
