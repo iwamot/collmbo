@@ -4,6 +4,7 @@ This module provides logical functions for MCP tools.
 
 import base64
 import hashlib
+import json
 import mimetypes
 import re
 from collections.abc import Iterable, Sequence
@@ -19,6 +20,7 @@ from mcp.types import (
     ContentBlock,
     EmbeddedResource,
     ImageContent,
+    ResourceLink,
     TextContent,
     TextResourceContents,
     Tool,
@@ -302,6 +304,41 @@ def _block_file(block: ContentBlock) -> FileOutput | None:
     return FileOutput(name=_file_name(uri, resource.mime_type, "resource"), data=data)
 
 
+def _own_text(block: ContentBlock) -> str | None:
+    """
+    Read the text one content block of a tool result holds.
+
+    Args:
+        block (ContentBlock): The content block.
+
+    Returns:
+        str | None: The text, or None for a block that holds none, such as an
+            image or a link to a resource.
+    """
+    if isinstance(block, TextContent):
+        return block.text
+    if not isinstance(block, EmbeddedResource):
+        return None
+    if isinstance(block.resource, TextResourceContents):
+        return block.resource.text
+    return _blob_text(block.resource)
+
+
+def _link_text(link: ResourceLink) -> str:
+    """
+    Say where a link to a resource leads, and to what.
+
+    Args:
+        link (ResourceLink): The link.
+
+    Returns:
+        str: Its title, or its name without one, its URI, and its description
+            if it has one.
+    """
+    text = f"[{link.type}] {link.title or link.name} <{link.uri}>"
+    return f"{text}: {link.description}" if link.description else text
+
+
 def _block_text(block: ContentBlock, file: FileOutput | None) -> str:
     """
     Say what one content block of a tool result contributes as text.
@@ -312,21 +349,39 @@ def _block_text(block: ContentBlock, file: FileOutput | None) -> str:
             if it did.
 
     Returns:
-        str: The block's text, or a note that a block the tool message
-            cannot carry was there, and where it went.
+        str: The block's text, where a link leads, or a note that a block the
+            tool message cannot carry was there, and where it went.
     """
-    if isinstance(block, TextContent):
-        return block.text
-    if isinstance(block, EmbeddedResource):
-        resource = block.resource
-        if isinstance(resource, TextResourceContents):
-            return resource.text
-        text = _blob_text(resource)
-        if text is not None:
-            return text
+    text = _own_text(block)
+    if text is not None:
+        return text
+    if isinstance(block, ResourceLink):
+        return _link_text(block)
     if file is not None:
         return f"[{block.type} sent to the thread as {file.name}]"
     return f"[{block.type} omitted]"
+
+
+def _structured_text(result: CallToolResult) -> str | None:
+    """
+    Read a tool result's structured content where nothing else tells it.
+
+    A server should repeat its structured content as text for clients that
+    read only that, so a result with text is taken to have told it already.
+
+    Args:
+        result (CallToolResult): The tool result from the MCP server.
+
+    Returns:
+        str | None: The structured content as JSON, or None when the result
+            has none or its blocks hold text.
+    """
+    # The server may give null, which is a value too.
+    if "structured_content" not in result.model_fields_set:
+        return None
+    if any((_own_text(block) or "").strip() for block in result.content):
+        return None
+    return json.dumps(result.structured_content, ensure_ascii=False)
 
 
 def render_tool_result(
@@ -336,11 +391,13 @@ def render_tool_result(
     Render an MCP tool result as the text of a tool message, and its files.
 
     A tool message carries only text, so text blocks (and text resources) are
-    kept in order and every other block is replaced by a note that it was
-    there, so the model knows it received a result it cannot see rather than
-    an empty one. An error result is marked as such, since the tool message has
-    no error flag. For a server whose files go to the thread, every image,
-    audio, and resource is also a file for the thread, and the note says so.
+    kept in order, a link to a resource is told as text, and every other block
+    is replaced by a note that it was there, so the model knows it received a
+    result it cannot see rather than an empty one. Structured content follows
+    as JSON when no block holds text. An error result is marked as such, since
+    the tool message has no error flag. For a server whose files go to the
+    thread, every image, audio, and resource is also a file for the thread,
+    and the note says so.
 
     Args:
         result (CallToolResult): The tool result from the MCP server.
@@ -351,10 +408,14 @@ def render_tool_result(
             files for the thread.
     """
     files = [_block_file(block) if upload_files else None for block in result.content]
-    body = "\n".join(
+    lines = [
         _block_text(block, file)
         for block, file in zip(result.content, files, strict=True)
-    )
+    ]
+    structured = _structured_text(result)
+    if structured is not None:
+        lines = [*(line for line in lines if line.strip()), structured]
+    body = "\n".join(lines)
     kept = [file for file in files if file is not None]
     if not result.is_error:
         return body, kept
