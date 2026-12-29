@@ -173,8 +173,10 @@ async def stream_reply_events(
     start = len(messages) if turn_start is None else turn_start
     rejected_tool_rounds = 0
     tool_calls = resumed_tool_calls(resumed)
+    # The same for the whole reply, though the servers' tools may be loaded
+    # again meanwhile: Claude refuses its thinking back with other tools.
+    tools = get_all_tools(channel=channel, user_id=user_id)
     while True:
-        tools = get_all_tools(channel=channel, user_id=user_id)
         if not tool_calls:
             stream = await start_litellm_stream(
                 temperature=LLM_TEMPERATURE,
