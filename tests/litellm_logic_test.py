@@ -21,6 +21,7 @@ from app.litellm_logic import (
     is_final_chunk,
     is_model_timeout,
     is_reasoning_chunk,
+    is_unanswered,
     read_chunk,
     read_turn,
     without_thinking,
@@ -191,6 +192,17 @@ def test_a_turn_that_calls_tools_keeps_its_thinking_and_one_kept_for_later_does_
         [later] = without_thinking([message])
         assert later == {k: v for k, v in before.items() if k != "thinking_blocks"}
         assert message == before
+
+
+def test_only_a_turn_with_nothing_in_it_and_no_end_was_never_answered():
+    for text, calls, finished in product(["", "Hello"], [False, True], [False, True]):
+        chunks = [
+            _chunk(Delta(role="assistant", content=text)),
+            *([_call_chunk(0, "tool")] if calls else []),
+            _chunk(Delta(), "tool_calls" if calls else "stop"),
+        ]
+        never = not text and not calls and not finished
+        assert is_unanswered(read_turn(text, chunks), finished=finished) is never
 
 
 def test_only_the_model_not_answering_in_time_is_a_model_timeout():

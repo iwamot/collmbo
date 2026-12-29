@@ -27,6 +27,8 @@ from app.env import (
     LLM_TIMEOUT_SECONDS,
 )
 from app.litellm_logic import (
+    UnansweredError,
+    is_unanswered,
     read_chunk,
     read_turn,
 )
@@ -169,6 +171,7 @@ async def stream_reply_events(
 
     Raises:
         RejectedToolCallsError: When the model keeps calling tools it cannot use.
+        UnansweredError: When the model's stream held no answer.
     """
     start = len(messages) if turn_start is None else turn_start
     rejected_tool_rounds = 0
@@ -203,6 +206,13 @@ async def stream_reply_events(
                     if reading.last:
                         break
             turn = read_turn(text, chunks)
+            # LiteLLM keeps the reason a provider gave in either of the two.
+            finished = (
+                stream.received_any_finish_reason
+                or stream.received_finish_reason is not None
+            )
+            if is_unanswered(turn, finished=finished):
+                raise UnansweredError("The model's stream ended with no answer in it")
             messages.append(turn.message)
             for skipped_call in turn.skipped:
                 logger.warning("Skipped non-function tool call: %s", skipped_call)

@@ -16,7 +16,7 @@ import litellm
 import litellm.main
 import pytest
 from cobito import TextDelta
-from footfault import Patch, Result, check, run
+from footfault import Failure, Patch, Result, check, run
 from litellm import CustomStreamWrapper
 
 from app import tools_service, vector_store_service
@@ -81,6 +81,7 @@ def test_a_reply_that_fails_leaves_no_part_of_a_turn_and_no_open_stream(
     async def no_pause(*_: object) -> None:
         raise AssertionError("nothing here asks for input")
 
+    unanswered = Failure(model.answer_nothing, label="a stream with no event")
     runs = run(
         stream_reply_events,
         kwargs={
@@ -90,7 +91,11 @@ def test_a_reply_that_fails_leaves_no_part_of_a_turn_and_no_open_stream(
             "pause": no_pause,
         },
         patches=[
-            Patch(litellm.acompletion, fake=model.acompletion, failures=STARTING),
+            Patch(
+                litellm.acompletion,
+                fake=model.acompletion,
+                failures=[*STARTING, unanswered],
+            ),
             Patch(
                 litellm.main.async_mock_completion_streaming_obj,
                 failures=[READ_QUIET, CUT_OFF],
