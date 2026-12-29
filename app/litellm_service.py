@@ -203,7 +203,7 @@ async def stream_reply_events(
             messages.append(turn.message)
             for skipped_call in turn.skipped:
                 logger.warning("Skipped non-function tool call: %s", skipped_call)
-            if turn.tool_calls is None:
+            if not turn.tool_calls:
                 return
             tool_calls = turn.tool_calls
 

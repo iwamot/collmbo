@@ -134,22 +134,25 @@ def _call_chunk(index: int, name: str) -> ModelResponse:
 
 
 def test_a_turn_ends_the_reply_unless_it_calls_tools():
-    for text, count in product(["", "Hello"], range(4)):
+    # A provider may leave tool_calls out of a delta without calls, or send it
+    # empty.
+    for text, count, first, last in product(
+        ["", "Hello"], range(4), [None, []], [None, []]
+    ):
         names = [f"tool{i}" for i in range(count)]
         chunks = [
-            _chunk(Delta(role="assistant", content=text)),
+            _chunk(Delta(role="assistant", content=text, tool_calls=first)),
             *(_call_chunk(i, name) for i, name in enumerate(names)),
-            _chunk(Delta(), "tool_calls" if names else "stop"),
+            _chunk(Delta(tool_calls=last), "tool_calls" if names else "stop"),
         ]
         turn = read_turn(text, chunks)
         assert turn.message["role"] == "assistant"
         assert turn.message["content"] == text
         assert turn.skipped == []
         if not names:
-            assert turn.tool_calls is None
+            assert turn.tool_calls == []
             assert "tool_calls" not in turn.message
             continue
-        assert turn.tool_calls is not None
         assert [call.function.name for call in turn.tool_calls] == names
         # The conversation keeps the calls their answers will name.
         assert [
