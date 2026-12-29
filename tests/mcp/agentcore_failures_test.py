@@ -106,13 +106,18 @@ def test_the_waiting_ends_at_its_time_or_as_soon_as_it_is_cancelled(
     async def wait() -> None:
         loop = asyncio.get_running_loop()
 
+        async def press_cancel() -> None:
+            sign_in.cancel()
+
         def end_comes() -> str | None:
             # Long before the next asking would.
             monkeypatch.setattr(
                 agentcore_service, "OAUTH_POLLING_INTERVAL_SECONDS", FAR_OFF
             )
             if cancels:
-                loop.call_soon_threadsafe(sign_in.cancel)
+                # Pressed before the asking ends: a press only scheduled by
+                # then can come after the token is taken.
+                asyncio.run_coroutine_threadsafe(press_cancel(), loop).result()
             return token
 
         service = Service(end_comes)
