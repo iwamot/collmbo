@@ -28,8 +28,8 @@ DEFAULTS = Env(
     system_prompt_template=DEFAULT_SYSTEM_PROMPT_TEMPLATE,
     llm_model="gpt-5.5",
     llm_timeout_seconds=30.0,
-    llm_temperature=1.0,
-    llm_max_tokens=2048,
+    llm_temperature=None,
+    llm_max_tokens=8000,
     llm_callback_module_name=None,
     llm_drop_params=None,
     log_level="INFO",
@@ -237,14 +237,14 @@ def test_a_count_is_a_whole_number_from_one_up():
 
 
 def test_a_number_is_read_as_written():
-    for name, default in product(NAMES, (0.0, 1.0)):
+    for name in NAMES:
         for number in (-1.5, 0.0, 0.7, 2.0, 1e-9):
-            assert _get_float({name: repr(number)}, name, default) == number
+            assert _get_float({name: repr(number)}, name) == number
         for environ in _unset(name):
-            assert _get_float(environ, name, default) == default
+            assert _get_float(environ, name) is None
         for text in ("warm", "1,5", "0x1", " "):
             with pytest.raises(ValueError, match=f"^{name} must be a number"):
-                _get_float({name: text}, name, default)
+                _get_float({name: text}, name)
 
 
 def test_a_duration_is_a_number_above_zero():

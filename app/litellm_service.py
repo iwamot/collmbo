@@ -56,7 +56,7 @@ async def call_litellm_completion(
     messages: list[dict],
     user: str | None,
     max_tokens: int = 1024,
-    temperature: float = 0,
+    temperature: float | None = None,
     stream: bool = False,
     tools: list | None = None,
 ) -> ModelResponse | CustomStreamWrapper:
@@ -68,7 +68,8 @@ async def call_litellm_completion(
         user (str | None): The user ID of the person making the request;
             None for a request from outside Slack.
         max_tokens (int): The maximum number of tokens to generate.
-        temperature (float): The temperature for sampling.
+        temperature (float | None): The temperature for sampling; None
+            leaves it to the model.
         stream (bool): Whether to stream the response.
         tools (Optional[list]): The list of tools to use.
 
@@ -103,7 +104,7 @@ async def call_litellm_completion(
 
 async def start_litellm_stream(
     *,
-    temperature: float,
+    temperature: float | None,
     messages: list[dict],
     user: str | None,
     tools: list[dict],
@@ -112,7 +113,8 @@ async def start_litellm_stream(
     Starts a LiteLLM stream for generating completions.
 
     Args:
-        temperature (float): The temperature for sampling.
+        temperature (float | None): The temperature for sampling; None
+            leaves it to the model.
         messages (list[dict]): The list of messages to send to the API.
         user (str | None): The user ID of the person making the request;
             None for a request from outside Slack.

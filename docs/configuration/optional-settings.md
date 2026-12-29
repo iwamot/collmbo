@@ -5,8 +5,8 @@ Collmbo works fine with defaults, but you can customize its behavior by setting 
 - `DEPS_LOG_LEVEL` (Logging level for the libraries Collmbo uses, such as LiteLLM and Slack Bolt. Kept separate because their debug logs can include credentials. Default: `INFO`)
 - `FILE_BUCKET` (An Amazon S3 bucket to [keep copies of Slack files](../features/file-input.md#keeping-copies-in-s3) in, so each is downloaded once.)
 - `LLM_DROP_PARAMS` (Comma-separated list of parameters to drop when calling LiteLLM. Example: `"temperature"`)
-- `LLM_MAX_TOKENS`
-- `LLM_TEMPERATURE`
+- `LLM_MAX_TOKENS` (The most tokens the model may write in one turn. For some models this includes their thinking. Lower it for a model whose limit is smaller. Default: `8000`)
+- `LLM_TEMPERATURE` (Not sent unless set, which leaves it to the model. Some models take no temperature.)
 - `LLM_TIMEOUT_SECONDS` (How long to wait for the model to send the next piece of a reply. A reply that keeps streaming is never cut off.)
 - `LOG_LEVEL` (Logging level for Collmbo's own logs, including those of cobito, the package that holds its Slack side. Default: `INFO`)
 - `PAUSED_RUN_BUCKET` (An Amazon S3 bucket to keep a reply in while it [waits for an answer to an MCP server's question](../features/mcp-tools.md#questions-from-tools), when the reply does not fit the asking message.)
