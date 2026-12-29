@@ -36,6 +36,7 @@ from app.tools_logic import (
     RejectedToolCallsError,
     collect_tool_names,
     decide_after_tool_calls,
+    tools_for_model,
 )
 from app.tools_service import (
     PauseReply,
@@ -174,7 +175,9 @@ async def stream_reply_events(
     tool_calls = resumed_tool_calls(resumed)
     # The same for the whole reply, though the servers' tools may be loaded
     # again meanwhile: Claude refuses its thinking back with other tools.
-    tools = get_all_tools(channel=channel, user_id=user_id)
+    loaded = get_all_tools(channel=channel, user_id=user_id)
+    tools = tools_for_model(loaded)
+    tool_names = collect_tool_names(loaded)
     while True:
         if not tool_calls:
             stream = await start_litellm_stream(
@@ -213,7 +216,7 @@ async def stream_reply_events(
                 tool_calls=tool_calls,
                 messages=messages,
                 turn_start=start,
-                tool_names=collect_tool_names(tools),
+                tool_names=tool_names,
                 rejections=rejections,
                 pause=pause,
                 resumed=resumed,

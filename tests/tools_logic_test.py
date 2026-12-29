@@ -1,5 +1,6 @@
 import json
 from copy import deepcopy
+from dataclasses import replace
 from itertools import product
 
 from cobito import FileOutput
@@ -13,7 +14,7 @@ from mcp.types import InputRequiredResult
 
 from app.elicitation_logic import read_input_request, unanswerable_text
 from app.mcp.config_logic import BearerServer, SharedServer
-from app.mcp.tools_logic import build_mcp_tool_name
+from app.mcp.tools_logic import OWN_NAME_KEY, build_mcp_tool_name
 from app.tools_logic import (
     AbandonReply,
     ClassicCall,
@@ -35,6 +36,7 @@ from app.tools_logic import (
     split_classic_tools_by_reserved_name,
     split_tool_calls,
     tool_display_name,
+    tools_for_model,
 )
 from app.vector_store_logic import VECTOR_STORE_TOOL_NAME
 from tests.mcp.tools_logic_test import NAMES, read_by_hand
@@ -104,14 +106,36 @@ def test_the_tools_of_the_reserved_name_are_set_apart_in_order():
         assert tools == given
 
 
-def test_the_names_collected_are_those_of_the_tools():
+def test_each_name_offered_is_collected_with_the_tools_own():
+    own = {"n_0_get_weather": "get_weather", "u_3_search": "search", "b_2_run": "run"}
+    renamed = [
+        {"type": "function", "function": {"name": offered}, OWN_NAME_KEY: name}
+        for offered, name in (("n_0_a_b_1f", "a.b"), ("u_3_a_b_2e", "a/b"))
+    ]
     for tools, names, _ in _toolsets():
         given = deepcopy(tools)
-        assert collect_tool_names(tools) == set(names)
+        collected = {name: own.get(name, name) for name in names}
+        assert collect_tool_names(tools) == collected
         assert tools == given
+        assert collect_tool_names([*tools, *renamed]) == {
+            **collected,
+            "n_0_a_b_1f": "a.b",
+            "u_3_a_b_2e": "a/b",
+        }
 
 
-TOOL_NAMES = frozenset({"get_current_weather", "n_0_search"})
+def test_the_model_is_given_the_tools_without_what_only_collmbo_reads():
+    for tools, _, _ in _toolsets():
+        loaded = [
+            {**tool, OWN_NAME_KEY: "a.b"} if i % 2 else tool
+            for i, tool in enumerate(tools)
+        ]
+        given = deepcopy(loaded)
+        assert tools_for_model(loaded) == tools
+        assert loaded == given
+
+
+TOOL_NAMES = {"get_current_weather": "get_current_weather", "n_0_search": "search"}
 # Values JSON tells apart, though Python may call two of them equal.
 VALUES = [
     None,
@@ -189,6 +213,14 @@ MCP_NAMES = {
         ["search", "n_0_x"], ["none", "bearer", "user_federation"], range(3)
     )
 }
+# Tools offered under other names than their own.
+RENAMED = {
+    f"{short}_{index}_admin_tools_list_1f": ("admin.tools.list", auth_type, index)
+    for (short, auth_type), index in product(
+        [("n", "none"), ("b", "bearer"), ("u", "user_federation")], range(3)
+    )
+}
+MCP_NAMES |= RENAMED
 ROUTED = [*CLASSIC_NAMES, *MCP_NAMES, VECTOR_STORE_TOOL_NAME]
 
 
@@ -204,7 +236,7 @@ def _route(
     return route_tool_call(
         name=name,
         arguments=arguments,
-        tool_names=frozenset(offered),
+        tool_names={own: MCP_NAMES.get(own, (own,))[0] for own in offered},
         no_auth_servers=NO_AUTH,
         bearer_servers=BEARERS,
         tools_module_name=module,
@@ -289,7 +321,12 @@ def test_a_paused_call_to_a_persons_own_server_goes_on_though_they_signed_out():
         assert offered == _route(name, user=user), name
         gone = [other for other in others if other != name]
         route = _route(name, offered=gone, user=user, paused_before=True)
-        if MCP_NAMES.get(name, ("", "", 0))[1] == "user_federation":
+        if name in RENAMED and isinstance(offered, UserServerCall):
+            # Its own name went with the listing; the call still reaches the
+            # one server, which is where the sign-in is asked for again.
+            assert isinstance(route, UserServerCall)
+            assert replace(route, tool_name=offered.tool_name) == offered
+        elif MCP_NAMES.get(name, ("", "", 0))[1] == "user_federation":
             assert route == offered, name
         else:
             assert route == RejectedToolCall(reason=f"Unknown tool: {name}")
