@@ -18,6 +18,7 @@ from app.elicitation_logic import (
     PausedCall,
     Problems,
     Question,
+    Resumed,
     _buttons,
     _clip,
     _domain,
@@ -35,6 +36,7 @@ from app.elicitation_logic import (
     read_paused_metadata,
     read_questions,
     replies_until,
+    resumed_inputs,
     show_problems,
     unanswerable_text,
 )
@@ -558,6 +560,35 @@ def test_an_answered_message_records_the_answer_and_who_gave_it():
 
 
 # --- the paused reply ---------------------------------------------------------------------
+
+
+def test_the_server_is_given_the_answers_and_the_state_it_left():
+    assert resumed_inputs(None) == (None, None)
+    answers: list[dict] = [
+        {"action": "accept", "content": {"name": "Ann", "age": 7, "ok": True}},
+        {"action": "accept"},
+        {"action": "decline"},
+        {"action": "cancel"},
+    ]
+    for size, state in product(range(3), (None, "", "s1")):
+        for given in product(answers, repeat=size):
+            kept = {f"q{i}": answer for i, answer in enumerate(given)}
+            resumed = Resumed(
+                tool_calls=(), input_responses=deepcopy(kept), request_state=state
+            )
+            responses, request_state = resumed_inputs(resumed)
+            assert responses is not None
+            sent = {
+                key: response.model_dump(mode="json", by_alias=True, exclude_none=True)
+                for key, response in responses.items()
+            }
+            # Each answer reaches the server as it was kept.
+            assert {
+                key: {name: response[name] for name in kept[key]}
+                for key, response in sent.items()
+            } == kept
+            assert request_state == state
+            assert resumed.input_responses == kept
 
 
 def test_the_model_is_told_why_nobody_was_asked():

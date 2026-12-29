@@ -2,27 +2,41 @@ import json
 from copy import deepcopy
 from itertools import product
 
+from cobito import FileOutput
 from litellm.types.utils import (
     ChatCompletionMessageCustomToolCall,
     ChatCompletionMessageToolCall,
+    Function,
     Message,
 )
+from mcp.types import InputRequiredResult
 
+from app.elicitation_logic import read_input_request, unanswerable_text
+from app.mcp.config_logic import BearerServer, SharedServer
+from app.mcp.tools_logic import build_mcp_tool_name
 from app.tools_logic import (
     AbandonReply,
+    ClassicCall,
     ContinueReply,
     DecodedToolCall,
     RejectedToolCall,
+    SearchCall,
+    SharedServerCall,
+    ToolAnswer,
+    UserServerCall,
+    answer_from_server,
     collect_tool_names,
     decide_after_tool_calls,
     decode_tool_call,
     format_rejected_tool_calls,
     is_mcp_tool_name,
+    route_tool_call,
     split_classic_tools_by_mcp_collision,
     split_classic_tools_by_reserved_name,
     split_tool_calls,
     tool_display_name,
 )
+from app.vector_store_logic import VECTOR_STORE_TOOL_NAME
 from tests.mcp.tools_logic_test import NAMES, read_by_hand
 
 
@@ -151,6 +165,163 @@ def test_a_call_is_decoded_only_when_offered_and_given_an_object():
             assert decode_tool_call(
                 name=name, arguments=arguments, tool_names=TOOL_NAMES
             ) == RejectedToolCall(reason=f"Unknown tool: {name}")
+
+
+NO_AUTH: list[SharedServer] = [
+    {"name": f"open{i}", "url": f"https://open{i}.example", "upload_files": i == 1}
+    for i in range(3)
+]
+# The last one's token is not set. The second is named as a no-auth server is.
+BEARERS: list[BearerServer] = [
+    {
+        "name": name,
+        "url": f"https://{token_env.lower()}.example",
+        "token_env": token_env,
+        "upload_files": False,
+    }
+    for name, token_env in (("held", "T0"), ("open1", "T1"), ("bare", "T2"))
+]
+ENV = {"T0": "secret0", "T1": "secret1", "OTHER": "secret2"}
+CLASSIC_NAMES = ["get_weather", "n_x_search", "none_0_search"]
+MCP_NAMES = {
+    build_mcp_tool_name(spec, auth_type, index): (spec, auth_type, index)
+    for spec, auth_type, index in product(
+        ["search", "n_0_x"], ["none", "bearer", "user_federation"], range(3)
+    )
+}
+ROUTED = [*CLASSIC_NAMES, *MCP_NAMES, VECTOR_STORE_TOOL_NAME]
+
+
+def _route(
+    name: str,
+    arguments: str = "{}",
+    *,
+    offered: list[str] = ROUTED,
+    module: str | None = "tools",
+    user: str | None = "U1",
+):
+    return route_tool_call(
+        name=name,
+        arguments=arguments,
+        tool_names=frozenset(offered),
+        no_auth_servers=NO_AUTH,
+        bearer_servers=BEARERS,
+        tools_module_name=module,
+        user_id=user,
+        env=ENV,
+    )
+
+
+def test_a_call_goes_where_its_name_says_with_the_arguments_given():
+    given = deepcopy((NO_AUTH, BEARERS, ENV))
+    arguments = {"query": "hours", "n": [1, None]}
+    for name in ROUTED:
+        route = _route(name, json.dumps(arguments))
+        if name == VECTOR_STORE_TOOL_NAME:
+            assert route == SearchCall(query="hours")
+            continue
+        assert not isinstance(route, (RejectedToolCall, SearchCall)), name
+        assert route.arguments == arguments
+        if name in CLASSIC_NAMES:
+            assert isinstance(route, ClassicCall)
+            assert route.module_name == "tools"
+            continue
+        spec, auth_type, index = MCP_NAMES[name]
+        assert not isinstance(route, ClassicCall)
+        assert route.tool_name == spec
+        if auth_type == "user_federation":
+            assert isinstance(route, UserServerCall)
+            assert (route.server_index, route.user_id) == (index, "U1")
+        else:
+            assert isinstance(route, SharedServerCall)
+            servers = NO_AUTH if auth_type == "none" else BEARERS
+            assert route.server == servers[index]
+    assert (NO_AUTH, BEARERS, ENV) == given
+
+
+def test_a_token_goes_only_to_the_server_it_is_set_for():
+    partitions: dict[str, str] = {}
+    for name in MCP_NAMES:
+        route = _route(name)
+        if not isinstance(route, SharedServerCall):
+            continue
+        sent = {
+            token for token in ENV.values() if token in json.dumps(route.headers or {})
+        }
+        due = {
+            "https://t0.example": {"secret0"},
+            "https://t1.example": {"secret1"},
+        }.get(route.server["url"], set())
+        assert sent == due, name
+        # What is kept for one credential is never served to another.
+        assert partitions.setdefault(route.server["url"], route.partition) == (
+            route.partition
+        )
+        # Nor does a log of the call show the token.
+        assert not any(token in repr(route) for token in ENV.values())
+    assert len(set(partitions.values())) == len(partitions) == 6
+
+
+def test_a_call_that_cannot_be_made_is_rejected_and_goes_nowhere():
+    for name in ROUTED:
+        unknown = RejectedToolCall(reason=f"Unknown tool: {name}")
+        others = [other for other in ROUTED if other != name]
+        assert _route(name, offered=others) == unknown
+        for broken in ("", "{", "[]", "null"):
+            route = _route(name, broken)
+            assert isinstance(route, RejectedToolCall)
+            assert route.reason.startswith(f"Invalid arguments for {name}: ")
+        # Without a module there are no classic tools, and nobody's own server
+        # is called for no one.
+        assert (_route(name, module=None) == unknown) is (name in CLASSIC_NAMES)
+        for user in (None, ""):
+            owned = MCP_NAMES.get(name, ("", "", 0))[1] == "user_federation"
+            assert (_route(name, user=user) == unknown) is owned
+
+
+def test_a_search_without_a_query_searches_for_nothing():
+    assert _route(VECTOR_STORE_TOOL_NAME) == SearchCall(query="")
+
+
+CALL = ChatCompletionMessageToolCall(
+    id="c1", function=Function(name="n_0_delete", arguments="{}")
+)
+FILES = [FileOutput(name="a.png", data=b"a"), FileOutput(name="b", data=b"")]
+
+
+def _request(url: str) -> InputRequiredResult:
+    params = {"mode": "url", "url": url, "message": "Sign in"}
+    return InputRequiredResult.model_validate(
+        {
+            "resultType": "input_required",
+            "inputRequests": {"k": {"method": "elicitation/create", "params": params}},
+        }
+    )
+
+
+def test_what_a_server_gives_is_the_answer_as_it_is():
+    for text, count in product(["", "sunny", "日本\n"], range(3)):
+        files = FILES[:count]
+        answer = answer_from_server(
+            (text, list(files)), tool_call=CALL, server_name="Tickets"
+        )
+        assert answer == ToolAnswer(content=text, files=files)
+
+
+def test_a_server_that_asks_pauses_the_call_or_the_model_is_told_why_not():
+    for server in ("Tickets", "日本"):
+        asks = _request("https://a.example/")
+        paused = answer_from_server(asks, tool_call=CALL, server_name=server)
+        assert paused == read_input_request(asks, tool_call=CALL, server_name=server)
+        assert not isinstance(paused, ToolAnswer)
+
+        answer = answer_from_server(
+            _request("javascript:alert(1)"), tool_call=CALL, server_name=server
+        )
+        reason = "it asks to open a URL that is not a web address"
+        assert answer == ToolAnswer(
+            content=unanswerable_text(reason), not_asked=f"{server}'s input: {reason}"
+        )
 
 
 REASONS = [
