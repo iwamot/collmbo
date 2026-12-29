@@ -20,6 +20,7 @@ is sent again.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
@@ -184,6 +185,55 @@ def on_a_server(
 def only_a_refused_credential_is_said_to_be_refused(result: Result):
     if isinstance(result.raised, MCPAuthorizationError):
         assert all(failure is REFUSED for failure in result.failures())
+
+
+class LeftError(Exception):
+    """What is raised within a session, and comes out of it as it is."""
+
+
+@pytest.mark.parametrize("raising", [False, True])
+def test_a_session_opens_or_says_whether_the_credential_was_refused(
+    raising: bool, servers: Servers
+):
+    within: list[str] = []
+
+    async def open_and_leave() -> None:
+        """Open a session and leave it, as it ends or by raising."""
+        with contextlib.suppress(LeftError):
+            async with client_service._open_session(URL, None, PARTITION) as client:
+                assert client.server_info is not None
+                within.append(client.server_info.name)
+                if raising:
+                    raise LeftError
+
+    runs = run(
+        open_and_leave,
+        args=on_a_server(servers, AT_ONCE),
+        patches=[
+            Patch(
+                httpx2.ASGITransport.handle_async_request,
+                failures=[*ANY_REQUEST, REFUSED],
+            )
+        ],
+        reset=[within],
+    )
+
+    def one_that_opens_raises_nothing_of_its_own(result: Result):
+        if within:
+            assert within == ["clock"]
+            assert result.raised is None
+
+    def one_that_does_not_open_raises_why(result: Result):
+        if not within:
+            refused = result.failures()[-1] is REFUSED
+            kind = MCPAuthorizationError if refused else MCPConnectionError
+            assert type(result.raised) is kind
+
+    check(
+        runs,
+        one_that_opens_raises_nothing_of_its_own,
+        one_that_does_not_open_raises_why,
+    )
 
 
 PAGES = {None: ("a", "2"), "2": ("b", "3"), "3": ("c", None)}
