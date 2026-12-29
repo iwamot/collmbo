@@ -78,12 +78,8 @@ async def call_litellm_completion(
     kwargs = {
         "model": LLM_MODEL,
         "messages": messages,
-        "top_p": 1,
-        "n": 1,
         "max_tokens": max_tokens,
         "temperature": temperature,
-        "presence_penalty": 0,
-        "frequency_penalty": 0,
         "user": user,
         "stream": stream,
         # Bounds the wait for the next streamed chunk (or for the whole
