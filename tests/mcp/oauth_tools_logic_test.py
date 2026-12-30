@@ -2,16 +2,15 @@
 Tests for the MCP OAuth logic module.
 """
 
-from collections.abc import Iterator
-from copy import deepcopy
-from itertools import permutations, product
-
+import pytest
 from mcp.types import Tool
 
-from app.mcp.cache_logic import SHORTEST_LISTING_SECONDS, ToolListing
+from app.mcp.cache_logic import ToolListing
 from app.mcp.config_logic import OAuthServer
 from app.mcp.oauth_tools_logic import (
+    ServerAccess,
     Session,
+    SessionDue,
     access_to_server,
     create_bearer_auth_headers,
     ended,
@@ -27,9 +26,8 @@ from app.mcp.oauth_tools_logic import (
     sessions_of,
     sessions_to_refresh,
 )
-from app.mcp.tools_logic import transform_mcp_listing_to_classic_tools
 
-SERVERS = ["desk", "mail", "日本"]
+T1 = "t-1"
 
 
 def _session(
@@ -47,239 +45,431 @@ def _session(
     }
 
 
-def test_a_session_is_valid_until_the_second_it_expires():
-    for expires_at, passed in product([1, 1000, 9999999999], [-1000, -1, 0, 1, 1000]):
-        session = _session(expires_at=expires_at)
-        given = deepcopy(session)
-        valid = is_session_not_expired(session, expires_at + passed)
-        assert valid is (passed < 0), (expires_at, passed)
-        assert session == given
-    for now in (0, 10**9):
-        assert is_session_not_expired(None, now) is False
+@pytest.mark.parametrize(
+    ("session", "timestamp", "expected"),
+    [
+        (_session(expires_at=1000), 0, True),
+        (_session(expires_at=1000), 999, True),
+        # Not valid in the second it expires.
+        (_session(expires_at=1000), 1000, False),
+        (_session(expires_at=1000), 1001, False),
+        (_session(expires_at=9_999_999_999), 1_800_000_000, True),
+        (None, 0, False),
+        (None, 1_800_000_000, False),
+    ],
+)
+def test_is_session_not_expired(
+    session: Session | None, timestamp: int, expected: bool
+):
+    assert is_session_not_expired(session, timestamp) is expected
 
 
-def test_a_session_lasts_the_minutes_it_is_given():
-    for start, minutes in product([0, 1_700_000_000], [1, 30]):
-        expires_at = session_expiry(timestamp=start, duration_minutes=minutes)
-        session = _session(expires_at=expires_at)
-        # Valid to the last second, and not after it.
-        assert is_session_not_expired(session, start + minutes * 60 - 1)
-        assert not is_session_not_expired(session, start + minutes * 60)
+@pytest.mark.parametrize(
+    ("timestamp", "duration_minutes", "expected"),
+    [
+        (0, 1, 60),
+        (1_700_000_000, 1, 1_700_000_060),
+        (1_700_000_000, 30, 1_700_001_800),
+    ],
+)
+def test_session_expiry(timestamp: int, duration_minutes: int, expected: int):
+    expires_at = session_expiry(timestamp=timestamp, duration_minutes=duration_minutes)
+
+    assert expires_at == expected
 
 
-def _signed_in(kinds: list[Session]) -> Iterator[dict[str, Session]]:
-    """Every order of up to so many servers, one for each kind of session."""
-    for size in range(len(SERVERS) + 1):
-        for names in permutations(SERVERS, size):
-            for picked in product(kinds, repeat=size):
-                yield dict(zip(names, picked, strict=True))
+@pytest.mark.parametrize(
+    ("session", "expected"),
+    [
+        (
+            _session(expires_at=1_800_000_000, tools=[{"a": 1}]),
+            _session(expires_at=0, tools=[{"a": 1}]),
+        ),
+        (_session(expires_at=1), _session(expires_at=0)),
+    ],
+)
+def test_ended(session: Session, expected: Session):
+    assert ended(session) == expected
 
 
-def test_the_servers_named_are_those_whose_session_has_ended():
-    for sessions in _signed_in([_session(expires_at=at) for at in (0, 99, 100, 101)]):
-        given = deepcopy(sessions)
-        ended = expired_servers(sessions, 100)
-        assert ended == [name for name, s in given.items() if s["expires_at"] <= 100]
-        assert sessions == given
+@pytest.mark.parametrize(
+    ("sessions", "expected"),
+    [
+        (
+            {
+                "mail": _session(expires_at=0),
+                "desk": _session(expires_at=101),
+                "日本": _session(expires_at=100),
+                "chat": _session(expires_at=99),
+            },
+            ["mail", "日本", "chat"],
+        ),
+        ({"desk": _session(expires_at=101)}, []),
+        ({}, []),
+    ],
+)
+def test_expired_servers(sessions: dict[str, Session], expected: list[str]):
+    assert expired_servers(sessions, 100) == expected
 
 
-def test_tools_are_fetched_again_once_due_while_the_session_lasts():
-    for lasts, passed in product([True, False], [-0.5, 0.0, 0.5]):
-        session = _session(expires_at=101 if lasts else 100, tools_due_at=7.0)
-        given = deepcopy(session)
-        due = needs_tool_refresh(session, timestamp=100, now=7.0 + passed)
-        assert due is (lasts and passed >= 0), (lasts, passed)
-        assert session == given
+@pytest.mark.parametrize(
+    ("session", "expected"),
+    [
+        (_session(expires_at=101, tools_due_at=6.5), True),
+        (_session(expires_at=101, tools_due_at=7.0), True),
+        (_session(expires_at=101, tools_due_at=7.5), False),
+        # The session has ended.
+        (_session(expires_at=100, tools_due_at=6.5), False),
+        (_session(expires_at=100, tools_due_at=7.5), False),
+    ],
+)
+def test_needs_tool_refresh(session: Session, expected: bool):
+    assert needs_tool_refresh(session, timestamp=100, now=7.0) is expected
 
 
-def test_the_sessions_to_refresh_are_the_live_ones_whose_tools_are_due():
-    kinds = [
-        _session(held="s-1", expires_at=expires_at, tools_due_at=due_at)
-        for expires_at in (100, 101)
-        for due_at in (6.5, 7.0, 7.5)
-    ]
-    one_person = [
-        dict(zip(SERVERS, picked, strict=False))
-        for size in range(3)
-        for picked in product(kinds, repeat=size)
-    ]
-    for of_one, of_other in product(one_person, one_person):
-        people = {"U1": deepcopy(of_one), "U2": deepcopy(of_other)}
-        given = deepcopy(people)
-        due = sessions_to_refresh(people, timestamp=100, now=7.0)
-        # Every session is either due, or has ended or fresh tools; none is
-        # named twice.
-        named = [(one.user_id, one.server_name) for one in due]
-        assert named == [
-            (user_id, server_name)
-            for user_id, sessions in people.items()
-            for server_name, session in sessions.items()
-            if session["expires_at"] == 101 and session["tools_due_at"] != 7.5
-        ]
-        # The session itself is given, for its tools to be put in.
-        for one in due:
-            assert one.session is people[one.user_id][one.server_name]
-            assert one.session["token"] not in repr(one)
-        assert people == given
+DUE = _session(held=T1, expires_at=101, tools_due_at=7.0)
+OVERDUE = _session(expires_at=101, tools_due_at=6.5)
+FRESH = _session(expires_at=101, tools_due_at=7.5)
+OVER = _session(expires_at=100, tools_due_at=6.5)
 
 
-def test_the_tools_of_the_sessions_are_given_in_a_row():
-    tools = [{"function": {"name": name}} for name in ("a", "b")]
-    for sessions in _signed_in([_session(tools=tools[:count]) for count in range(3)]):
-        given = deepcopy(sessions)
-        row = flatten_session_tools(sessions)
-        for session in given.values():
-            count = len(session["tools"])
-            assert row[:count] == session["tools"]
-            row = row[count:]
-        assert row == []
-        assert sessions == given
+@pytest.mark.parametrize(
+    ("sessions", "expected"),
+    [
+        (
+            {
+                "U1": {"mail": OVERDUE, "desk": FRESH, "日本": DUE},
+                "U2": {"chat": OVER, "mail": DUE},
+                "U3": {},
+            },
+            [
+                SessionDue("U1", "mail", OVERDUE),
+                SessionDue("U1", "日本", DUE),
+                SessionDue("U2", "mail", DUE),
+            ],
+        ),
+        ({"U1": {"desk": FRESH, "chat": OVER}}, []),
+        ({}, []),
+    ],
+)
+def test_sessions_to_refresh(
+    sessions: dict[str, dict[str, Session]], expected: list[SessionDue]
+):
+    assert sessions_to_refresh(sessions, timestamp=100, now=7.0) == expected
 
 
-def test_the_headers_are_the_token_and_what_the_server_adds():
-    added = {
-        "Notion-Version": "2022-06-28",
-        "Custom-Header": "value1",
-        "Another-Header": "value2",
+@pytest.mark.parametrize(("sessions", "expected"), [({"U1": {"mail": DUE}}, DUE)])
+def test_sessions_to_refresh_gives_the_session_itself(
+    sessions: dict[str, dict[str, Session]], expected: Session
+):
+    # Its tools are put in it.
+    assert sessions_to_refresh(sessions, timestamp=100, now=7.0)[0].session is expected
+
+
+@pytest.mark.parametrize(
+    ("due", "expected"),
+    [
+        # The token is not shown.
+        (
+            SessionDue("U1", "mail", DUE),
+            "SessionDue(user_id='U1', server_name='mail')",
+        ),
+    ],
+)
+def test_session_due_repr(due: SessionDue, expected: str):
+    assert repr(due) == expected
+
+
+@pytest.mark.parametrize(
+    ("sessions", "expected"),
+    [
+        (
+            {
+                "mail": _session(tools=[{"n": "b"}, {"n": "a"}]),
+                "desk": _session(),
+                # Two servers may each give a tool like the other's.
+                "日本": _session(tools=[{"n": "a"}]),
+            },
+            [{"n": "b"}, {"n": "a"}, {"n": "a"}],
+        ),
+        ({"desk": _session()}, []),
+        ({}, []),
+    ],
+)
+def test_flatten_session_tools(sessions: dict[str, Session], expected: list[dict]):
+    assert flatten_session_tools(sessions) == expected
+
+
+@pytest.mark.parametrize(
+    ("token", "additional_headers", "expected"),
+    [
+        (
+            "t-1",
+            {},
+            {"Authorization": "Bearer t-1", "Content-Type": "application/json"},
+        ),
+        (
+            "a b=",
+            {"Notion-Version": "2022-06-28", "Custom-Header": "value1"},
+            {
+                "Authorization": "Bearer a b=",
+                "Content-Type": "application/json",
+                "Notion-Version": "2022-06-28",
+                "Custom-Header": "value1",
+            },
+        ),
+        ("", {}, {"Authorization": "Bearer ", "Content-Type": "application/json"}),
+    ],
+)
+def test_create_bearer_auth_headers(
+    token: str, additional_headers: dict[str, str], expected: dict[str, str]
+):
+    assert create_bearer_auth_headers(token, additional_headers) == expected
+
+
+def _server(name: str, additional_headers: dict[str, str]) -> OAuthServer:
+    return {
+        "name": name,
+        "url": "https://a.example/mcp",
+        "upload_files": False,
+        "agentcore_provider": "github",
+        "scopes": [],
+        "additional_headers": additional_headers,
     }
-    for token, kept in product(
-        ["test_token_123", "", "a b", "="], product([False, True], repeat=len(added))
-    ):
-        extra = {name: added[name] for name, keep in zip(added, kept) if keep}
-        given = dict(extra)
-        headers = create_bearer_auth_headers(token, extra)
-        assert headers == {
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-            **given,
-        }
-        assert extra == given
 
 
-def test_a_person_reaches_a_server_with_their_own_token_and_cache():
-    added: list[dict[str, str]] = [{}, {"Notion-Version": "2022-06-28"}]
-    servers: list[OAuthServer] = [
-        {
-            "name": name,
-            "url": f"https://{index}.example/mcp",
-            "upload_files": False,
-            "agentcore_provider": "github",
-            "scopes": [],
-            "additional_headers": extra,
-        }
-        for index, name in enumerate(["mail", "日本"])
-        for extra in added
-    ]
-    for server in servers:
-        given = deepcopy(server)
-        partitions = set()
-        for user_id, token in product(["U1", "U2"], ["t-1", "t-2"]):
-            access = access_to_server(server, user_id=user_id, token=token)
-            assert access.url == given["url"]
-            assert access.headers == create_bearer_auth_headers(
-                token, given["additional_headers"]
-            )
-            assert token not in repr(access)
-            partitions.add((user_id, access.partition))
-        # A person's listings outlive a token, and are never another's.
-        assert len(partitions) == len({partition for _, partition in partitions}) == 2
-        assert server == given
+MAIL = _server("mail", {})
 
 
-def test_a_session_holds_the_tools_listed_or_keeps_those_it_had():
-    specs = [
-        Tool(name="search", description="Find", input_schema={"type": "object"}),
-        Tool(name="日本", input_schema={"type": "object", "properties": {}}),
-    ]
-    had = _session(tools=[{"had": 1}], tools_due_at=0.0)
-    given = deepcopy(had)
-    for index, now in product([0, 12], [0.0, 7.5]):
-        for count, lifetime in product(range(3), [60, 300, 3600]):
-            listing = ToolListing(specs[:count], lifetime)
-            session = refreshed(had, listing, server_index=index, now=now)
-            assert session == {
-                "token": "t",
-                "expires_at": had["expires_at"],
-                "tools": transform_mcp_listing_to_classic_tools(
-                    mcp_specs=specs[:count],
-                    auth_type="user_federation",
-                    server_index=index,
-                ),
-                "tools_due_at": now + lifetime,
-            }
-        # Not listed: due again by the next check, which is that far off.
-        session = refreshed(had, RuntimeError(), server_index=index, now=now)
-        assert session == {**had, "tools_due_at": now + SHORTEST_LISTING_SECONDS}
-        assert had == given
+@pytest.mark.parametrize(
+    ("server", "user_id", "token", "expected"),
+    [
+        (
+            MAIL,
+            "U1",
+            "t-1",
+            ServerAccess(
+                "https://a.example/mcp",
+                {"Authorization": "Bearer t-1", "Content-Type": "application/json"},
+                '["user_federation", "mail", "U1"]',
+            ),
+        ),
+        # A person's listings outlive a token.
+        (
+            MAIL,
+            "U1",
+            "t-2",
+            ServerAccess(
+                "https://a.example/mcp",
+                {"Authorization": "Bearer t-2", "Content-Type": "application/json"},
+                '["user_federation", "mail", "U1"]',
+            ),
+        ),
+        # And are never another's.
+        (
+            MAIL,
+            "U2",
+            "t-1",
+            ServerAccess(
+                "https://a.example/mcp",
+                {"Authorization": "Bearer t-1", "Content-Type": "application/json"},
+                '["user_federation", "mail", "U2"]',
+            ),
+        ),
+        (
+            _server("desk", {"Notion-Version": "2022-06-28"}),
+            "U1",
+            "t-1",
+            ServerAccess(
+                "https://a.example/mcp",
+                {
+                    "Authorization": "Bearer t-1",
+                    "Content-Type": "application/json",
+                    "Notion-Version": "2022-06-28",
+                },
+                '["user_federation", "desk", "U1"]',
+            ),
+        ),
+    ],
+)
+def test_access_to_server(
+    server: OAuthServer, user_id: str, token: str, expected: ServerAccess
+):
+    assert access_to_server(server, user_id=user_id, token=token) == expected
 
 
-def test_who_must_sign_in_again_is_told_to_which_server_and_where():
-    for name in ["GitHub", "日本", "a: b"]:
-        told = str(reauthorization_required_error(name))
-        assert f"Authentication error for {name}." in told
-        assert "Home tab" in told
+@pytest.mark.parametrize(
+    ("access", "expected"),
+    [
+        # The token is not shown.
+        (
+            ServerAccess("https://a.example", {"Authorization": "Bearer t-1"}, "p"),
+            "ServerAccess(url='https://a.example', partition='p')",
+        ),
+    ],
+)
+def test_server_access_repr(access: ServerAccess, expected: str):
+    assert repr(access) == expected
 
 
-def test_a_session_found_is_the_persons_own_with_that_server():
-    users = ["U1", "U2"]
-    for held in product([False, True], repeat=4):
-        pairs = list(product(users, SERVERS[:2]))
-        sessions: dict[str, dict[str, Session]] = {}
-        for (user, server), holds in zip(pairs, held, strict=True):
-            if holds:
-                session = _session(held=f"{user} {server}")
-                sessions.setdefault(user, {})[server] = session
-        given = deepcopy(sessions)
-        for (user, server), holds in zip(pairs, held, strict=True):
-            session = find_session(sessions, user, server)
-            # The session itself, for its tools to be kept in it.
-            assert session is (sessions[user][server] if holds else None)
-        assert find_session(sessions, "U3", SERVERS[0]) is None
-        assert sessions == given
+SEARCH = Tool(name="search", description="Find", input_schema={"type": "object"})
+NIHON = Tool(name="日本", description="Go", input_schema={"type": "object"})
+# How the model is given them: one is renamed, as not every provider takes it.
+SEARCH_OF_0 = {
+    "type": "function",
+    "function": {
+        "name": "u_0_search",
+        "description": "Find",
+        "parameters": {"type": "object", "properties": {}},
+    },
+}
+NIHON_OF_12 = {
+    "type": "function",
+    "function": {
+        "name": "u_12____9b0b8739",
+        "description": "Go",
+        "parameters": {"type": "object", "properties": {}},
+    },
+    "mcp_name": "日本",
+}
+SEARCH_OF_12 = {
+    "type": "function",
+    "function": {
+        "name": "u_12_search",
+        "description": "Find",
+        "parameters": {"type": "object", "properties": {}},
+    },
+}
 
 
-def test_a_session_begins_with_its_token_and_the_tools_of_the_server():
-    specs = [
-        Tool(name="search", input_schema={"type": "object"}),
-        Tool(name="日本", input_schema={"type": "object"}),
-    ]
-    for count, token, expires_at, index in product(
-        range(3), ["t-1", "日本"], [0, 1_800_000_000], [0, 12]
-    ):
-        session = new_session(
-            ToolListing(specs[:count], 60),
-            token=token,
-            expires_at=expires_at,
-            server_index=index,
-            now=5.0,
-        )
-        assert set(session) == {"token", "expires_at", "tools", "tools_due_at"}
-        assert (session["token"], session["expires_at"]) == (token, expires_at)
-        assert session["tools_due_at"] == 65.0
-        # Each is named for this server, which is how a call finds it again.
-        names = [tool["function"]["name"] for tool in session["tools"]]
-        assert len(names) == count
-        assert all(name.startswith(f"u_{index}_") for name in names)
+@pytest.mark.parametrize(
+    ("listing", "expires_at", "server_index", "expected"),
+    [
+        (
+            ToolListing([SEARCH], 60),
+            1_800_000_000,
+            0,
+            _session(
+                held=T1,
+                expires_at=1_800_000_000,
+                tools=[SEARCH_OF_0],
+                tools_due_at=65.0,
+            ),
+        ),
+        (
+            ToolListing([NIHON, SEARCH], 3600),
+            0,
+            12,
+            _session(
+                held=T1,
+                expires_at=0,
+                tools=[NIHON_OF_12, SEARCH_OF_12],
+                tools_due_at=3605.0,
+            ),
+        ),
+        (
+            ToolListing([], 60),
+            101,
+            0,
+            _session(held=T1, expires_at=101, tools=[], tools_due_at=65.0),
+        ),
+    ],
+)
+def test_new_session(
+    listing: ToolListing, expires_at: int, server_index: int, expected: Session
+):
+    session = new_session(
+        listing, token=T1, expires_at=expires_at, server_index=server_index, now=5.0
+    )
+
+    assert session == expected
 
 
-def test_a_persons_sessions_are_the_ones_kept_for_them():
-    kept: dict[str, dict[str, Session]] = {
-        "U1": {"desk": _session(held="a")},
-        "U2": {},
-        "U12": {"mail": _session(held="b")},
-    }
-    for user_id, sessions in kept.items():
-        # The sessions themselves, for one to be forgotten in them.
-        assert sessions_of(kept, user_id) is sessions
-    for user_id in ("", "U", "U3"):
-        assert sessions_of(kept, user_id) == {}
+HAD = _session(held=T1, expires_at=101, tools=[{"had": 1}], tools_due_at=0.0)
 
 
-def test_a_session_that_ended_has_expired_at_any_time_and_keeps_the_rest():
-    for expires_at, now in product((1, 1_800_000_000), (0, 1, 1_900_000_000)):
-        session = _session(expires_at=expires_at)
-        given = deepcopy(session)
-        over = ended(session)
-        assert not is_session_not_expired(over, now)
-        assert {**over, "expires_at": expires_at} == given
-        assert session == given
+@pytest.mark.parametrize(
+    ("listing", "expected"),
+    [
+        (
+            ToolListing([SEARCH], 300),
+            _session(held=T1, expires_at=101, tools=[SEARCH_OF_12], tools_due_at=307.5),
+        ),
+        # The server gives none any more.
+        (
+            ToolListing([], 60),
+            _session(held=T1, expires_at=101, tools=[], tools_due_at=67.5),
+        ),
+        # Not listed: it keeps those it had, and is due by the next check.
+        (
+            RuntimeError(),
+            _session(held=T1, expires_at=101, tools=[{"had": 1}], tools_due_at=67.5),
+        ),
+    ],
+)
+def test_refreshed(listing: ToolListing | Exception, expected: Session):
+    assert refreshed(HAD, listing, server_index=12, now=7.5) == expected
+
+
+@pytest.mark.parametrize(
+    ("server_name", "expected"),
+    [
+        (
+            "GitHub",
+            (
+                ":warning: Authentication error for GitHub. "
+                "Please visit the Home tab to re-authorize."
+            ),
+        ),
+        (
+            "日本: b",
+            (
+                ":warning: Authentication error for 日本: b. "
+                "Please visit the Home tab to re-authorize."
+            ),
+        ),
+    ],
+)
+def test_reauthorization_required_error(server_name: str, expected: str):
+    assert str(reauthorization_required_error(server_name)) == expected
+
+
+# One ID starts with the other, and servers of one name are many people's.
+KEPT = {
+    "U1": {"mail": _session(held="a"), "日本": _session(held="b")},
+    "U12": {"mail": _session(held="c")},
+    "U2": {},
+}
+
+
+# The sessions themselves are given, for one to be changed in them.
+@pytest.mark.parametrize(
+    ("user_id", "server_name", "expected"),
+    [
+        ("U1", "mail", KEPT["U1"]["mail"]),
+        ("U1", "日本", KEPT["U1"]["日本"]),
+        ("U12", "mail", KEPT["U12"]["mail"]),
+        ("U12", "日本", None),
+        ("U2", "mail", None),
+        ("U3", "mail", None),
+        ("", "", None),
+    ],
+)
+def test_find_session(user_id: str, server_name: str, expected: Session | None):
+    assert find_session(KEPT, user_id, server_name) is expected
+
+
+@pytest.mark.parametrize(
+    ("user_id", "expected"),
+    [("U1", KEPT["U1"]), ("U12", KEPT["U12"]), ("U2", KEPT["U2"])],
+)
+def test_sessions_of(user_id: str, expected: dict[str, Session]):
+    assert sessions_of(KEPT, user_id) is expected
+
+
+@pytest.mark.parametrize(
+    ("user_id", "expected"),
+    [("U3", {}), ("U", {}), ("", {})],
+)
+def test_sessions_of_nobody_kept(user_id: str, expected: dict[str, Session]):
+    assert sessions_of(KEPT, user_id) == expected

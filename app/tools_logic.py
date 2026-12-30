@@ -150,6 +150,20 @@ def usable_classic_tools(
     return usable, skipped
 
 
+def tools_together(*groups: list[dict] | None) -> list[dict]:
+    """
+    Put the tools of every kind together.
+
+    Args:
+        *groups (list[dict] | None): The tools of each kind, or None for a kind
+            that is not offered.
+
+    Returns:
+        list[dict]: The tools, one kind after another.
+    """
+    return [tool for group in groups for tool in group or ()]
+
+
 def tools_owner(channel: str | None, user_id: str | None) -> str | None:
     """
     Name the user whose own tools a reply offers: those of the servers they

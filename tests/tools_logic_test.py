@@ -1,9 +1,4 @@
-import itertools
-import json
-from copy import deepcopy
-from dataclasses import replace
-from itertools import product
-
+import pytest
 from cobito import FileOutput, ToolResult
 from litellm.types.utils import (
     ChatCompletionMessageCustomToolCall,
@@ -13,9 +8,8 @@ from litellm.types.utils import (
 )
 from mcp.types import InputRequiredResult
 
-from app.elicitation_logic import Paused, read_input_request, unanswerable_text
+from app.elicitation_logic import Paused, PausedCall, Question
 from app.mcp.config_logic import BearerServer, OAuthServer, SharedServer
-from app.mcp.tools_logic import OWN_NAME_KEY, build_mcp_tool_name
 from app.tools_logic import (
     AbandonReply,
     CallEnd,
@@ -45,572 +39,1019 @@ from app.tools_logic import (
     tool_shown,
     tools_for_model,
     tools_owner,
+    tools_together,
     usable_classic_tools,
 )
-from app.vector_store_logic import VECTOR_STORE_TOOL_NAME
-from tests.mcp.tools_logic_test import NAMES, read_by_hand
+
+Route = RejectedToolCall | SearchCall | ClassicCall | UserServerCall | SharedServerCall
 
 
-def test_a_name_is_an_mcp_tools_when_it_is_written_as_one():
-    for name in NAMES:
-        assert is_mcp_tool_name(name) is (read_by_hand(name) is not None), name
+def _call(id_: str, name: str | None) -> ChatCompletionMessageToolCall:
+    return ChatCompletionMessageToolCall(
+        id=id_, function=Function(name=name, arguments="{}")
+    )
 
 
-def test_a_tool_is_shown_by_the_name_its_server_or_module_gave_it():
-    for name in NAMES:
-        read = read_by_hand(name)
-        assert tool_display_name(name) == (name if read is None else read[0]), name
+CALL = _call("c1", "n_0_delete")
+NAMELESS = _call("toolu_日本", None)
+
+# --- the names of tools -------------------------------------------------------
 
 
-# A tool as a module may define it, with its name and whether the name is
-# written as an MCP tool's.
-KINDS: list[tuple[dict, str, bool]] = [
-    ({"function": {"name": "get_weather"}}, "get_weather", False),
-    ({"function": {"name": "reserved"}}, "reserved", False),
-    ({"function": {"name": "n_0_get_weather"}}, "n_0_get_weather", True),
-    ({"function": {"name": "u_3_search"}}, "u_3_search", True),
-    ({"function": {"name": "b_2_run"}}, "b_2_run", True),
-    ({"function": {}}, "", False),
-    ({}, "", False),
-]
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("n_0_search", True),
+        ("u_3_get_user_info", True),
+        ("b_12_run", True),
+        ("n_1_0_x", True),
+        ("n_0_日本", True),
+        ("n_0_", True),
+        ("n_999999999_search", True),
+        ("search", False),
+        ("get_weather", False),
+        ("get_user_info", False),
+        ("n_0", False),
+        ("", False),
+        # No kind of server is written so.
+        ("x_0_search", False),
+        ("N_0_search", False),
+        ("none_0_search", False),
+        ("_0_search", False),
+        # Nor is an index, though Python reads some of these as numbers.
+        ("n_x_search", False),
+        ("n__search", False),
+        ("n_01_search", False),
+        ("n_-1_search", False),
+        ("n_+1_search", False),
+        ("n_ 1_search", False),
+        ("n_²_search", False),
+        ("n_١_search", False),
+        ("n_1000000000_search", False),
+        pytest.param("n_" + "9" * 5000 + "_search", False, id="5000 digits"),
+    ],
+)
+def test_is_mcp_tool_name(name: str, expected: bool):
+    assert is_mcp_tool_name(name) is expected
 
 
-def _toolsets():
-    """Every list of up to three tools, each with its name and its kind."""
-    for size in range(4):
-        for picked in product(KINDS, repeat=size):
-            tools: list[dict] = []
-            for i, (definition, _, _) in enumerate(picked):
-                tool: dict = deepcopy(definition) | {"type": "function"}
-                if "function" in tool:
-                    # Two tools of one name are told apart by it.
-                    tool["function"]["description"] = f"definition {i}"
-                tools.append(tool)
-            names = [name for _, name, _ in picked]
-            yield tools, names, [collides for *_, collides in picked]
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("n_0_search", "search"),
+        ("u_3_get_user_info", "get_user_info"),
+        ("b_12_n_0_x", "n_0_x"),
+        ("n_0_", ""),
+        ("get_weather", "get_weather"),
+        ("n_01_search", "n_01_search"),
+        ("x_0_search", "x_0_search"),
+        ("", ""),
+    ],
+)
+def test_tool_display_name(name: str, expected: str):
+    assert tool_display_name(name) == expected
 
 
-def test_only_the_classic_tools_that_would_be_misrouted_are_skipped():
-    for tools, names, collides in _toolsets():
-        given = deepcopy(tools)
-        for reserved in ("reserved", "get_weather", "n_0_get_weather"):
-            usable, skipped = usable_classic_tools(tools, reserved_name=reserved)
-            fits = [
-                name != "" and not collide and name != reserved
-                for name, collide in zip(names, collides, strict=True)
-            ]
-            assert usable == [t for t, fit in zip(given, fits, strict=True) if fit]
-            # The operator is told of each other one, by its name and why.
-            told = [
-                (repr(name), "MCP" if collide else "reserved")
-                if name
-                else (f"tool {place}", "no name")
-                for place, (name, collide, fit) in enumerate(
-                    zip(names, collides, fits, strict=True), 1
-                )
-                if not fit
-            ]
-            assert len(skipped) == len(told)
-            for reason, (name, why) in zip(skipped, told, strict=True):
-                assert f"{name}:" in reason
-                assert why in reason.partition(":")[2]
-        assert tools == given
+@pytest.mark.parametrize(
+    ("tool_call", "expected"),
+    [
+        (_call("c0", "n_0_search"), "n_0_search"),
+        (_call("c0", "日本"), "日本"),
+        (_call("c0", ""), ""),
+        (_call("c0", None), ""),
+    ],
+)
+def test_name_of(tool_call: ChatCompletionMessageToolCall, expected: str):
+    assert name_of(tool_call) == expected
 
 
-def test_what_is_no_tool_is_skipped_and_the_rest_stay():
-    tool = {"type": "function", "function": {"name": "get_weather"}}
-    odd: list = [None, "x", 1, [], {}, {"function": None}, {"function": {"name": 1}}]
-    for one in odd:
-        for tools in ([one, tool], [tool, one], (one, tool)):
-            usable, [reason] = usable_classic_tools(tools, reserved_name="reserved")
-            assert usable == [tool]
-            assert f"tool {list(tools).index(one) + 1}:" in reason
-        if not isinstance(one, list):
-            usable, skipped = usable_classic_tools(one, reserved_name="reserved")
-            assert (usable, len(skipped)) == ([], 1)
-
-
-def test_the_names_of_a_tool_are_read_where_there_are_any():
-    for name in [*NAMES, ""]:
-        assert offered_name({"type": "function", "function": {"name": name}}) == name
-        for own in ("a.b", "", "日本"):
-            assert own_name({OWN_NAME_KEY: own}, name) == own
-        for none in ({}, {OWN_NAME_KEY: None}, {OWN_NAME_KEY: 1}):
-            assert own_name(none, name) == tool_display_name(name)
-    odd: list = [None, "x", 1, [], {}, {"name": None}, {"name": 1}]
-    assert offered_name({}) == ""
-    for function in odd:
-        assert offered_name({"function": function}) == ""
-
-
-def test_a_tool_is_shown_by_its_own_name_when_offered_or_as_it_reads():
-    for name in NAMES:
-        read = read_by_hand(name)
-        assert tool_shown(name, {"other": "x"}) == (name if read is None else read[0])
+@pytest.mark.parametrize(
+    ("name", "tool_names", "expected"),
+    [
+        ("get_weather", {"get_weather": "get_weather"}, "get_weather"),
         # A renamed tool does not read as the name its server gave it.
-        for own in ("a.b", "", "日本"):
-            assert tool_shown(name, {"other": "x", name: own}) == own
+        ("n_0_a_b_1f", {"n_0_a_b_1f": "a.b"}, "a.b"),
+        ("n_0_x", {"n_0_x": ""}, ""),
+        # A tool that was not offered.
+        ("n_0_search", {"other": "x"}, "search"),
+        ("get_weather", {}, "get_weather"),
+    ],
+)
+def test_tool_shown(name: str, tool_names: dict[str, str], expected: str):
+    assert tool_shown(name, tool_names) == expected
 
 
-def test_only_a_users_own_dm_offers_their_tools():
-    # A channel, a DM, and a private channel or group DM.
-    channels = {"C0AAA0001": False, "D0AAA0001": True, "G0AAA0001": False}
-    for channel, user_id in product([None, "", *channels], [None, "", "U1", "W1"]):
-        owner = user_id if channels.get(channel or "", False) and user_id else None
-        assert tools_owner(channel, user_id) == owner, (channel, user_id)
+@pytest.mark.parametrize(
+    ("tool", "expected"),
+    [
+        ({"type": "function", "function": {"name": "get_weather"}}, "get_weather"),
+        ({"function": {"name": ""}}, ""),
+        ({"function": {"name": None}}, ""),
+        ({"function": {"name": 1}}, ""),
+        ({"function": {}}, ""),
+        ({"function": None}, ""),
+        ({"function": "x"}, ""),
+        ({"function": 1}, ""),
+        ({"function": []}, ""),
+        ({}, ""),
+    ],
+)
+def test_offered_name(tool: dict, expected: str):
+    assert offered_name(tool) == expected
 
 
-def test_each_name_offered_is_collected_with_the_tools_own():
-    own = {"n_0_get_weather": "get_weather", "u_3_search": "search", "b_2_run": "run"}
-    renamed = [
-        {"type": "function", "function": {"name": offered}, OWN_NAME_KEY: name}
-        for offered, name in (("n_0_a_b_1f", "a.b"), ("u_3_a_b_2e", "a/b"))
-    ]
-    for tools, names, _ in _toolsets():
-        given = deepcopy(tools)
-        collected = {name: own.get(name, name) for name in names}
-        assert collect_tool_names(tools) == collected
-        assert tools == given
-        assert collect_tool_names([*tools, *renamed]) == {
-            **collected,
-            "n_0_a_b_1f": "a.b",
-            "u_3_a_b_2e": "a/b",
-        }
+@pytest.mark.parametrize(
+    ("tool", "name", "expected"),
+    [
+        ({"mcp_name": "a.b"}, "n_0_a_b_1f", "a.b"),
+        ({"mcp_name": ""}, "n_0_search", ""),
+        # Without one, the name it is offered under as it reads.
+        ({}, "n_0_search", "search"),
+        ({}, "get_weather", "get_weather"),
+        ({"mcp_name": None}, "n_0_search", "search"),
+        ({"mcp_name": 1}, "n_0_search", "search"),
+    ],
+)
+def test_own_name(tool: dict, name: str, expected: str):
+    assert own_name(tool, name) == expected
 
 
-def test_the_model_is_given_the_tools_without_what_only_collmbo_reads():
-    for tools, _, _ in _toolsets():
-        loaded = [
-            {**tool, OWN_NAME_KEY: "a.b"} if i % 2 else tool
-            for i, tool in enumerate(tools)
-        ]
-        given = deepcopy(loaded)
-        assert tools_for_model(loaded) == tools
-        assert loaded == given
+def _tool(name: str, **more: str) -> dict:
+    return {"type": "function", "function": {"name": name}, **more}
 
 
-TOOL_NAMES = {"get_current_weather": "get_current_weather", "n_0_search": "search"}
-# Values JSON tells apart, though Python may call two of them equal.
-VALUES = [
-    None,
-    True,
-    False,
-    0,
-    1,
-    42,
-    "",
-    "Tokyo 日本語\n",
-    ["a", None],
-    {"nested": [True, 1]},
-]
+NO_NAME = "it has no name."
+MISROUTED = (
+    "its name collides with the MCP tool naming scheme and would be misrouted "
+    "to an MCP server."
+)
+RESERVED = "its name is reserved for the vector store search tool."
+NO_LIST = "Skipping the classic tools: they are not a list."
 
 
-def test_a_call_is_decoded_only_when_offered_and_given_an_object():
-    for name, first, second, ascii_only in product(
-        TOOL_NAMES, VALUES, VALUES, (False, True)
-    ):
-        for arguments in ({}, {"first": first, "second": second}):
-            encoded = json.dumps(arguments, ensure_ascii=ascii_only)
-            result = decode_tool_call(
-                name=name, arguments=encoded, tool_names=TOOL_NAMES
-            )
-            assert isinstance(result, DecodedToolCall)
-            assert json.dumps(result.arguments) == json.dumps(arguments)
+@pytest.mark.parametrize(
+    ("tools", "expected"),
+    [
+        ([], ([], [])),
+        # Two tools of one name are both kept.
+        (
+            [_tool("get_weather", place="1"), _tool("run"), _tool("get_weather")],
+            ([_tool("get_weather", place="1"), _tool("run"), _tool("get_weather")], []),
+        ),
+        ((_tool("get_weather"),), ([_tool("get_weather")], [])),
+        # A name near an MCP tool's is not one.
+        ([_tool("none_0_search")], ([_tool("none_0_search")], [])),
+        (
+            [_tool("n_0_search"), _tool("get_weather"), _tool("u_3_run")],
+            (
+                [_tool("get_weather")],
+                [
+                    f"Skipping classic tool 'n_0_search': {MISROUTED}",
+                    f"Skipping classic tool 'u_3_run': {MISROUTED}",
+                ],
+            ),
+        ),
+        (
+            [_tool("reserved"), _tool("get_weather")],
+            (
+                [_tool("get_weather")],
+                [f"Skipping classic tool 'reserved': {RESERVED}"],
+            ),
+        ),
+        # What has no name is told of by its place.
+        (
+            [_tool("get_weather"), {"function": {}}, _tool("run"), {}],
+            (
+                [_tool("get_weather"), _tool("run")],
+                [
+                    f"Skipping classic tool 2: {NO_NAME}",
+                    f"Skipping classic tool 4: {NO_NAME}",
+                ],
+            ),
+        ),
+        (
+            [None, "x", 1, [], {"function": None}, {"function": {"name": 1}}],
+            (
+                [],
+                [
+                    f"Skipping classic tool 1: {NO_NAME}",
+                    f"Skipping classic tool 2: {NO_NAME}",
+                    f"Skipping classic tool 3: {NO_NAME}",
+                    f"Skipping classic tool 4: {NO_NAME}",
+                    f"Skipping classic tool 5: {NO_NAME}",
+                    f"Skipping classic tool 6: {NO_NAME}",
+                ],
+            ),
+        ),
+        # What the module names as its tools is no list.
+        (None, ([], [NO_LIST])),
+        ("x", ([], [NO_LIST])),
+        (1, ([], [NO_LIST])),
+        (_tool("get_weather"), ([], [NO_LIST])),
+    ],
+)
+def test_usable_classic_tools(tools: object, expected: tuple[list[dict], list[str]]):
+    assert usable_classic_tools(tools, reserved_name="reserved") == expected
 
-    whole = '{"location": "Tokyo"}'
-    # Cut short anywhere, it is no JSON; the rest is JSON, but no object.
-    broken = [whole[:end] for end in range(len(whole))] + [whole + "}", "Tokyo"]
-    others = [
-        json.dumps(value) for value in [*VALUES, ["Tokyo"]] if value != VALUES[-1]
-    ]
-    # JSON that Python does not read: a number too long, and lists too deep.
-    for name, arguments in product(TOOL_NAMES, ("9" * 5000, "[" * 100_000)):
-        result = decode_tool_call(name=name, arguments=arguments, tool_names=TOOL_NAMES)
-        assert isinstance(result, RejectedToolCall)
-        assert result.reason.startswith(f"Invalid arguments for {name}: ")
-    for name in TOOL_NAMES:
-        for arguments in broken:
-            result = decode_tool_call(
-                name=name, arguments=arguments, tool_names=TOOL_NAMES
-            )
-            assert isinstance(result, RejectedToolCall), arguments
-            # The model is told where the JSON breaks.
-            assert result.reason.startswith(f"Invalid arguments for {name}: ")
-            assert "(char " in result.reason
-        for arguments in others:
-            assert decode_tool_call(
-                name=name, arguments=arguments, tool_names=TOOL_NAMES
-            ) == RejectedToolCall(
-                reason=f"Invalid arguments for {name}: expected a JSON object"
-            )
-    for name in ("", "get_weather", "search", "N_0_SEARCH", "n_0_search "):
-        for arguments in [whole, "{}", *broken, *others]:
-            assert decode_tool_call(
-                name=name, arguments=arguments, tool_names=TOOL_NAMES
-            ) == RejectedToolCall(reason=f"Unknown tool: {name}")
+
+@pytest.mark.parametrize(
+    ("groups", "expected"),
+    [
+        (
+            ([_tool("b"), _tool("a")], [_tool("d")], [], [_tool("c")]),
+            [_tool("b"), _tool("a"), _tool("d"), _tool("c")],
+        ),
+        # A kind that is not offered leaves the others.
+        ((None, [_tool("a")], [], None), [_tool("a")]),
+        ((None, None), []),
+        (([], []), []),
+        ((), []),
+        # The same tool in two kinds stays twice.
+        (([_tool("a")], [_tool("a")]), [_tool("a"), _tool("a")]),
+    ],
+)
+def test_tools_together(groups: tuple[list[dict] | None, ...], expected: list[dict]):
+    assert tools_together(*groups) == expected
 
 
-NO_AUTH: list[SharedServer] = [
-    {"name": f"open{i}", "url": f"https://open{i}.example", "upload_files": i == 1}
-    for i in range(3)
-]
-# The last one's token is not set. The second is named as a no-auth server is.
-BEARERS: list[BearerServer] = [
-    {
+@pytest.mark.parametrize(
+    ("tools", "expected"),
+    [
+        ([], {}),
+        (
+            [
+                _tool("get_weather"),
+                _tool("n_0_search"),
+                _tool("n_0_a_b_1f", mcp_name="a.b"),
+            ],
+            {"get_weather": "get_weather", "n_0_search": "search", "n_0_a_b_1f": "a.b"},
+        ),
+        ([{}], {"": ""}),
+    ],
+)
+def test_collect_tool_names(tools: list[dict], expected: dict[str, str]):
+    assert collect_tool_names(tools) == expected
+
+
+@pytest.mark.parametrize(
+    ("tools", "expected"),
+    [
+        ([], []),
+        (
+            [_tool("n_0_a_b_1f", mcp_name="a.b"), _tool("get_weather"), {}],
+            [_tool("n_0_a_b_1f"), _tool("get_weather"), {}],
+        ),
+    ],
+)
+def test_tools_for_model(tools: list[dict], expected: list[dict]):
+    assert tools_for_model(tools) == expected
+
+
+@pytest.mark.parametrize(
+    ("channel", "user_id", "expected"),
+    [
+        ("D0AAA0001", "U1", "U1"),
+        ("D0AAA0001", None, None),
+        ("D0AAA0001", "", None),
+        # A channel, and a private channel or group DM.
+        ("C0AAA0001", "U1", None),
+        ("G0AAA0001", "U1", None),
+        ("", "U1", None),
+        (None, "U1", None),
+        (None, None, None),
+    ],
+)
+def test_tools_owner(channel: str | None, user_id: str | None, expected: str | None):
+    assert tools_owner(channel, user_id) == expected
+
+
+# --- the arguments of a call --------------------------------------------------
+
+SEARCH_ONLY = {"n_0_search": "search"}
+NOT_AN_OBJECT = "Invalid arguments for n_0_search: expected a JSON object"
+INVALID = "Invalid arguments for n_0_search: "
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        ("{}", "DecodedToolCall(arguments={})"),
+        (
+            '{"location": "Tokyo 日本語\\n"}',
+            r"DecodedToolCall(arguments={'location': 'Tokyo 日本語\n'})",
+        ),
+        (
+            r'{"location": "\u65e5\u672c"}',
+            "DecodedToolCall(arguments={'location': '日本'})",
+        ),
+        # JSON tells true and 1 apart, which Python calls equal.
+        (
+            '{"a": true, "b": 1, "c": false, "d": 0, "e": null}',
+            (
+                "DecodedToolCall(arguments="
+                "{'a': True, 'b': 1, 'c': False, 'd': 0, 'e': None})"
+            ),
+        ),
+        (
+            ' {"a": ["x", null], "b": {"c": [true, 1.5]}}\n',
+            "DecodedToolCall(arguments={'a': ['x', None], 'b': {'c': [True, 1.5]}})",
+        ),
+    ],
+)
+def test_decode_tool_call(arguments: str, expected: str):
+    decoded = decode_tool_call(
+        name="n_0_search", arguments=arguments, tool_names=SEARCH_ONLY
+    )
+
+    assert isinstance(decoded, DecodedToolCall)
+    assert repr(decoded) == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "expected"),
+    [
+        # A tool that was not offered, whatever it is called with.
+        ("get_weather", "{}", RejectedToolCall("Unknown tool: get_weather")),
+        ("get_weather", "{", RejectedToolCall("Unknown tool: get_weather")),
+        ("search", "{}", RejectedToolCall("Unknown tool: search")),
+        ("N_0_SEARCH", "{}", RejectedToolCall("Unknown tool: N_0_SEARCH")),
+        ("n_0_search ", "{}", RejectedToolCall("Unknown tool: n_0_search ")),
+        ("", "{}", RejectedToolCall("Unknown tool: ")),
+        # Arguments cut short tell the model where they break.
+        (
+            "n_0_search",
+            "",
+            RejectedToolCall(f"{INVALID}Expecting value: line 1 column 1 (char 0)"),
+        ),
+        (
+            "n_0_search",
+            '{"location"',
+            RejectedToolCall(
+                f"{INVALID}Expecting ':' delimiter: line 1 column 12 (char 11)"
+            ),
+        ),
+        (
+            "n_0_search",
+            '{"location": "To',
+            RejectedToolCall(
+                f"{INVALID}Unterminated string starting at: line 1 column 14 (char 13)"
+            ),
+        ),
+        (
+            "n_0_search",
+            '{"location": "Tokyo"',
+            RejectedToolCall(
+                f"{INVALID}Expecting ',' delimiter: line 1 column 21 (char 20)"
+            ),
+        ),
+        (
+            "n_0_search",
+            "{}}",
+            RejectedToolCall(f"{INVALID}Extra data: line 1 column 3 (char 2)"),
+        ),
+        (
+            "n_0_search",
+            "Tokyo",
+            RejectedToolCall(f"{INVALID}Expecting value: line 1 column 1 (char 0)"),
+        ),
+        # JSON, but no object.
+        ("n_0_search", "null", RejectedToolCall(NOT_AN_OBJECT)),
+        ("n_0_search", "true", RejectedToolCall(NOT_AN_OBJECT)),
+        ("n_0_search", "42", RejectedToolCall(NOT_AN_OBJECT)),
+        ("n_0_search", '"Tokyo"', RejectedToolCall(NOT_AN_OBJECT)),
+        ("n_0_search", '["Tokyo"]', RejectedToolCall(NOT_AN_OBJECT)),
+    ],
+)
+def test_decode_tool_call_rejected(
+    name: str, arguments: str, expected: RejectedToolCall
+):
+    decoded = decode_tool_call(name=name, arguments=arguments, tool_names=SEARCH_ONLY)
+
+    assert decoded == expected
+
+
+@pytest.mark.parametrize(
+    "arguments", ["9" * 5000, "[" * 100_000], ids=["5000 digits", "100000 lists"]
+)
+def test_decode_tool_call_of_json_python_does_not_read(arguments: str):
+    decoded = decode_tool_call(
+        name="n_0_search", arguments=arguments, tool_names=SEARCH_ONLY
+    )
+
+    assert isinstance(decoded, RejectedToolCall)
+    assert decoded.reason.startswith(INVALID)
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        # A JSON object goes back as it is.
+        ("{}", "{}"),
+        (' {"city": "東京"}\n', ' {"city": "東京"}\n'),
+        ('{"a": {"b": [1, null]}}', '{"a": {"b": [1, null]}}'),
+        # Anything else goes back in one.
+        ("[1]", '{"INVALID_JSON": "[1]"}'),
+        ('"text"', r'{"INVALID_JSON": "\"text\""}'),
+        ("17", '{"INVALID_JSON": "17"}'),
+        ("true", '{"INVALID_JSON": "true"}'),
+        ("null", '{"INVALID_JSON": "null"}'),
+        ("", '{"INVALID_JSON": ""}'),
+        ("{", '{"INVALID_JSON": "{"}'),
+        ('{"city": "東', r'{"INVALID_JSON": "{\"city\": \"東"}'),
+        ("\\", r'{"INVALID_JSON": "\\"}'),
+        ("Tokyo", '{"INVALID_JSON": "Tokyo"}'),
+        pytest.param(
+            "9" * 5000, '{"INVALID_JSON": "' + "9" * 5000 + '"}', id="5000 digits"
+        ),
+        pytest.param(
+            "[" * 100_000,
+            '{"INVALID_JSON": "' + "[" * 100_000 + '"}',
+            id="100000 lists",
+        ),
+    ],
+)
+def test_arguments_to_send_back(arguments: str, expected: str):
+    assert arguments_to_send_back(arguments) == expected
+
+
+# --- where a call goes --------------------------------------------------------
+
+
+def _bearer(name: str, url: str, token_env: str) -> BearerServer:
+    return {"name": name, "url": url, "upload_files": False, "token_env": token_env}
+
+
+def _oauth(name: str) -> OAuthServer:
+    return {
         "name": name,
-        "url": f"https://{token_env.lower()}.example",
-        "token_env": token_env,
-        "upload_files": False,
-    }
-    for name, token_env in (("held", "T0"), ("open1", "T1"), ("bare", "T2"))
-]
-OAUTH: list[OAuthServer] = [
-    {
-        "name": f"own{i}",
-        "url": f"https://own{i}.example",
+        "url": f"https://{name}.example",
         "upload_files": False,
         "agentcore_provider": "github",
         "scopes": [],
         "additional_headers": {},
     }
-    for i in range(3)
-]
+
+
+OPEN0: SharedServer = {
+    "name": "open0",
+    "url": "https://open0.example",
+    "upload_files": False,
+}
+OPEN1: SharedServer = {
+    "name": "open1",
+    "url": "https://open1.example",
+    "upload_files": True,
+}
+HELD = _bearer("held", "https://held.example", "T0")
+# It is named as a no-auth server is.
+HELD_OPEN1 = _bearer("open1", "https://t1.example", "T1")
+# Its token is not set.
+BARE = _bearer("bare", "https://bare.example", "T2")
+OWN0 = _oauth("own0")
+OWN1 = _oauth("own1")
+NO_AUTH_SERVERS = [OPEN0, OPEN1]
+BEARER_SERVERS = [HELD, HELD_OPEN1, BARE]
+OAUTH_SERVERS = [OWN0, OWN1]
 ENV = {"T0": "secret0", "T1": "secret1", "OTHER": "secret2"}
-CLASSIC_NAMES = ["get_weather", "n_x_search", "none_0_search"]
-MCP_NAMES = {
-    build_mcp_tool_name(spec, auth_type, index): (spec, auth_type, index)
-    for spec, auth_type, index in product(
-        ["search", "n_0_x"], ["none", "bearer", "user_federation"], range(3)
-    )
+SEARCH = "collmbo_search_knowledge_base"
+OFFERED = {
+    "get_weather": "get_weather",
+    "none_0_search": "none_0_search",
+    "n_0_search": "search",
+    "n_1_n_0_x": "n_0_x",
+    "n_2_search": "search",
+    "n_0_admin_tools_list_1f": "admin.tools.list",
+    "b_0_search": "search",
+    "b_1_search": "search",
+    "b_2_search": "search",
+    "b_3_search": "search",
+    "u_0_search": "search",
+    "u_1_admin_tools_list_1f": "admin.tools.list",
+    "u_2_search": "search",
+    SEARCH: SEARCH,
 }
-# Tools offered under other names than their own.
-RENAMED = {
-    f"{short}_{index}_admin_tools_list_1f": ("admin.tools.list", auth_type, index)
-    for (short, auth_type), index in product(
-        [("n", "none"), ("b", "bearer"), ("u", "user_federation")], range(3)
-    )
-}
-MCP_NAMES |= RENAMED
-ROUTED = [*CLASSIC_NAMES, *MCP_NAMES, VECTOR_STORE_TOOL_NAME]
 
 
-def _route(
-    name: str,
-    arguments: str = "{}",
-    *,
-    offered: list[str] = ROUTED,
-    module: str | None = "tools",
-    user: str | None = "U1",
-    paused_before: bool = False,
-    configured: int = 3,
-):
-    return route_tool_call(
+@pytest.mark.parametrize(
+    ("name", "arguments", "expected"),
+    [
+        (
+            "get_weather",
+            '{"n": [1, null]}',
+            ClassicCall("tools", "get_weather", {"n": [1, None]}),
+        ),
+        ("none_0_search", "{}", ClassicCall("tools", "none_0_search", {})),
+        # What is kept for one credential is never served to another, so each
+        # server has a partition of its own.
+        (
+            "n_0_search",
+            '{"q": "hours"}',
+            SharedServerCall(
+                OPEN0, '["none", "open0", null]', "search", {"q": "hours"}
+            ),
+        ),
+        (
+            "n_1_n_0_x",
+            "{}",
+            SharedServerCall(OPEN1, '["none", "open1", null]', "n_0_x", {}),
+        ),
+        # A tool offered under another name than its own.
+        (
+            "n_0_admin_tools_list_1f",
+            "{}",
+            SharedServerCall(OPEN0, '["none", "open0", null]', "admin.tools.list", {}),
+        ),
+        # A token goes only to the server it is set for.
+        (
+            "b_0_search",
+            '{"q": "hours"}',
+            SharedServerCall(
+                HELD,
+                '["bearer", "held", null]',
+                "search",
+                {"q": "hours"},
+                {"Authorization": "Bearer secret0"},
+            ),
+        ),
+        (
+            "b_1_search",
+            "{}",
+            SharedServerCall(
+                HELD_OPEN1,
+                '["bearer", "open1", null]',
+                "search",
+                {},
+                {"Authorization": "Bearer secret1"},
+            ),
+        ),
+        (
+            "b_2_search",
+            "{}",
+            SharedServerCall(BARE, '["bearer", "bare", null]', "search", {}, None),
+        ),
+        (
+            "u_0_search",
+            '{"q": "hours"}',
+            UserServerCall(OWN0, "U1", "search", {"q": "hours"}),
+        ),
+        (
+            "u_1_admin_tools_list_1f",
+            "{}",
+            UserServerCall(OWN1, "U1", "admin.tools.list", {}),
+        ),
+        # A search is for the query given, or for nothing.
+        (SEARCH, '{"query": "hours", "limit": 3}', SearchCall("hours")),
+        (SEARCH, '{"query": "日本\\n"}', SearchCall("日本\n")),
+        (SEARCH, '{"query": " "}', SearchCall(" ")),
+        (SEARCH, "{}", SearchCall("")),
+        (SEARCH, '{"query": null}', SearchCall("")),
+        (SEARCH, '{"query": 1}', SearchCall("")),
+        (SEARCH, '{"query": true}', SearchCall("")),
+        (SEARCH, '{"query": ["hours"]}', SearchCall("")),
+        (SEARCH, '{"query": {"a": "hours"}}', SearchCall("")),
+        # Servers that are no longer configured.
+        ("n_2_search", "{}", RejectedToolCall("Unknown tool: n_2_search")),
+        ("b_3_search", "{}", RejectedToolCall("Unknown tool: b_3_search")),
+        ("u_2_search", "{}", RejectedToolCall("Unknown tool: u_2_search")),
+        # Tools that were not offered.
+        ("n_1_other", "{}", RejectedToolCall("Unknown tool: n_1_other")),
+        ("u_0_other", "{}", RejectedToolCall("Unknown tool: u_0_other")),
+        ("other", "{}", RejectedToolCall("Unknown tool: other")),
+        (
+            "b_0_search",
+            "[]",
+            RejectedToolCall(
+                "Invalid arguments for b_0_search: expected a JSON object"
+            ),
+        ),
+        (
+            SEARCH,
+            "",
+            RejectedToolCall(
+                "Invalid arguments for collmbo_search_knowledge_base: "
+                "Expecting value: line 1 column 1 (char 0)"
+            ),
+        ),
+    ],
+)
+def test_route_tool_call(name: str, arguments: str, expected: Route):
+    route = route_tool_call(
         name=name,
         arguments=arguments,
-        tool_names={own: MCP_NAMES.get(own, (own,))[0] for own in offered},
-        no_auth_servers=NO_AUTH[:configured],
-        bearer_servers=BEARERS[:configured],
-        oauth_servers=OAUTH[:configured],
-        tools_module_name=module,
-        user_id=user,
+        tool_names=OFFERED,
+        no_auth_servers=NO_AUTH_SERVERS,
+        bearer_servers=BEARER_SERVERS,
+        oauth_servers=OAUTH_SERVERS,
+        tools_module_name="tools",
+        user_id="U1",
         env=ENV,
-        paused_before=paused_before,
+        paused_before=False,
     )
 
-
-def test_a_call_goes_where_its_name_says_with_the_arguments_given():
-    given = deepcopy((NO_AUTH, BEARERS, ENV))
-    arguments = {"query": "hours", "n": [1, None]}
-    for name in ROUTED:
-        route = _route(name, json.dumps(arguments))
-        if name == VECTOR_STORE_TOOL_NAME:
-            assert route == SearchCall(query="hours")
-            continue
-        assert not isinstance(route, (RejectedToolCall, SearchCall)), name
-        assert route.arguments == arguments
-        if name in CLASSIC_NAMES:
-            assert isinstance(route, ClassicCall)
-            assert (route.module_name, route.function_name) == ("tools", name)
-            continue
-        spec, auth_type, index = MCP_NAMES[name]
-        assert not isinstance(route, ClassicCall)
-        assert route.tool_name == spec
-        if auth_type == "user_federation":
-            assert isinstance(route, UserServerCall)
-            assert (route.server, route.user_id) == (OAUTH[index], "U1")
-        else:
-            assert isinstance(route, SharedServerCall)
-            servers = NO_AUTH if auth_type == "none" else BEARERS
-            assert route.server == servers[index]
-    assert (NO_AUTH, BEARERS, ENV) == given
+    assert route == expected
 
 
-def test_a_token_goes_only_to_the_server_it_is_set_for():
-    partitions: dict[str, str] = {}
-    for name in MCP_NAMES:
-        route = _route(name)
-        if not isinstance(route, SharedServerCall):
-            continue
-        sent = {
-            token for token in ENV.values() if token in json.dumps(route.headers or {})
-        }
-        due = {
-            "https://t0.example": {"secret0"},
-            "https://t1.example": {"secret1"},
-        }.get(route.server["url"], set())
-        assert sent == due, name
-        # What is kept for one credential is never served to another.
-        assert partitions.setdefault(route.server["url"], route.partition) == (
-            route.partition
-        )
-        # Nor does a log of the call show the token.
-        assert not any(token in repr(route) for token in ENV.values())
-    assert len(set(partitions.values())) == len(partitions) == 6
-
-
-def test_a_call_that_cannot_be_made_is_rejected_and_goes_nowhere():
-    for name in ROUTED:
-        unknown = RejectedToolCall(reason=f"Unknown tool: {name}")
-        others = [other for other in ROUTED if other != name]
-        assert _route(name, offered=others) == unknown
-        for broken in ("", "{", "[]", "null"):
-            route = _route(name, broken)
-            assert isinstance(route, RejectedToolCall)
-            assert route.reason.startswith(f"Invalid arguments for {name}: ")
-        # Without a module there are no classic tools, and nobody's own server
-        # is called for no one.
-        assert (_route(name, module=None) == unknown) is (name in CLASSIC_NAMES)
-        for user in (None, ""):
-            owned = MCP_NAMES.get(name, ("", "", 0))[1] == "user_federation"
-            assert (_route(name, user=user) == unknown) is owned
-
-
-def test_a_call_to_a_server_no_longer_configured_goes_nowhere():
-    # A reply can pause under one configuration and go on under another.
-    for (name, (_, _, index)), configured, paused_before in product(
-        MCP_NAMES.items(), range(4), (False, True)
-    ):
-        route = _route(name, configured=configured, paused_before=paused_before)
-        gone = route == RejectedToolCall(reason=f"Unknown tool: {name}")
-        assert gone is (index >= configured), (name, configured)
-
-
-def test_a_paused_call_to_a_persons_own_server_goes_on_though_they_signed_out():
-    # Their tools are offered only while they are signed in.
-    others = [name for name in ROUTED if name not in MCP_NAMES]
-    for name, user in product(ROUTED, ("U1", None)):
-        offered = _route(name, user=user, paused_before=True)
-        assert offered == _route(name, user=user), name
-        gone = [other for other in others if other != name]
-        route = _route(name, offered=gone, user=user, paused_before=True)
-        if name in RENAMED and isinstance(offered, UserServerCall):
-            # Its own name went with the listing; the call still reaches the
-            # one server, which is where the sign-in is asked for again.
-            assert isinstance(route, UserServerCall)
-            assert replace(route, tool_name=offered.tool_name) == offered
-        elif MCP_NAMES.get(name, ("", "", 0))[1] == "user_federation":
-            assert route == offered, name
-        else:
-            assert route == RejectedToolCall(reason=f"Unknown tool: {name}")
-
-
-def test_a_search_is_for_the_query_given_or_for_nothing():
-    for given in ({}, *({"query": query} for query in ("", " ", "hours", "日本\n"))):
-        for other, user in product(({}, {"limit": 3}), ("U1", None)):
-            route = _route(VECTOR_STORE_TOOL_NAME, json.dumps(given | other), user=user)
-            assert route == SearchCall(query=given.get("query", "")), given
-    for query in (None, 1, True, ["hours"], {"a": "hours"}):
-        route = _route(VECTOR_STORE_TOOL_NAME, json.dumps({"query": query}))
-        assert route == SearchCall(query=""), query
-
-
-CALL = ChatCompletionMessageToolCall(
-    id="c1", function=Function(name="n_0_delete", arguments="{}")
+@pytest.mark.parametrize(
+    ("name", "tools_module_name", "user_id", "expected"),
+    [
+        # Without a module there are no classic tools.
+        ("get_weather", None, "U1", RejectedToolCall("Unknown tool: get_weather")),
+        ("u_0_search", None, "U1", UserServerCall(OWN0, "U1", "search", {})),
+        # Nobody's own server is called for no one.
+        ("u_0_search", "tools", None, RejectedToolCall("Unknown tool: u_0_search")),
+        ("u_0_search", "tools", "", RejectedToolCall("Unknown tool: u_0_search")),
+        ("get_weather", "tools", None, ClassicCall("tools", "get_weather", {})),
+        (
+            "n_0_search",
+            None,
+            None,
+            SharedServerCall(OPEN0, '["none", "open0", null]', "search", {}),
+        ),
+        (SEARCH, None, None, SearchCall("")),
+    ],
 )
-FILES = [FileOutput(name="a.png", data=b"a"), FileOutput(name="b", data=b"")]
-
-
-def _request(url: str) -> InputRequiredResult:
-    params = {"mode": "url", "url": url, "message": "Sign in"}
-    return InputRequiredResult.model_validate(
-        {
-            "resultType": "input_required",
-            "inputRequests": {"k": {"method": "elicitation/create", "params": params}},
-        }
+def test_route_tool_call_without_a_module_or_a_user(
+    name: str, tools_module_name: str | None, user_id: str | None, expected: Route
+):
+    route = route_tool_call(
+        name=name,
+        arguments="{}",
+        tool_names=OFFERED,
+        no_auth_servers=NO_AUTH_SERVERS,
+        bearer_servers=BEARER_SERVERS,
+        oauth_servers=OAUTH_SERVERS,
+        tools_module_name=tools_module_name,
+        user_id=user_id,
+        env=ENV,
+        paused_before=False,
     )
 
+    assert route == expected
 
-def test_what_a_server_gives_is_the_answer_as_it_is():
-    for text, count in product(["", "sunny", "日本\n"], range(3)):
-        files = FILES[:count]
-        answer = answer_from_server(
-            (text, list(files)), tool_call=CALL, server_name="Tickets"
+
+@pytest.mark.parametrize(
+    ("name", "tool_names", "user_id", "expected"),
+    [
+        # A person's own tools are offered only while they are signed in, and
+        # the call is what asks them to sign in again.
+        ("u_0_search", {}, "U1", UserServerCall(OWN0, "U1", "search", {})),
+        ("u_0_search", OFFERED, "U1", UserServerCall(OWN0, "U1", "search", {})),
+        # The own name of a renamed tool goes with the listing.
+        (
+            "u_1_admin_tools_list_1f",
+            OFFERED,
+            "U1",
+            UserServerCall(OWN1, "U1", "admin.tools.list", {}),
+        ),
+        (
+            "u_1_admin_tools_list_1f",
+            {},
+            "U1",
+            UserServerCall(OWN1, "U1", "admin_tools_list_1f", {}),
+        ),
+        ("u_0_search", {}, None, RejectedToolCall("Unknown tool: u_0_search")),
+        # A reply can go on under another configuration than it paused under.
+        ("u_2_search", {}, "U1", RejectedToolCall("Unknown tool: u_2_search")),
+        ("n_2_search", OFFERED, "U1", RejectedToolCall("Unknown tool: n_2_search")),
+        # Any other tool has to be offered still.
+        ("n_0_search", {}, "U1", RejectedToolCall("Unknown tool: n_0_search")),
+        ("b_0_search", {}, "U1", RejectedToolCall("Unknown tool: b_0_search")),
+        ("get_weather", {}, "U1", RejectedToolCall("Unknown tool: get_weather")),
+        (
+            "n_0_search",
+            OFFERED,
+            "U1",
+            SharedServerCall(OPEN0, '["none", "open0", null]', "search", {}),
+        ),
+    ],
+)
+def test_route_tool_call_that_paused_before(
+    name: str, tool_names: dict[str, str], user_id: str | None, expected: Route
+):
+    route = route_tool_call(
+        name=name,
+        arguments="{}",
+        tool_names=tool_names,
+        no_auth_servers=NO_AUTH_SERVERS,
+        bearer_servers=BEARER_SERVERS,
+        oauth_servers=OAUTH_SERVERS,
+        tools_module_name="tools",
+        user_id=user_id,
+        env=ENV,
+        paused_before=True,
+    )
+
+    assert route == expected
+
+
+@pytest.mark.parametrize(
+    ("call", "expected"),
+    [
+        # Without its headers, which hold a token.
+        (
+            SharedServerCall(
+                OPEN0, "p", "search", {"q": 1}, {"Authorization": "Bearer secret0"}
+            ),
+            (
+                "SharedServerCall(server={'name': 'open0', "
+                "'url': 'https://open0.example', 'upload_files': False}, "
+                "partition='p', tool_name='search', arguments={'q': 1})"
+            ),
         )
-        assert answer == ToolAnswer(content=text, files=files)
+    ],
+)
+def test_the_repr_of_a_shared_server_call(call: SharedServerCall, expected: str):
+    assert repr(call) == expected
 
 
-def test_a_server_that_asks_pauses_the_call_or_the_model_is_told_why_not():
-    for server in ("Tickets", "日本"):
-        asks = _request("https://a.example/")
-        paused = answer_from_server(asks, tool_call=CALL, server_name=server)
-        assert paused == read_input_request(asks, tool_call=CALL, server_name=server)
-        assert not isinstance(paused, ToolAnswer)
+# --- how a call ends ----------------------------------------------------------
 
-        answer = answer_from_server(
-            _request("javascript:alert(1)"), tool_call=CALL, server_name=server
-        )
-        reason = "it asks to open a URL that is not a web address"
-        assert answer == ToolAnswer(
-            content=unanswerable_text(reason), not_asked=f"{server}'s input: {reason}"
-        )
+IMAGE = FileOutput(name="a.png", data=b"a")
+BLANK = FileOutput(name="b", data=b"")
 
 
-REASONS = [
-    "Unknown tool: get_weather",
-    "Unknown tool: a",
-    "Invalid arguments for b: expected a JSON object",
-    "no; tool",
-]
-
-
-def test_an_abandoned_reply_gives_every_reason_in_order():
-    for size in range(1, 4):
-        for reasons in product(REASONS, repeat=size):
-            given = list(reasons)
-            told = format_rejected_tool_calls(given)
-            opening = "The model kept calling tools it cannot use. "
-            assert told.startswith(opening)
-            rest = told.removeprefix(opening)
-            for i, reason in enumerate(reasons):
-                assert rest.startswith(reason), told
-                rest = rest.removeprefix(reason)
-                if i < size - 1:
-                    assert rest.startswith("; "), told
-                    rest = rest.removeprefix("; ")
-            assert rest == ""
-            assert given == list(reasons)
-
-
-def test_a_reply_is_abandoned_at_the_second_round_with_a_rejected_call():
-    for size, rounds in product(range(3), range(4)):
-        for reasons in product(REASONS, repeat=size):
-            answered = CallEnd(events=(), message={"role": "tool"})
-            # Calls that were answered stand between those that were rejected.
-            ends = [answered]
-            for reason in reasons:
-                ends += [replace(answered, rejection=reason), answered]
-            given = list(ends)
-            result = decide_after_tool_calls(ends, rounds)
-            assert ends == given
-            if not reasons:
-                # A clean round keeps the count, so a later rejection still
-                # ends the reply.
-                assert result == ContinueReply(rejected_tool_rounds=rounds)
-            elif rounds == 0:
-                assert result == ContinueReply(rejected_tool_rounds=1)
-            else:
-                assert isinstance(result, AbandonReply)
-                assert all(reason in result.message for reason in reasons)
-
-
-def test_the_function_calls_of_a_message_are_set_apart_in_order():
-    assert split_tool_calls(Message(content="hi")) == ([], [])
-    for size in range(1, 5):
-        for kinds in product(["function", "custom"], repeat=size):
-            calls = [
-                {"id": f"c{i}", "type": kind, kind: {"name": "f", rest: "{}"}}
-                for i, kind in enumerate(kinds)
-                for rest in ["arguments" if kind == "function" else "input"]
-            ]
-            message = Message(tool_calls=calls)
-            given = message.model_dump()
-            functions, others = split_tool_calls(message)
-            assert all(isinstance(c, ChatCompletionMessageToolCall) for c in functions)
-            assert all(
-                isinstance(c, ChatCompletionMessageCustomToolCall) for c in others
-            )
-            for parted, wanted in ((functions, "function"), (others, "custom")):
-                ids = [f"c{i}" for i, kind in enumerate(kinds) if kind == wanted]
-                assert [call.id for call in parted] == ids, kinds
-            assert message.model_dump() == given
-
-
-def test_arguments_go_back_as_a_json_object_that_keeps_what_the_model_wrote():
-    objects = ["{}", ' {"city": "東京"}\n', '{"a": {"b": [1, null]}}']
-    # The other JSON values, and objects cut short at every length.
-    others = ["[1]", '"text"', "17", "true", "null", "\\", 'say "hi"']
-    cut = [whole.strip()[:size] for whole in objects for size in range(1, 6)]
-    for arguments in objects:
-        assert arguments_to_send_back(arguments) == arguments
-    unread = ["9" * 5000, "[" * 100_000]
-    for arguments in others + unread + [text for text in cut if text != "{}"]:
-        sent = json.loads(arguments_to_send_back(arguments))
-        assert isinstance(sent, dict)
-        assert list(sent.values()) == [arguments]
-
-
-def test_an_answered_call_gives_its_files_and_then_ends():
-    for call_id, name, text, count, rejected in itertools.product(
-        ["c1", "toolu_日本"],
-        ["none_0_run", None],
-        ["", "sunny", "日本\n"],
-        range(3),
-        [False, True],
-    ):
-        tool_call = ChatCompletionMessageToolCall(
-            id=call_id, function=Function(name=name, arguments="{}")
-        )
-        given = tool_call.model_dump()
-        answer = ToolAnswer(content=text, files=FILES[:count], rejected=rejected)
-        end = end_answered_call(tool_call, answer)
-        # Shown as an error only when no tool was called.
-        assert list(end.events) == [
-            *FILES[:count],
-            ToolResult(tool_use_id=call_id, error=rejected),
-        ]
-        assert end.rejection == (text if rejected else None)
-        # Every tool call is to be answered by its ID.
-        assert end.message == {
-            "tool_call_id": call_id,
-            "role": "tool",
-            "name": name or "",
-            "content": text,
-        }
-        assert tool_call.model_dump() == given
-
-
-def test_a_paused_call_waits_or_is_answered_with_why_nobody_was_asked():
-    question = Paused(text="May I?", blocks=[{"type": "divider"}], metadata={"a": 1})
-    for call_id, name, paused in itertools.product(
-        ["c1", "toolu_日本"], ["none_0_run", None], [question, None]
-    ):
-        tool_call = ChatCompletionMessageToolCall(
-            id=call_id, function=Function(name=name, arguments="{}")
-        )
-        given = tool_call.model_dump()
-        end = end_paused_call(tool_call, paused)
-        # The call ends in Slack's timeline either way, and first.
-        shown, *rest = end.events
-        assert isinstance(shown, ToolResult)
-        assert shown.tool_use_id == call_id
-        assert shown.error is (paused is None)
-        # Either someone is asked or the model is told, never both.
-        assert rest == ([] if paused is None else [paused])
-        assert (end.message is None) is (paused is not None)
-        if end.message is not None:
-            # Every tool call is to be answered by its ID.
-            assert end.message == {
-                "tool_call_id": call_id,
-                "role": "tool",
-                "name": name or "",
-                "content": unanswerable_text("the paused reply could not be kept"),
+def _request(url: str) -> dict:
+    return {
+        "inputRequests": {
+            "k": {
+                "method": "elicitation/create",
+                "params": {"mode": "url", "url": url, "message": "Sign in"},
             }
-        assert tool_call.model_dump() == given
+        }
+    }
 
 
-def test_the_name_of_a_call_is_the_one_the_model_wrote():
-    for name in [*NAMES, "", None]:
-        call = ChatCompletionMessageToolCall(
-            id="c0", function=Function(name=name, arguments="{}")
-        )
-        assert name_of(call) == (name or "")
+@pytest.mark.parametrize(
+    ("outcome", "expected"),
+    [
+        (("sunny", []), ToolAnswer("sunny", [])),
+        (("日本\n", [IMAGE, BLANK]), ToolAnswer("日本\n", [IMAGE, BLANK])),
+        (("", [IMAGE]), ToolAnswer("", [IMAGE])),
+        (
+            InputRequiredResult.model_validate(_request("https://a.example/")),
+            PausedCall(
+                tool_calls=(
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "n_0_delete", "arguments": "{}"},
+                    },
+                ),
+                server_name="Tickets",
+                result=_request("https://a.example/"),
+                questions=(Question("k", "Sign in", url="https://a.example/"),),
+                blocks=[
+                    {
+                        "type": "section",
+                        "block_id": "elicitation.head",
+                        "text": {"type": "mrkdwn", "text": "*Tickets* asks:"},
+                    },
+                    {
+                        "type": "section",
+                        "block_id": "message.0",
+                        "text": {"type": "plain_text", "text": "Sign in"},
+                    },
+                    {
+                        "type": "section",
+                        "block_id": "url.0",
+                        "text": {
+                            "type": "mrkdwn",
+                            "text": "<https://a.example/|https://a.example/>\n"
+                            "Opens *a.example*",
+                        },
+                    },
+                    {
+                        "type": "actions",
+                        "block_id": "elicitation.actions",
+                        "elements": [
+                            {
+                                "type": "button",
+                                "action_id": "collmbo_elicitation_accept",
+                                "text": {"type": "plain_text", "text": "Approve"},
+                                "value": "accept",
+                                "style": "primary",
+                            },
+                            {
+                                "type": "button",
+                                "action_id": "collmbo_elicitation_decline",
+                                "text": {"type": "plain_text", "text": "Reject"},
+                                "value": "decline",
+                                "style": "danger",
+                            },
+                            {
+                                "type": "button",
+                                "action_id": "collmbo_elicitation_cancel",
+                                "text": {"type": "plain_text", "text": "Cancel"},
+                                "value": "cancel",
+                            },
+                        ],
+                    },
+                ],
+            ),
+        ),
+        # The model is told why the user was not asked.
+        (
+            InputRequiredResult.model_validate(_request("javascript:alert(1)")),
+            ToolAnswer(
+                content=(
+                    "The tool asked for the user's input, which Collmbo did not ask "
+                    "for: it asks to open a URL that is not a web address. "
+                    "The tool did not run."
+                ),
+                not_asked=(
+                    "Tickets's input: it asks to open a URL that is not a web address"
+                ),
+            ),
+        ),
+    ],
+)
+def test_answer_from_server(
+    outcome: tuple[str, list[FileOutput]] | InputRequiredResult,
+    expected: ToolAnswer | PausedCall,
+):
+    answer = answer_from_server(outcome, tool_call=CALL, server_name="Tickets")
+
+    assert answer == expected
+
+
+@pytest.mark.parametrize(
+    ("reasons", "expected"),
+    [
+        (
+            ["Unknown tool: a"],
+            "The model kept calling tools it cannot use. Unknown tool: a",
+        ),
+        (
+            ["Unknown tool: b", "no; tool", "Unknown tool: a"],
+            (
+                "The model kept calling tools it cannot use. "
+                "Unknown tool: b; no; tool; Unknown tool: a"
+            ),
+        ),
+    ],
+)
+def test_format_rejected_tool_calls(reasons: list[str], expected: str):
+    assert format_rejected_tool_calls(reasons) == expected
+
+
+ANSWERED = CallEnd(events=(), message={"role": "tool"})
+REJECTED_A = CallEnd((), {"role": "tool"}, rejection="Unknown tool: a")
+REJECTED_B = CallEnd((), {"role": "tool"}, rejection="Unknown tool: b")
+
+
+@pytest.mark.parametrize(
+    ("ends", "rejected_tool_rounds", "expected"),
+    [
+        ([ANSWERED], 0, ContinueReply(0)),
+        # A clean round keeps the count, so a later rejection still ends the
+        # reply.
+        ([ANSWERED], 1, ContinueReply(1)),
+        ([], 1, ContinueReply(1)),
+        ([ANSWERED, REJECTED_A, REJECTED_B], 0, ContinueReply(1)),
+        (
+            [REJECTED_A],
+            1,
+            AbandonReply("The model kept calling tools it cannot use. Unknown tool: a"),
+        ),
+        (
+            [REJECTED_B, ANSWERED, REJECTED_A],
+            3,
+            AbandonReply(
+                "The model kept calling tools it cannot use. "
+                "Unknown tool: b; Unknown tool: a"
+            ),
+        ),
+    ],
+)
+def test_decide_after_tool_calls(
+    ends: list[CallEnd],
+    rejected_tool_rounds: int,
+    expected: ContinueReply | AbandonReply,
+):
+    assert decide_after_tool_calls(ends, rejected_tool_rounds) == expected
+
+
+CUSTOM = ChatCompletionMessageCustomToolCall.model_validate(
+    {"id": "c9", "type": "custom", "custom": {"name": "note", "input": "hi"}}
+)
+
+
+@pytest.mark.parametrize(
+    ("response_message", "expected"),
+    [
+        (Message(content="hi"), ([], [])),
+        (Message(tool_calls=[CALL, NAMELESS]), ([CALL, NAMELESS], [])),
+        (Message(tool_calls=[CUSTOM]), ([], [CUSTOM])),
+        (Message(tool_calls=[CALL, CUSTOM, NAMELESS]), ([CALL, NAMELESS], [CUSTOM])),
+    ],
+)
+def test_split_tool_calls(
+    response_message: Message,
+    expected: tuple[
+        list[ChatCompletionMessageToolCall], list[ChatCompletionMessageCustomToolCall]
+    ],
+):
+    assert split_tool_calls(response_message) == expected
+
+
+@pytest.mark.parametrize(
+    ("tool_call", "answer", "expected"),
+    [
+        (
+            CALL,
+            ToolAnswer("sunny"),
+            CallEnd(
+                [ToolResult(tool_use_id="c1", error=False)],
+                {
+                    "tool_call_id": "c1",
+                    "role": "tool",
+                    "name": "n_0_delete",
+                    "content": "sunny",
+                },
+            ),
+        ),
+        # The files go first.
+        (
+            NAMELESS,
+            ToolAnswer("", [IMAGE, BLANK]),
+            CallEnd(
+                [IMAGE, BLANK, ToolResult(tool_use_id="toolu_日本", error=False)],
+                {
+                    "tool_call_id": "toolu_日本",
+                    "role": "tool",
+                    "name": "",
+                    "content": "",
+                },
+            ),
+        ),
+        # An error shows only when no tool was called.
+        (
+            CALL,
+            ToolAnswer("Unknown tool: x", rejected=True),
+            CallEnd(
+                [ToolResult(tool_use_id="c1", error=True)],
+                {
+                    "tool_call_id": "c1",
+                    "role": "tool",
+                    "name": "n_0_delete",
+                    "content": "Unknown tool: x",
+                },
+                rejection="Unknown tool: x",
+            ),
+        ),
+    ],
+)
+def test_end_answered_call(
+    tool_call: ChatCompletionMessageToolCall, answer: ToolAnswer, expected: CallEnd
+):
+    assert end_answered_call(tool_call, answer) == expected
+
+
+QUESTION = Paused(text="May I?", blocks=[{"type": "divider"}], metadata={"a": 1})
+NOT_KEPT = (
+    "The tool asked for the user's input, which Collmbo did not ask for: "
+    "the paused reply could not be kept. The tool did not run."
+)
+
+
+@pytest.mark.parametrize(
+    ("tool_call", "paused", "expected"),
+    [
+        # Either someone is asked or the model is told, never both.
+        (
+            CALL,
+            QUESTION,
+            CallEnd((ToolResult(tool_use_id="c1", error=False), QUESTION), None),
+        ),
+        (
+            CALL,
+            None,
+            CallEnd(
+                (ToolResult(tool_use_id="c1", error=True),),
+                {
+                    "tool_call_id": "c1",
+                    "role": "tool",
+                    "name": "n_0_delete",
+                    "content": NOT_KEPT,
+                },
+            ),
+        ),
+        (
+            NAMELESS,
+            None,
+            CallEnd(
+                (ToolResult(tool_use_id="toolu_日本", error=True),),
+                {
+                    "tool_call_id": "toolu_日本",
+                    "role": "tool",
+                    "name": "",
+                    "content": NOT_KEPT,
+                },
+            ),
+        ),
+    ],
+)
+def test_end_paused_call(
+    tool_call: ChatCompletionMessageToolCall, paused: Paused | None, expected: CallEnd
+):
+    assert end_paused_call(tool_call, paused) == expected

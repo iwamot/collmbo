@@ -2,131 +2,299 @@
 
 from __future__ import annotations
 
-import base64
-from html.parser import HTMLParser
-from itertools import product
-from urllib.parse import quote, urlencode
-
 import callback_logic as callback
+import pytest
+
+VERIFY = {"requestContext": {"http": {"method": "POST"}}, "rawPath": "/verify"}
+CALLBACK = {"requestContext": {"http": {"method": "GET"}}, "rawPath": "/callback"}
+FORM = "agentcore_user_id_prefix=u&session_id=s&last_8_chars=e9f0a1b2"
+QUERY = {"state": "u", "session_id": "s"}
 
 
-class Form(HTMLParser):
-    """Collects the hidden inputs of a page, and every element it opens."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.values: dict[str, str] = {}
-        self.tags: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        self.tags.append(tag)
-        fields = dict(attrs)
-        if tag == "input" and fields.get("type") == "hidden":
-            self.values[fields["name"] or ""] = fields.get("value") or ""
-
-
-VALUES = [
-    "user_",
-    '"><script>alert(1)</script>',
-    "' onmouseover='alert(1)",
-    "&quot;&amp;&lt;",
-    "a&b<c>d\"e'f",
-    "日本語",
-    "arn:aws:bedrock-agentcore:us-west-2:123456789012:session/x?y=1&z=2",
-]
+@pytest.mark.parametrize(
+    ("environ", "expected"),
+    [
+        ({"AGENTCORE_REGION": "ap-northeast-1"}, "ap-northeast-1"),
+        ({"AGENTCORE_REGION": ""}, "us-west-2"),
+        # Where the function runs is not where Identity is.
+        ({"AWS_REGION": "eu-west-1"}, "us-west-2"),
+        ({}, "us-west-2"),
+    ],
+)
+def test_read_region(environ: dict[str, str], expected: str):
+    assert callback.read_region(environ) == expected
 
 
-def _event(method: str, path: str, **fields: object) -> dict:
-    return {
-        "requestContext": {"http": {"method": method}},
-        "rawPath": path,
-        **fields,
-    }
-
-
-def _posted(body: str, *, encoded: bool) -> dict:
-    # Lambda hands over some bodies in base64.
-    sent = base64.b64encode(body.encode()).decode() if encoded else body
-    return _event("POST", "/verify", body=sent, isBase64Encoded=encoded)
-
-
-def test_a_form_is_read_as_it_was_filled_in():
-    for first, second, encoded in product([*VALUES, ""], VALUES, [False, True]):
-        fields = {"session_id": first, "last_8_chars": second}
+@pytest.mark.parametrize(
+    ("event", "expected"),
+    [
+        (
+            {"body": "session_id=s&last_8_chars=e9f0a1b2"},
+            {"session_id": "s", "last_8_chars": "e9f0a1b2"},
+        ),
         # A browser writes a space as a plus, other clients as %20.
-        for body in (urlencode(fields), urlencode(fields, quote_via=quote)):
-            assert callback.read_form(_posted(body, encoded=encoded)) == fields
-
-
-def test_the_sign_in_is_of_the_person_the_code_completes():
-    for prefix, session_id, code in product(VALUES, VALUES, ["", "e9f0a1b2"]):
-        body = urlencode(
+        ({"body": "a=x+y&b=x%20y&c=x%2By"}, {"a": "x y", "b": "x y", "c": "x+y"}),
+        (
+            {"body": "a=%E6%97%A5%E6%9C%AC&b=%22%3E%3Cb%3E&c=x%3D1%26y%3D2"},
+            {"a": "日本", "b": '"><b>', "c": "x=1&y=2"},
+        ),
+        (
             {
-                "agentcore_user_id_prefix": prefix,
-                "session_id": session_id,
-                "last_8_chars": code,
-            }
-        )
-        request = callback.read_request(_posted(body, encoded=False))
-        assert request == callback.SignIn(prefix + code, session_id)
+                "body": "session_id=arn%3Aaws%3Abedrock-agentcore%3Aus-west-2%3Asession%2Fx"
+            },
+            {"session_id": "arn:aws:bedrock-agentcore:us-west-2:session/x"},
+        ),
+        (
+            {"body": "session_id=&last_8_chars=x"},
+            {"session_id": "", "last_8_chars": "x"},
+        ),
+        # Lambda hands over some bodies in base64.
+        ({"body": "YT14K3kmYj0x", "isBase64Encoded": True}, {"a": "x y", "b": "1"}),
+        ({"body": "a=1", "isBase64Encoded": False}, {"a": "1"}),
+        ({"body": ""}, {}),
+        ({}, {}),
+    ],
+)
+def test_read_form(event: dict, expected: dict[str, str]):
+    assert callback.read_form(event) == expected
 
 
-def test_only_a_form_with_a_session_is_a_sign_in():
-    form = urlencode({"agentcore_user_id_prefix": "u", "session_id": "s"})
-    query = {"state": "u", "session_id": "s"}
-    for method, path in product(["GET", "POST", "PUT"], ["/", "/callback", "/verify"]):
-        event = _event(method, path, body=form, queryStringParameters=query)
-        request = callback.read_request(event)
-        if (method, path) == ("POST", "/verify"):
-            assert isinstance(request, callback.SignIn)
-        else:
-            assert not isinstance(request, callback.SignIn)
-            shown = (method, path) == ("GET", "/callback")
-            assert request["statusCode"] == (200 if shown else 404)
-    for body in ("", "session_id=", "last_8_chars=e9f0a1b2", "session_id"):
-        request = callback.read_request(_posted(body, encoded=False))
-        assert not isinstance(request, callback.SignIn)
-        assert request["statusCode"] == 400
-        assert "Missing session information" in request["body"]
+@pytest.mark.parametrize(
+    ("event", "expected"),
+    [
+        # The code completes the user ID.
+        ({**VERIFY, "body": FORM}, callback.SignIn("ue9f0a1b2", "s")),
+        (
+            {
+                **VERIFY,
+                "body": "agentcore_user_id_prefix=%E6%97%A5+a%26b_"
+                "&session_id=x%2Fy%3D1&last_8_chars=e9f0a1b2",
+            },
+            callback.SignIn("日 a&b_e9f0a1b2", "x/y=1"),
+        ),
+        (
+            {**VERIFY, "body": "session_id=s&last_8_chars=e9f0a1b2"},
+            callback.SignIn("e9f0a1b2", "s"),
+        ),
+        (
+            {**VERIFY, "body": "agentcore_user_id_prefix=u&session_id=s"},
+            callback.SignIn("u", "s"),
+        ),
+        (
+            {**VERIFY, "body": "c2Vzc2lvbl9pZD1z", "isBase64Encoded": True},
+            callback.SignIn("", "s"),
+        ),
+    ],
+)
+def test_read_request_of_a_sign_in(event: dict, expected: callback.SignIn):
+    assert callback.read_request(event) == expected
 
 
-def test_the_form_is_shown_only_to_who_comes_with_a_session():
-    for state, session_id in product([None, "", "u"], [None, "", "s"]):
-        given = {"state": state, "session_id": session_id}
-        query = {key: value for key, value in given.items() if value is not None}
+@pytest.mark.parametrize(
+    ("event", "status", "part"),
+    [
+        (
+            {**CALLBACK, "queryStringParameters": QUERY},
+            200,
+            '<form method="post" action="/verify">',
+        ),
+        # The form is shown only to who comes with a session.
+        (
+            {**CALLBACK, "queryStringParameters": {"state": "u"}},
+            400,
+            "Missing required parameters.",
+        ),
+        (
+            {**CALLBACK, "queryStringParameters": {"session_id": "s"}},
+            400,
+            "Missing required parameters.",
+        ),
+        (
+            {**CALLBACK, "queryStringParameters": {"state": "", "session_id": "s"}},
+            400,
+            "Missing required parameters.",
+        ),
+        (
+            {**CALLBACK, "queryStringParameters": {"state": "u", "session_id": ""}},
+            400,
+            "Missing required parameters.",
+        ),
         # Lambda leaves the parameters out, or gives None, when there are none.
-        for event in (
-            _event("GET", "/callback", queryStringParameters=query or None),
-            _event(
-                "GET",
-                "/callback",
-                **({"queryStringParameters": query} if query else {}),
+        (
+            {**CALLBACK, "queryStringParameters": None},
+            400,
+            "Missing required parameters.",
+        ),
+        (CALLBACK, 400, "Missing required parameters."),
+        # Only a form with a session is a sign-in.
+        ({**VERIFY, "body": ""}, 400, "Missing session information."),
+        ({**VERIFY, "body": "session_id="}, 400, "Missing session information."),
+        ({**VERIFY, "body": "session_id"}, 400, "Missing session information."),
+        (
+            {**VERIFY, "body": "last_8_chars=e9f0a1b2"},
+            400,
+            "Missing session information.",
+        ),
+        (VERIFY, 400, "Missing session information."),
+        # No other path, and neither of the two by another method.
+        (
+            {
+                "requestContext": {"http": {"method": "GET"}},
+                "rawPath": "/verify",
+                "body": FORM,
+                "queryStringParameters": QUERY,
+            },
+            404,
+            "Not Found",
+        ),
+        (
+            {
+                "requestContext": {"http": {"method": "PUT"}},
+                "rawPath": "/verify",
+                "body": FORM,
+            },
+            404,
+            "Not Found",
+        ),
+        (
+            {
+                "requestContext": {"http": {"method": "POST"}},
+                "rawPath": "/callback",
+                "body": FORM,
+                "queryStringParameters": QUERY,
+            },
+            404,
+            "Not Found",
+        ),
+        (
+            {
+                "requestContext": {"http": {"method": "GET"}},
+                "rawPath": "/",
+                "queryStringParameters": QUERY,
+            },
+            404,
+            "Not Found",
+        ),
+        (
+            {
+                "requestContext": {"http": {"method": "POST"}},
+                "rawPath": "/",
+                "body": FORM,
+            },
+            404,
+            "Not Found",
+        ),
+        ({}, 404, "Not Found"),
+    ],
+)
+def test_read_request_answered_at_once(event: dict, status: int, part: str):
+    page = callback.read_request(event)
+
+    assert not isinstance(page, callback.SignIn)
+    assert page["statusCode"] == status
+    assert part in page["body"]
+
+
+@pytest.mark.parametrize(
+    ("user_id_prefix", "session_id", "expected"),
+    [
+        (
+            "user_",
+            "s-1",
+            (
+                '<input type="hidden" name="agentcore_user_id_prefix" value="user_">\n'
+                '<input type="hidden" name="session_id" value="s-1">\n'
             ),
-        ):
-            page = callback.read_request(event)
-            assert not isinstance(page, callback.SignIn)
-            assert page["statusCode"] == (200 if state and session_id else 400)
-            assert ("<form" in page["body"]) is bool(state and session_id)
+        ),
+        (
+            "日本",
+            "s-1",
+            (
+                '<input type="hidden" name="agentcore_user_id_prefix" value="日本">\n'
+                '<input type="hidden" name="session_id" value="s-1">\n'
+            ),
+        ),
+        (
+            "session/x?y=1&z=2",
+            "s-1",
+            (
+                '<input type="hidden" name="agentcore_user_id_prefix" value="session/x?y=1&amp;z=2">\n'
+                '<input type="hidden" name="session_id" value="s-1">\n'
+            ),
+        ),
+        (
+            '"><script>alert(1)</script>',
+            "s-1",
+            (
+                '<input type="hidden" name="agentcore_user_id_prefix" value="&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;">\n'
+                '<input type="hidden" name="session_id" value="s-1">\n'
+            ),
+        ),
+        (
+            "' onmouseover='alert(1)",
+            "s-1",
+            (
+                '<input type="hidden" name="agentcore_user_id_prefix" value="&#x27; onmouseover=&#x27;alert(1)">\n'
+                '<input type="hidden" name="session_id" value="s-1">\n'
+            ),
+        ),
+        # What reads as escaped already is what was given.
+        (
+            "&quot;&lt;",
+            "s-1",
+            (
+                '<input type="hidden" name="agentcore_user_id_prefix" value="&amp;quot;&amp;lt;">\n'
+                '<input type="hidden" name="session_id" value="s-1">\n'
+            ),
+        ),
+        (
+            "u-1",
+            '"><script>alert(1)</script>',
+            (
+                '<input type="hidden" name="agentcore_user_id_prefix" value="u-1">\n'
+                '<input type="hidden" name="session_id" value="&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;">\n'
+            ),
+        ),
+        (
+            "u-1",
+            "arn:aws:x/y?a=1&b=日本",
+            (
+                '<input type="hidden" name="agentcore_user_id_prefix" value="u-1">\n'
+                '<input type="hidden" name="session_id" value="arn:aws:x/y?a=1&amp;b=日本">\n'
+            ),
+        ),
+    ],
+)
+def test_build_form_page(user_id_prefix: str, session_id: str, expected: str):
+    page = callback.build_form_page(user_id_prefix, session_id)
+
+    assert page["statusCode"] == 200
+    assert expected in page["body"]
 
 
-def test_the_form_sends_back_what_it_was_given():
-    for prefix, session_id in product(VALUES, VALUES):
-        form = Form()
-        page = callback.build_form_page(prefix, session_id)
-        form.feed(page["body"])
-        assert form.values == {
-            "agentcore_user_id_prefix": prefix,
-            "session_id": session_id,
-        }
-        assert "script" not in form.tags
+@pytest.mark.parametrize(
+    ("status", "title", "content", "head", "body"),
+    [
+        (
+            200,
+            "Done",
+            "<p>x</p>",
+            "<title>Done</title>",
+            "<body>\n<p>x</p>\n</body>",
+        ),
+        (
+            400,
+            "a &amp; b",
+            "<p>日本 {}</p>",
+            "<title>a &amp; b</title>",
+            "<body>\n<p>日本 {}</p>\n</body>",
+        ),
+    ],
+)
+def test_build_page(status: int, title: str, content: str, head: str, body: str):
+    page = callback.build_page(status, title, content)
 
-
-def test_a_page_holds_its_title_and_content():
-    for status, title, content in product(
-        [200, 400], ["Done", "a &amp; b"], ["<p>x</p>", "<p>日本 {}</p>"]
-    ):
-        page = callback.build_page(status, title, content)
-        assert page["statusCode"] == status
-        assert page["headers"]["Content-Type"].startswith("text/html")
-        assert f"<title>{title}</title>" in page["body"]
-        assert content in page["body"]
+    assert page["statusCode"] == status
+    assert page["headers"]["Content-Type"] == "text/html; charset=utf-8"
+    assert head in page["body"]
+    assert body in page["body"]

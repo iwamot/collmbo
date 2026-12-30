@@ -46,6 +46,7 @@ from app.tools_logic import (
     route_tool_call,
     tool_shown,
     tools_owner,
+    tools_together,
     usable_classic_tools,
 )
 from app.vector_store_logic import VECTOR_STORE_TOOL_NAME
@@ -74,19 +75,19 @@ def load_classic_tools(module_name: str) -> list[dict]:
     return tools
 
 
-def get_classic_tools() -> list[dict]:
+def get_classic_tools() -> list[dict] | None:
     """
     Get the classic tools.
 
     Returns:
-        list[dict]: The tools, none without TOOLS_MODULE_NAME.
+        list[dict] | None: The tools, or None without TOOLS_MODULE_NAME.
     """
     if TOOLS_MODULE_NAME is None:
-        return []
+        return None
     return load_classic_tools(TOOLS_MODULE_NAME)
 
 
-def get_own_tools(channel: str, user_id: str | None) -> list[dict]:
+def get_own_tools(channel: str, user_id: str | None) -> list[dict] | None:
     """
     Get the tools of the servers a user signed in to.
 
@@ -95,11 +96,11 @@ def get_own_tools(channel: str, user_id: str | None) -> list[dict]:
         user_id (str | None): Who the reply is for.
 
     Returns:
-        list[dict]: The tools, none where they are not to be offered.
+        list[dict] | None: The tools, or None where they are not to be offered.
     """
     owner = tools_owner(channel, user_id)
     if owner is None:
-        return []
+        return None
     expire_old_oauth_sessions(owner)
     return flatten_session_tools(oauth_sessions.of(owner))
 
@@ -115,12 +116,12 @@ def get_all_tools(channel: str, user_id: str | None) -> list[dict]:
     Returns:
         list[dict]: The tools.
     """
-    return [
-        *get_classic_tools(),
-        *get_shared_mcp_tools(),
-        *load_vector_store_tools(),
-        *get_own_tools(channel, user_id),
-    ]
+    return tools_together(
+        get_classic_tools(),
+        get_shared_mcp_tools(),
+        load_vector_store_tools(),
+        get_own_tools(channel, user_id),
+    )
 
 
 # Asked when a tool call stops for the user's input, with the messages of the

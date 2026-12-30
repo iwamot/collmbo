@@ -143,6 +143,31 @@ def metadata_holding(run: dict) -> dict | None:
     return metadata if metadata_bytes(metadata) <= METADATA_MAX_BYTES else None
 
 
+@dataclass(frozen=True)
+class KeepInBucket:
+    """That a paused reply is to be kept in S3."""
+
+    bucket: str
+
+
+def place_to_keep(run: dict, *, bucket: str | None) -> dict | KeepInBucket | None:
+    """
+    Choose where a paused reply is kept: in the asking message if it fits.
+
+    Args:
+        run (dict): The paused reply, as JSON.
+        bucket (str | None): The bucket for those that do not fit, if one is set.
+
+    Returns:
+        dict | KeepInBucket | None: The message's metadata with the reply in it;
+            the bucket to keep it in; or None when there is no place for it.
+    """
+    metadata = metadata_holding(run)
+    if metadata is not None:
+        return metadata
+    return None if bucket is None else KeepInBucket(bucket)
+
+
 def metadata_pointing_to(key: str) -> dict:
     """
     Say in the asking message where its paused reply is kept.

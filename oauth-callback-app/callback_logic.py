@@ -5,6 +5,7 @@ Pure logic of the OAuth callback app: the pages it shows and what a request asks
 import base64
 import html
 import json
+from collections.abc import Mapping
 from typing import NamedTuple
 from urllib.parse import parse_qsl
 
@@ -53,6 +54,19 @@ button {
 button:hover { background: #0056b3; }
 form button { margin-top: 15px; width: 100%; }
 """
+
+
+def read_region(environ: Mapping[str, str]) -> str:
+    """
+    Read the region AgentCore Identity is in.
+
+    Args:
+        environ (Mapping[str, str]): The process environment (`os.environ`).
+
+    Returns:
+        str: The region; us-west-2 when AGENTCORE_REGION is unset or empty.
+    """
+    return environ.get("AGENTCORE_REGION") or "us-west-2"
 
 
 class SignIn(NamedTuple):

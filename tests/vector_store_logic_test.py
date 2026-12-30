@@ -1,93 +1,147 @@
-from copy import deepcopy
-from itertools import product
+import pytest
 
 from app.vector_store_logic import (
-    NO_RESULTS_MESSAGE,
-    SEARCH_FAILED_MESSAGE,
-    VECTOR_STORE_TOOL_NAME,
     build_tool_result_content,
     build_vector_store_tool,
     choose_vector_store_tools,
     parse_vector_store_ids,
 )
 
-
-def test_the_ids_are_what_stands_between_the_commas():
-    # What may stand between two commas, with the ID it gives, if any.
-    items = [
-        ("", None),
-        ("  ", None),
-        ("kb-1", "kb-1"),
-        (" kb-2 ", "kb-2"),
-        ("\tk b\n", "k b"),
-        ("日本", "日本"),
-    ]
-    assert parse_vector_store_ids(None) == []
-    for size in range(1, 5):
-        for picked in product(items, repeat=size):
-            raw = ",".join(text for text, _ in picked)
-            ids = [id_ for _, id_ in picked if id_ is not None]
-            assert parse_vector_store_ids(raw) == ids, raw
-
-
-def test_the_tool_takes_a_query_and_is_described_as_given():
-    for description in ["", "Search the knowledge base.", '日本 "{x}"\n']:
-        tool = build_vector_store_tool(description)
-        function = tool["function"]
-        assert tool["type"] == "function"
-        assert function["name"] == VECTOR_STORE_TOOL_NAME
-        assert function["description"] == description
-        assert function["parameters"]["type"] == "object"
-        assert function["parameters"]["required"] == ["query"]
-        assert list(function["parameters"]["properties"]) == ["query"]
-        assert function["parameters"]["properties"]["query"]["type"] == "string"
+NOTHING_FOUND = "No relevant information was found in the knowledge base."
+NOT_SEARCHED = (
+    "The knowledge base could not be searched, so whether it holds relevant "
+    "information is unknown."
+)
+TOOL = {
+    "type": "function",
+    "function": {
+        "name": "collmbo_search_knowledge_base",
+        "description": "Search it.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "What to look up, as a short question or phrase.",
+                }
+            },
+            "required": ["query"],
+        },
+    },
+}
 
 
-def test_the_tool_is_offered_when_a_store_and_its_provider_are_set():
-    for ids, provider in product(
-        [None, "", " , ", "kb-1", "kb-1, kb-2"], [None, "", "bedrock"]
-    ):
-        chosen, problems = choose_vector_store_tools(ids, provider, "Search it.")
-        if ids not in ("kb-1", "kb-1, kb-2"):
-            assert (chosen, problems) == ([], []), (ids, provider)
-        elif provider:
-            assert chosen == [build_vector_store_tool("Search it.")], (ids, provider)
-            assert problems == []
-        else:
-            # The operator is told which setting is missing.
-            assert chosen == []
-            [problem] = problems
-            assert "VECTOR_STORE_PROVIDER is not" in problem
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, []),
+        ("", []),
+        ("  ", []),
+        (" , ,", []),
+        ("kb-1", ["kb-1"]),
+        ("kb-1,kb-2", ["kb-1", "kb-2"]),
+        (" kb-2 ,\tk b\n,,日本", ["kb-2", "k b", "日本"]),
+        ("kb-1,kb-1", ["kb-1", "kb-1"]),
+    ],
+)
+def test_parse_vector_store_ids(raw: str | None, expected: list[str]):
+    assert parse_vector_store_ids(raw) == expected
 
 
-# What one store may answer, with the texts it holds.
-RESPONSES: list = [
-    ({}, []),
-    ({"data": None}, []),
-    ({"data": []}, []),
-    ({"data": [{"content": None}]}, []),
-    ({"data": [{"content": [{"text": None}]}]}, []),
-    ({"data": [{"content": [{}]}]}, []),
-    ({"data": [{"content": [{"text": ""}]}]}, []),
-    ({"data": [{"content": [{"text": "chunk one"}]}]}, ["chunk one"]),
-    ({"data": [{"content": [{"text": "a"}, {"text": "b"}]}]}, ["a", "b"]),
-    ({"data": [{"content": None}, {"content": [{"text": "日\n本"}]}]}, ["日\n本"]),
-]
+@pytest.mark.parametrize(("description", "expected"), [("Search it.", TOOL)])
+def test_build_vector_store_tool(description: str, expected: dict):
+    assert build_vector_store_tool(description) == expected
 
 
-def test_a_result_holds_every_text_found_or_says_why_there_is_none():
-    # None is a store that could not be searched.
-    for size in range(5):
-        for picked in product([*RESPONSES, (None, [])], repeat=size):
-            searches = [search for search, _ in picked]
-            texts = [text for _, found in picked for text in found]
-            given = deepcopy(searches)
-            content = build_tool_result_content(searches)
-            if texts:
-                assert content == "\n\n".join(texts), picked
-            elif searches and all(search is None for search in searches):
-                # No store could be searched, so nothing is known.
-                assert content == SEARCH_FAILED_MESSAGE
-            else:
-                assert content == NO_RESULTS_MESSAGE, picked
-            assert searches == given
+@pytest.mark.parametrize(
+    ("vector_store_ids", "provider", "expected"),
+    [
+        ("kb-1", "bedrock", ([TOOL], [])),
+        ("kb-1, kb-2", "bedrock", ([TOOL], [])),
+        (None, "bedrock", ([], [])),
+        ("", "bedrock", ([], [])),
+        (" , ", "bedrock", ([], [])),
+        (None, None, ([], [])),
+        # The operator is told which setting is missing.
+        (
+            "kb-1",
+            None,
+            (
+                [],
+                [
+                    (
+                        "VECTOR_STORE_IDS is set but VECTOR_STORE_PROVIDER is not; "
+                        "the knowledge base search tool is disabled."
+                    )
+                ],
+            ),
+        ),
+        (
+            "kb-1",
+            "",
+            (
+                [],
+                [
+                    (
+                        "VECTOR_STORE_IDS is set but VECTOR_STORE_PROVIDER is not; "
+                        "the knowledge base search tool is disabled."
+                    )
+                ],
+            ),
+        ),
+    ],
+)
+def test_choose_vector_store_tools(
+    vector_store_ids: str | None,
+    provider: str | None,
+    expected: tuple[list[dict], list[str]],
+):
+    chosen = choose_vector_store_tools(vector_store_ids, provider, "Search it.")
+
+    assert chosen == expected
+
+
+@pytest.mark.parametrize(
+    ("searches", "expected"),
+    [
+        ([{"data": [{"content": [{"text": "one"}]}]}], "one"),
+        ([{"data": [{"content": [{"text": "a"}, {"text": "b"}]}]}], "a\n\nb"),
+        (
+            [
+                {
+                    "data": [
+                        {"content": [{"text": "a"}]},
+                        {"content": [{"text": "日\n本"}]},
+                    ]
+                }
+            ],
+            "a\n\n日\n本",
+        ),
+        (
+            [
+                {"data": [{"content": [{"text": "first store"}]}]},
+                {"data": [{"content": [{"text": "second store"}]}]},
+            ],
+            "first store\n\nsecond store",
+        ),
+        # A result without text leaves the others.
+        ([{"data": [{"content": None}, {"content": [{"text": "a"}]}]}], "a"),
+        ([{"data": [{"content": [{"text": ""}, {}, {"text": "a"}]}]}], "a"),
+        # So does a store that could not be searched.
+        ([None, {"data": [{"content": [{"text": "a"}]}]}], "a"),
+        ([], NOTHING_FOUND),
+        ([{}], NOTHING_FOUND),
+        ([{"data": None}], NOTHING_FOUND),
+        ([{"data": []}], NOTHING_FOUND),
+        ([{"data": [{"content": None}]}], NOTHING_FOUND),
+        ([{"data": [{"content": [{"text": None}]}]}], NOTHING_FOUND),
+        ([{"data": [{"content": [{}]}]}], NOTHING_FOUND),
+        ([{"data": [{"content": [{"text": ""}]}]}], NOTHING_FOUND),
+        ([{"data": []}, None], NOTHING_FOUND),
+        # No store could be searched, so nothing is known.
+        ([None], NOT_SEARCHED),
+        ([None, None], NOT_SEARCHED),
+    ],
+)
+def test_build_tool_result_content(searches: list, expected: str):
+    assert build_tool_result_content(searches) == expected

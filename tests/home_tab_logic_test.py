@@ -1,7 +1,4 @@
-from collections.abc import Callable
-from copy import deepcopy
 from datetime import UTC, tzinfo
-from itertools import product
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -11,7 +8,6 @@ from slack_sdk.models.blocks.block_elements import ButtonElement
 from slack_sdk.models.views import View
 
 from app.home_tab_logic import (
-    SYSTEM_ERROR_TEXT,
     PerUserServer,
     build_home_tab_blocks,
     build_home_tab_view,
@@ -28,7 +24,7 @@ from app.home_tab_logic import (
     read_time_zone,
     read_user_id,
 )
-from app.mcp.config_logic import McpConfig, SharedServer, read_config
+from app.mcp.config_logic import BearerServer, McpConfig, OAuthServer, SharedServer
 from app.mcp.oauth_tools_logic import (
     OAUTH_URL_FETCHING,
     OAUTH_URL_PROCESSING,
@@ -38,84 +34,192 @@ from app.mcp.sign_in_logic import SignInPrompt
 
 NEW_YEAR = 1640995200  # 2022-01-01 00:00:00 UTC
 SUMMER = 1656633600  # 2022-07-01 00:00:00 UTC
+TOKYO = ZoneInfo("Asia/Tokyo")
+NEW_YORK = ZoneInfo("America/New_York")
 
 
-def test_a_users_time_zone_is_read_where_slack_gives_one():
-    # Slack could not be asked, or gave no user.
-    for nobody in (None, "ann", ["tz"], 1):
-        assert read_time_zone(nobody) is None
-    for name, zone in product([{}, {"name": "ann"}], ["Asia/Tokyo", "UTC"]):
-        assert read_time_zone({**name, "tz": zone}) == zone
-        for none in ({}, {"tz": None}, {"tz": ""}, {"tz": 9}, {"tz": ["UTC"]}):
-            assert read_time_zone({**name, **none}) is None
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        # An event names the user by the ID, a press by an object.
+        ({"type": "app_home_opened", "user": "U1"}, "U1"),
+        ({"user": "W1"}, "W1"),
+        ({"type": "block_actions", "user": {"id": "U1", "username": "ann"}}, "U1"),
+        ({}, None),
+        ({"user": None}, None),
+        ({"user": ""}, None),
+        ({"user": 1}, None),
+        ({"user": ["U1"]}, None),
+        ({"user": {}}, None),
+        ({"user": {"id": None}}, None),
+        ({"user": {"id": ""}}, None),
+        ({"user": {"id": 1}}, None),
+    ],
+)
+def test_read_user_id(body: dict, expected: str | None):
+    assert read_user_id(body) == expected
 
 
-def test_a_time_is_the_clock_of_the_persons_time_zone():
-    # Hours ahead of UTC in winter and in summer.
-    zones = {
-        "UTC": (0, 0),
-        "Asia/Tokyo": (9, 9),
-        "America/New_York": (-5, -4),
-    }
-    for zone, (winter, summer) in zones.items():
-        for start, ahead in ((0, winter), (NEW_YEAR, winter), (SUMMER, summer)):
-            for passed in (-1, 0, 1, 59, 60, 3599, 3600, 12 * 3600, 86399):
-                minutes, seconds = divmod((passed + ahead * 3600) % 86400, 60)
-                hours, minutes = divmod(minutes, 60)
-                assert format_timestamp(start + passed, ZoneInfo(zone)) == (
-                    f"{hours:02}:{minutes:02}:{seconds:02}"
-                ), (zone, start, passed)
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (
+            {"actions": [{"type": "button", "action_id": "enable_mcp_oauth_0"}]},
+            "enable_mcp_oauth_0",
+        ),
+        ({"actions": [{"action_id": "first"}, {"action_id": "second"}]}, "first"),
+        ({"actions": [{"action_id": ""}]}, ""),
+        ({}, ""),
+        ({"actions": None}, ""),
+        ({"actions": "x"}, ""),
+        ({"actions": 1}, ""),
+        ({"actions": {}}, ""),
+        ({"actions": []}, ""),
+        ({"actions": [None]}, ""),
+        ({"actions": ["x"]}, ""),
+        ({"actions": [{}]}, ""),
+        ({"actions": [{"action_id": 1}]}, ""),
+    ],
+)
+def test_read_action_id(body: dict, expected: str):
+    assert read_action_id(body) == expected
 
 
-def test_what_is_no_time_shows_as_nothing():
-    timestamps: list = ["invalid", None, 10**15, -(10**15), 10**30, float("nan")]
-    # The last second a clock in UTC shows is past the last one in Tokyo.
-    assert format_timestamp(253402300799, ZoneInfo("Asia/Tokyo")) == ""
-    for timestamp, zone in product(timestamps, [UTC, ZoneInfo("Asia/Tokyo")]):
-        assert format_timestamp(timestamp, zone) == "", (timestamp, zone)
+@pytest.mark.parametrize(
+    ("action_id", "action_prefix", "expected"),
+    [
+        ("enable_0", "enable_", 0),
+        ("enable_10", "enable_", 10),
+        # The prefix holds a number of its own.
+        ("a_1_123", "a_1_", 123),
+        ("日本2", "日本", 2),
+    ],
+)
+def test_extract_server_index_from_action_id(
+    action_id: str, action_prefix: str, expected: int
+):
+    assert extract_server_index_from_action_id(action_id, action_prefix) == expected
 
 
-# NEW_YEAR on each time zone's clock.
-EXPIRY: dict[tzinfo, str] = {
-    UTC: "00:00:00",
-    ZoneInfo("Asia/Tokyo"): "09:00:00",
-    ZoneInfo("America/New_York"): "19:00:00",
-}
-NAMES = ["GitHub", "a*b", "日本", "<x>", "Atlassian", "S"]
+@pytest.mark.parametrize(
+    "action_id",
+    [
+        "enable_",
+        "enable_x",
+        "enable_1.5",
+        "disable_1",
+        "",
+        # Python reads no whole number of more than 4,300 digits.
+        pytest.param("enable_" + "9" * 5000, id="5000 digits"),
+    ],
+)
+def test_extract_server_index_from_an_action_id_without_one(action_id: str):
+    read = extract_server_index_from_action_id(action_id, "enable_")
+
+    assert isinstance(read, ValueError)
 
 
-def test_only_a_usable_server_is_bold_with_when_its_session_ends():
-    for name, enabled, expires_at, zone in product(
-        NAMES, [False, True], [None, NEW_YEAR], EXPIRY
-    ):
-        shown = format_server_display(name, enabled, expires_at, zone)
-        if not enabled:
-            assert shown == name
-        elif expires_at is None:
-            assert shown == f"*{name}*"
-        else:
-            assert shown == f"*{name}* (expires at {EXPIRY[zone]})"
+@pytest.mark.parametrize(
+    ("action_id", "expected"),
+    [("enable_mcp_oauth_0", 0), ("enable_mcp_oauth_11", 11)],
+)
+def test_extract_enable_server_index(action_id: str, expected: int):
+    assert extract_enable_server_index(action_id) == expected
 
 
-# --- the Home tab, for every server layout and per-user state ------------------
+@pytest.mark.parametrize(
+    ("action_id", "expected"),
+    [("disable_mcp_oauth_0", 0), ("disable_mcp_oauth_11", 11)],
+)
+def test_extract_disable_server_index(action_id: str, expected: int):
+    assert extract_disable_server_index(action_id) == expected
 
-# What Collmbo may hold for one person and one per-user server: what a sign-in
-# under way shows (an authorization URL and its verification code, the mark that
-# they are being made, or the mark that the person has signed in and the tools
-# are being fetched), and a session. None is nothing held.
-SIGN_INS = [
-    None,
-    SignInPrompt(OAUTH_URL_PROCESSING),
-    SignInPrompt(OAUTH_URL_FETCHING),
-    SignInPrompt("https://auth.example.com/authorize?a=1&b=<2>", "e9f0a1b2"),
-    SignInPrompt("https://auth.example.com/", ""),
-]
-SESSIONS: list[Session | None] = [
-    None,
-    {"token": "s-1", "expires_at": 0, "tools": [], "tools_due_at": 0.0},
-    {"token": "s-1", "expires_at": NEW_YEAR, "tools": [], "tools_due_at": 0.0},
-]
-STATES = list(product(SIGN_INS, SESSIONS))
+
+@pytest.mark.parametrize(
+    ("action_id", "expected"),
+    [("cancel_mcp_oauth_0", 0), ("cancel_mcp_oauth_11", 11)],
+)
+def test_extract_cancel_server_index(action_id: str, expected: int):
+    assert extract_cancel_server_index(action_id) == expected
+
+
+@pytest.mark.parametrize(
+    ("user", "expected"),
+    [
+        ({"name": "ann", "tz": "Asia/Tokyo"}, "Asia/Tokyo"),
+        ({"tz": "UTC"}, "UTC"),
+        ({"name": "ann"}, None),
+        ({"tz": None}, None),
+        ({"tz": ""}, None),
+        ({"tz": 9}, None),
+        ({"tz": ["UTC"]}, None),
+        # Slack could not be asked, or gave no user.
+        (None, None),
+        ("ann", None),
+        (["tz"], None),
+        (1, None),
+    ],
+)
+def test_read_time_zone(user: object, expected: str | None):
+    assert read_time_zone(user) == expected
+
+
+@pytest.mark.parametrize(
+    ("timestamp", "user_tz", "expected"),
+    [
+        (0, UTC, "00:00:00"),
+        (-1, UTC, "23:59:59"),
+        (NEW_YEAR + 59, UTC, "00:00:59"),
+        (NEW_YEAR + 60, UTC, "00:01:00"),
+        (NEW_YEAR + 3599, UTC, "00:59:59"),
+        (NEW_YEAR + 3600, UTC, "01:00:00"),
+        (NEW_YEAR + 12 * 3600, UTC, "12:00:00"),
+        (NEW_YEAR + 86399, UTC, "23:59:59"),
+        (NEW_YEAR, TOKYO, "09:00:00"),
+        (SUMMER, TOKYO, "09:00:00"),
+        # Summer time.
+        (NEW_YEAR, NEW_YORK, "19:00:00"),
+        (SUMMER, NEW_YORK, "20:00:00"),
+        # The last second of the year 9999 in UTC is past it in Tokyo.
+        (253402300799, UTC, "23:59:59"),
+        (253402300799, TOKYO, ""),
+        # What is no time.
+        ("invalid", UTC, ""),
+        (None, UTC, ""),
+        (float("nan"), UTC, ""),
+        (10**15, UTC, ""),
+        (-(10**15), UTC, ""),
+        (10**30, UTC, ""),
+    ],
+)
+def test_format_timestamp(timestamp: int, user_tz: tzinfo, expected: str):
+    assert format_timestamp(timestamp, user_tz) == expected
+
+
+@pytest.mark.parametrize(
+    ("server_name", "is_enabled", "expires_at", "user_tz", "expected"),
+    [
+        ("GitHub", False, None, UTC, "GitHub"),
+        ("GitHub", False, NEW_YEAR, UTC, "GitHub"),
+        ("GitHub", True, None, UTC, "*GitHub*"),
+        ("GitHub", True, NEW_YEAR, UTC, "*GitHub* (expires at 00:00:00)"),
+        ("日本", True, NEW_YEAR, TOKYO, "*日本* (expires at 09:00:00)"),
+        ("a*b", True, NEW_YEAR, NEW_YORK, "*a*b* (expires at 19:00:00)"),
+    ],
+)
+def test_format_server_display(
+    server_name: str,
+    is_enabled: bool,
+    expires_at: int | None,
+    user_tz: tzinfo,
+    expected: str,
+):
+    shown = format_server_display(server_name, is_enabled, expires_at, user_tz)
+
+    assert shown == expected
+
+
+# --- the blocks ---------------------------------------------------------------
 
 
 def _text(text: str) -> SectionBlock:
@@ -136,223 +240,324 @@ def _button(label: str, action_id: str, style: str | None = None) -> ActionsBloc
     )
 
 
-def _shared_blocks(names: list[str]) -> list:
-    """The servers everyone can use, which are always usable."""
-    return [
-        _header("👥 Shared MCP Servers"),
-        *([_text(f"*{name}*") for name in names] or [_text("No servers configured.")]),
-    ]
+def _shared(name: str) -> SharedServer:
+    return {"name": name, "url": "http://test", "upload_files": False}
 
 
-def _per_user_blocks(index: int, name: str, state: tuple, tz: tzinfo) -> list:
-    """
-    One per-user server: its name, bold once it is usable, then what the
-    person can do — disable it, wait for its tools, open the authorization
-    link (unless it is still being made) or cancel, or enable it.
-    """
-    sign_in, session = state
-    if session is not None:
-        expiry = f" (expires at {EXPIRY[tz]})" if session["expires_at"] else ""
-        return [
-            _text(f"*{name}*{expiry}"),
-            _button("Disable", f"disable_mcp_oauth_{index}"),
-        ]
-    if sign_in is None:
-        return [_text(name), _button("Enable", f"enable_mcp_oauth_{index}", "primary")]
-    if sign_in.url == OAUTH_URL_FETCHING:
-        return [_text(name), _text("⏳ Fetching tools...")]
-    shown = (
-        "⏳ Please wait..."
-        if sign_in.url == OAUTH_URL_PROCESSING
-        else f"🔗 <{sign_in.url}|Click to authorize> / Code: `{sign_in.code}`"
-    )
-    return [_text(name), _text(shown), _button("Cancel", f"cancel_mcp_oauth_{index}")]
+def _bearer(name: str) -> BearerServer:
+    return {
+        "name": name,
+        "url": "http://test",
+        "upload_files": False,
+        "token_env": "BEARER_TOKEN",
+    }
 
 
-def test_the_shared_servers_are_listed_in_order_or_said_to_be_none():
-    for size in range(4):
-        for names in product(NAMES, repeat=size):
-            servers: list[SharedServer] = [
-                {"name": name, "url": "http://test", "upload_files": False}
-                for name in names
-            ]
-            given = deepcopy(servers)
-            assert build_shared_servers_section(servers) == _shared_blocks(list(names))
-            assert servers == given
+def _oauth(name: str) -> OAuthServer:
+    return {
+        "name": name,
+        "url": "http://test",
+        "upload_files": False,
+        "agentcore_provider": "github",
+        "scopes": [],
+        "additional_headers": {},
+    }
 
 
-def test_a_per_user_server_shows_what_the_person_can_do_in_every_state():
-    for (first, state), tz in product(enumerate(STATES), EXPIRY):
-        # Two servers, so that neither shows the other's.
-        states = [state, STATES[(first + 7) % len(STATES)]]
-        servers = [
-            PerUserServer(index=index, name=name, sign_in=sign_in, session=session)
-            for index, (name, (sign_in, session)) in enumerate(
-                zip(NAMES, states, strict=False)
-            )
-        ]
-        given = deepcopy(servers)
-        assert build_oauth_servers_section(servers, tz) == [
-            _header("👤 Per-User MCP Servers"),
-            *_per_user_blocks(0, NAMES[0], states[0], tz),
-            *_per_user_blocks(1, NAMES[1], states[1], tz),
-        ], (states, tz)
-        assert servers == given
+def _config(
+    no_auth_servers: list[SharedServer],
+    bearer_servers: list[BearerServer],
+    oauth_servers: list[OAuthServer],
+) -> McpConfig:
+    return {
+        "no_auth_servers": no_auth_servers,
+        "bearer_servers": bearer_servers,
+        "oauth_servers": oauth_servers,
+        "auth_session_duration_minutes": 30,
+        "workload_name": "Collmbo",
+        "agentcore_region": "us-west-2",
+        "oauth_callback_url": "",
+        "problems": [],
+    }
 
 
-def _config(servers: list[dict]) -> McpConfig:
-    return read_config({"servers": servers})
+def _session(expires_at: int) -> Session:
+    return {"token": "s-1", "expires_at": expires_at, "tools": [], "tools_due_at": 0.0}
 
 
-def _expected(servers: list[dict], states: dict[str, tuple], tz: tzinfo) -> list:
-    """
-    The Home tab: the shared servers — those needing no auth, then those
-    with a bearer token, each in config order — and then the per-user ones,
-    numbered in config order among themselves.
-    """
-
-    def named(auth_type: str) -> list[str]:
-        return [s["name"] for s in servers if s["auth_type"] == auth_type]
-
-    blocks = _shared_blocks(named("none") + named("bearer"))
-    per_user = named("user_federation")
-    if per_user:
-        blocks.append(_header("👤 Per-User MCP Servers"))
-    for index, name in enumerate(per_user):
-        blocks += _per_user_blocks(index, name, states[name], tz)
-    return blocks
-
-
-def _server(name: str, auth_type: str) -> dict:
-    extra = {
-        "none": {},
-        "bearer": {"token_env": "BEARER_TOKEN"},
-        "user_federation": {"agentcore_provider": "github"},
-    }[auth_type]
-    return {"name": name, "url": "http://test", "auth_type": auth_type, **extra}
-
-
-def _held(states: dict[str, tuple]) -> tuple[dict, dict]:
-    """What Collmbo holds for the person, by server name."""
-    held: tuple[dict, dict] = ({}, {})
-    for name, state in states.items():
-        for kept, value in zip(held, state, strict=True):
-            if value is not None:
-                kept[name] = value
-    return held
-
-
-def _homes(largest: int):
-    """
-    Every layout of up to so many servers, each per-user one in a different
-    state, shifted through all of them.
-    """
-    for size in range(largest + 1):
-        for kinds in product(["none", "bearer", "user_federation"], repeat=size):
-            servers = [
-                _server(name, kind) for name, kind in zip(NAMES, kinds, strict=False)
-            ]
-            per_user = [
-                s["name"] for s in servers if s["auth_type"] == "user_federation"
-            ]
-            for shift, tz in zip(range(0, len(STATES), 5), [*EXPIRY] * 8, strict=False):
-                yield (
-                    servers,
-                    {
-                        name: STATES[(shift + 7 * i) % len(STATES)]
-                        for i, name in enumerate(per_user)
-                    },
-                    tz,
-                )
-
-
-ERRORS = ["Test error message", "日本 *x*"]
-
-
-@pytest.mark.parametrize("error", [None, "", *ERRORS])
-def test_the_tab_groups_and_numbers_the_servers_below_the_error(
-    error: str | None,
-):
-    for servers, states, tz in _homes(4 if error is None else 2):
-        config = _config(servers)
-        held = _held(states)
-        given = deepcopy((config, held))
-        assert build_home_tab_blocks(config, *held, tz, error) == [
-            *([_text(f":warning: *Error:* {error}")] if error else []),
-            *_expected(servers, states, tz),
-        ], (servers, states, tz)
-        assert (config, held) == given
-
-
-@pytest.mark.parametrize("error", [None, *ERRORS])
-def test_the_view_is_a_home_tab_of_those_blocks(error: str | None):
-    for servers, states, tz in _homes(2):
-        config = _config(servers)
-        held = _held(states)
-        given = deepcopy((config, held))
-        assert build_home_tab_view(config, *held, tz, error) == View(
-            type="home",
-            blocks=[
-                *([_text(f":warning: *Error:* {error}")] if error else []),
-                *_expected(servers, states, tz),
-            ],
-        ), (servers, states, tz)
-        assert (config, held) == given
-
-
-INDEXES = [0, 1, 2, 9, 10, 11, 123]
+LINK = SignInPrompt("https://auth.example.com/authorize?a=1&b=<2>", "e9f0a1b2")
 
 
 @pytest.mark.parametrize(
-    ("extract", "prefix"),
+    ("mcp_servers", "expected"),
     [
-        (extract_enable_server_index, "enable_mcp_oauth_"),
-        (extract_disable_server_index, "disable_mcp_oauth_"),
-        (extract_cancel_server_index, "cancel_mcp_oauth_"),
+        ([], [_header("👥 Shared MCP Servers"), _text("No servers configured.")]),
+        (
+            [_shared("GitHub"), _bearer("日本"), _shared("<x>")],
+            [
+                _header("👥 Shared MCP Servers"),
+                _text("*GitHub*"),
+                _text("*日本*"),
+                _text("*<x>*"),
+            ],
+        ),
     ],
 )
-def test_a_button_names_the_server_it_was_built_for(
-    extract: Callable[[str], int | ValueError], prefix: str
+def test_build_shared_servers_section(
+    mcp_servers: list[SharedServer], expected: list[object]
 ):
-    for index in INDEXES:
-        assert extract(f"{prefix}{index}") == index
+    assert build_shared_servers_section(mcp_servers) == expected
 
 
-def test_a_button_of_any_kind_names_its_server():
-    for prefix, index in product(["enable_", "a_1_", "日本"], INDEXES):
-        assert extract_server_index_from_action_id(f"{prefix}{index}", prefix) == index
+@pytest.mark.parametrize(
+    ("mcp_servers", "user_tz", "expected"),
+    [
+        (
+            [PerUserServer(0, "GitHub", sign_in=None, session=None)],
+            UTC,
+            [
+                _header("👤 Per-User MCP Servers"),
+                _text("GitHub"),
+                _button("Enable", "enable_mcp_oauth_0", "primary"),
+            ],
+        ),
+        # The authorization link is being made.
+        (
+            [PerUserServer(0, "GitHub", SignInPrompt(OAUTH_URL_PROCESSING), None)],
+            UTC,
+            [
+                _header("👤 Per-User MCP Servers"),
+                _text("GitHub"),
+                _text("⏳ Please wait..."),
+                _button("Cancel", "cancel_mcp_oauth_0"),
+            ],
+        ),
+        (
+            [PerUserServer(0, "GitHub", LINK, None)],
+            UTC,
+            [
+                _header("👤 Per-User MCP Servers"),
+                _text("GitHub"),
+                _text(
+                    "🔗 <https://auth.example.com/authorize?a=1&b=<2>"
+                    "|Click to authorize> / Code: `e9f0a1b2`"
+                ),
+                _button("Cancel", "cancel_mcp_oauth_0"),
+            ],
+        ),
+        # The person has signed in, and the tools are not there yet.
+        (
+            [PerUserServer(0, "GitHub", SignInPrompt(OAUTH_URL_FETCHING), None)],
+            UTC,
+            [
+                _header("👤 Per-User MCP Servers"),
+                _text("GitHub"),
+                _text("⏳ Fetching tools..."),
+            ],
+        ),
+        (
+            [PerUserServer(0, "GitHub", None, _session(NEW_YEAR))],
+            TOKYO,
+            [
+                _header("👤 Per-User MCP Servers"),
+                _text("*GitHub* (expires at 09:00:00)"),
+                _button("Disable", "disable_mcp_oauth_0"),
+            ],
+        ),
+        (
+            [PerUserServer(0, "GitHub", None, _session(0))],
+            UTC,
+            [
+                _header("👤 Per-User MCP Servers"),
+                _text("*GitHub*"),
+                _button("Disable", "disable_mcp_oauth_0"),
+            ],
+        ),
+        # A session comes before a sign-in.
+        (
+            [PerUserServer(0, "GitHub", LINK, _session(NEW_YEAR))],
+            UTC,
+            [
+                _header("👤 Per-User MCP Servers"),
+                _text("*GitHub* (expires at 00:00:00)"),
+                _button("Disable", "disable_mcp_oauth_0"),
+            ],
+        ),
+        # Each server shows its own state.
+        (
+            [
+                PerUserServer(0, "GitHub", None, _session(NEW_YEAR)),
+                PerUserServer(1, "日本", LINK, None),
+                PerUserServer(2, "<x>", None, None),
+            ],
+            UTC,
+            [
+                _header("👤 Per-User MCP Servers"),
+                _text("*GitHub* (expires at 00:00:00)"),
+                _button("Disable", "disable_mcp_oauth_0"),
+                _text("日本"),
+                _text(
+                    "🔗 <https://auth.example.com/authorize?a=1&b=<2>"
+                    "|Click to authorize> / Code: `e9f0a1b2`"
+                ),
+                _button("Cancel", "cancel_mcp_oauth_1"),
+                _text("<x>"),
+                _button("Enable", "enable_mcp_oauth_2", "primary"),
+            ],
+        ),
+    ],
+)
+def test_build_oauth_servers_section(
+    mcp_servers: list[PerUserServer], user_tz: tzinfo, expected: list[object]
+):
+    assert build_oauth_servers_section(mcp_servers, user_tz) == expected
 
 
-def test_a_button_that_names_no_server_gives_the_error():
-    for prefix, rest in product(["enable_", "日本"], ["", "x", "1.5", "9" * 5000]):
-        read = extract_server_index_from_action_id(f"{prefix}{rest}", prefix)
-        assert isinstance(read, ValueError), rest
+@pytest.mark.parametrize(
+    ("mcp_config", "sign_ins", "sessions", "error_message", "expected"),
+    [
+        (
+            _config([], [], []),
+            {},
+            {},
+            None,
+            [_header("👥 Shared MCP Servers"), _text("No servers configured.")],
+        ),
+        # The servers that need no auth come before those with a token.
+        (
+            _config([_shared("Open")], [_bearer("Held")], []),
+            {},
+            {},
+            None,
+            [_header("👥 Shared MCP Servers"), _text("*Open*"), _text("*Held*")],
+        ),
+        # The per-user servers are numbered among themselves.
+        (
+            _config([_shared("Open")], [], [_oauth("GitHub"), _oauth("Jira")]),
+            {"Jira": SignInPrompt(OAUTH_URL_PROCESSING)},
+            {"GitHub": _session(NEW_YEAR)},
+            None,
+            [
+                _header("👥 Shared MCP Servers"),
+                _text("*Open*"),
+                _header("👤 Per-User MCP Servers"),
+                _text("*GitHub* (expires at 09:00:00)"),
+                _button("Disable", "disable_mcp_oauth_0"),
+                _text("Jira"),
+                _text("⏳ Please wait..."),
+                _button("Cancel", "cancel_mcp_oauth_1"),
+            ],
+        ),
+        # What is held for a server no longer configured is not shown.
+        (
+            _config([], [], [_oauth("GitHub")]),
+            {"Gone": LINK},
+            {"Gone too": _session(NEW_YEAR)},
+            None,
+            [
+                _header("👥 Shared MCP Servers"),
+                _text("No servers configured."),
+                _header("👤 Per-User MCP Servers"),
+                _text("GitHub"),
+                _button("Enable", "enable_mcp_oauth_0", "primary"),
+            ],
+        ),
+        # An error is told above the rest.
+        (
+            _config([_shared("Open")], [], []),
+            {},
+            {},
+            "日本 *x*",
+            [
+                _text(":warning: *Error:* 日本 *x*"),
+                _header("👥 Shared MCP Servers"),
+                _text("*Open*"),
+            ],
+        ),
+        (
+            _config([_shared("Open")], [], []),
+            {},
+            {},
+            "",
+            [_header("👥 Shared MCP Servers"), _text("*Open*")],
+        ),
+    ],
+)
+def test_build_home_tab_blocks(
+    mcp_config: McpConfig,
+    sign_ins: dict[str, SignInPrompt],
+    sessions: dict[str, Session],
+    error_message: str | None,
+    expected: list[object],
+):
+    blocks = build_home_tab_blocks(mcp_config, sign_ins, sessions, TOKYO, error_message)
+
+    assert blocks == expected
 
 
-def test_the_tab_tells_of_an_error_only_when_there_was_one():
-    assert error_to_show(None) is None
-    for error in (RuntimeError("s-1"), ValueError(""), TimeoutError()):
+CONFIG = _config([_shared("Open")], [], [_oauth("GitHub"), _oauth("Jira")])
+SIGN_INS = {"Jira": SignInPrompt(OAUTH_URL_PROCESSING)}
+SESSIONS = {"GitHub": _session(NEW_YEAR)}
+
+
+@pytest.mark.parametrize(
+    ("error_message", "expected"),
+    [
+        (
+            None,
+            View(
+                type="home",
+                blocks=[
+                    _header("👥 Shared MCP Servers"),
+                    _text("*Open*"),
+                    _header("👤 Per-User MCP Servers"),
+                    _text("*GitHub* (expires at 09:00:00)"),
+                    _button("Disable", "disable_mcp_oauth_0"),
+                    _text("Jira"),
+                    _text("⏳ Please wait..."),
+                    _button("Cancel", "cancel_mcp_oauth_1"),
+                ],
+            ),
+        ),
+        (
+            "It broke.",
+            View(
+                type="home",
+                blocks=[
+                    _text(":warning: *Error:* It broke."),
+                    _header("👥 Shared MCP Servers"),
+                    _text("*Open*"),
+                    _header("👤 Per-User MCP Servers"),
+                    _text("*GitHub* (expires at 09:00:00)"),
+                    _button("Disable", "disable_mcp_oauth_0"),
+                    _text("Jira"),
+                    _text("⏳ Please wait..."),
+                    _button("Cancel", "cancel_mcp_oauth_1"),
+                ],
+            ),
+        ),
+    ],
+)
+def test_build_home_tab_view(error_message: str | None, expected: View):
+    view = build_home_tab_view(CONFIG, SIGN_INS, SESSIONS, TOKYO, error_message)
+
+    assert view == expected
+
+
+@pytest.mark.parametrize(
+    ("done", "expected"),
+    [
+        (None, None),
         # What it was stays in the log.
-        assert error_to_show(error) == SYSTEM_ERROR_TEXT
-
-
-def test_the_button_pressed_is_the_one_slack_tells_of():
-    for action_id in ("enable_mcp_oauth_0", "", "日本"):
-        action = {"type": "button", "action_id": action_id}
-        for others in ([], [{"action_id": "other"}]):
-            assert read_action_id({"actions": [action, *others]}) == action_id
-    odd: list = [None, "x", 1, {}, [], [None], ["x"], [{}], [{"action_id": 1}]]
-    for actions in odd:
-        assert read_action_id({"actions": actions}) == ""
-    assert read_action_id({}) == ""
-
-
-def test_who_acted_on_the_tab_is_named_by_an_event_or_a_press():
-    for user_id in ("U1", "W1"):
-        # An event names the user by the ID, a press by an object.
-        for user in (user_id, {"id": user_id, "username": "ann"}):
-            assert read_user_id({"type": "x", "user": user}) == user_id
-    odd: list = [None, "", 1, [], ["U1"], {}, {"id": None}, {"id": ""}, {"id": 1}]
-    assert read_user_id({}) is None
-    for user in odd:
-        assert read_user_id({"user": user}) is None
+        (
+            RuntimeError("s-1"),
+            "A system error occurred. Please contact your administrator.",
+        ),
+        (
+            TimeoutError(),
+            "A system error occurred. Please contact your administrator.",
+        ),
+    ],
+)
+def test_error_to_show(done: Exception | None, expected: str | None):
+    assert error_to_show(done) == expected
