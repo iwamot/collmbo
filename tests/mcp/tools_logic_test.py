@@ -16,6 +16,7 @@ from mcp.types import (
     ContentBlock,
     EmbeddedResource,
     ImageContent,
+    InputRequiredResult,
     ResourceLink,
     TextContent,
     TextResourceContents,
@@ -37,6 +38,7 @@ from app.mcp.tools_logic import (
     assign_model_tool_names,
     build_mcp_tool_name,
     parse_mcp_tool_name,
+    render_call_result,
     render_tool_result,
     transform_mcp_listing_to_classic_tools,
     transform_mcp_spec_to_classic_tool,
@@ -462,6 +464,32 @@ def test_a_result_renders_as_its_blocks_one_per_line_and_their_files():
                 files,
             ), (picked, is_error, upload_files)
             assert result.model_dump() == given
+
+
+def test_a_call_gives_its_result_rendered_or_the_request_for_input_as_it_is():
+    for size, is_error, upload_files in itertools.product(
+        range(3), [False, True], [False, True]
+    ):
+        for picked in itertools.product(BLOCKS, repeat=size):
+            result = CallToolResult(
+                content=[block for block, *_ in picked], is_error=is_error
+            )
+            assert render_call_result(
+                result, upload_files=upload_files
+            ) == render_tool_result(result, upload_files=upload_files)
+    # A server may ask with questions, with its state alone, or with both.
+    asked = {"q": {"method": "roots/list"}}
+    for requests, state, upload_files in itertools.product(
+        [None, asked], [None, "", "opaque"], [False, True]
+    ):
+        if requests is None and state is None:
+            continue
+        request = InputRequiredResult.model_validate(
+            {"inputRequests": requests, "requestState": state}
+        )
+        given = request.model_dump()
+        assert render_call_result(request, upload_files=upload_files) is request
+        assert request.model_dump() == given
 
 
 # Any JSON value may be structured content on protocol 2026-07-28, and an

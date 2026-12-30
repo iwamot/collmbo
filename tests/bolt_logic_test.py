@@ -1,6 +1,10 @@
+import logging
 from copy import deepcopy
 from itertools import product
 
+import litellm
+from cobito import REPLY_FAILURE_TEXT, TIMEOUT_TEXT
+from litellm.exceptions import MidStreamFallbackError
 from slack_bolt import BoltContext
 from slack_bolt.authorization import AuthorizeResult
 
@@ -8,8 +12,11 @@ from app.bolt_logic import (
     extract_bot_scopes_from_context,
     extract_user_id_from_context,
     is_asked_directly,
+    read_reply_failure,
     should_skip_event,
+    why_to_skip,
 )
+from app.tools_logic import UserFacingError
 
 
 def test_only_an_edit_or_a_deletion_of_a_message_is_skipped():
@@ -83,3 +90,44 @@ def test_the_scopes_are_those_the_bot_was_authorized_with_if_it_was():
         )
         context = BoltContext(authorize_result=authorized)
         assert extract_bot_scopes_from_context(context) == scopes
+
+
+def test_a_request_is_skipped_when_redelivered_or_an_edit():
+    # Over Socket Mode the header is there, as 0, on the first delivery.
+    headers: dict[str | None, bool] = {None: False, "0": False, "1": True, "3": True}
+    body = {"type": "event_callback", "event": {"type": "message"}}
+    for (retry, retried), subtype in product(
+        headers.items(), [None, "file_share", "message_changed", "message_deleted"]
+    ):
+        sent = {} if retry is None else {"x-slack-retry-num": [retry]}
+        payload = {"type": "message", "subtype": subtype}
+        reason = why_to_skip(sent, body, payload)
+        edits = subtype in ("message_changed", "message_deleted")
+        assert (reason is not None) is (retried or edits), (retry, subtype)
+        if retried:
+            assert reason == "retried delivery"
+        elif reason is not None:
+            assert str(subtype) in reason
+
+
+def test_the_thread_is_told_only_what_is_meant_for_it():
+    timeout = litellm.Timeout("t", model="m", llm_provider="openai")
+    for told in ("Please sign in again.", "", "日本"):
+        failure = read_reply_failure(UserFacingError(told))
+        assert (failure.text, failure.level) == (told, logging.ERROR)
+        # What an error of anything else says stays in the log.
+        for error in (RuntimeError(told), ValueError(told), TimeoutError(told)):
+            failure = read_reply_failure(error)
+            assert (failure.text, failure.level) == (REPLY_FAILURE_TEXT, logging.ERROR)
+    # A model that went quiet is no fault of Collmbo's.
+    for cause, text, level in (
+        (timeout, TIMEOUT_TEXT, logging.WARNING),
+        (RuntimeError("s-1"), REPLY_FAILURE_TEXT, logging.ERROR),
+    ):
+        wrapped = MidStreamFallbackError(
+            "s-1", model="m", llm_provider="openai", original_exception=cause
+        )
+        for error in (wrapped, cause):
+            failure = read_reply_failure(error)
+            assert (failure.text, failure.level) == (text, level)
+            assert "s-1" not in failure.reason

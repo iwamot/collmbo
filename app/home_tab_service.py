@@ -1,19 +1,18 @@
 """
-Service functions for home tab that have side effects or external dependencies.
+What the Home tab shows, and what is done on it.
 """
 
 import logging
+from collections.abc import Awaitable, Callable
 
+from slack_sdk.models.views import View
 from slack_sdk.web.async_client import AsyncWebClient
 
-from app.home_tab_logic import build_home_tab_view
+from app.attempt import attempt
+from app.home_tab_logic import SYSTEM_ERROR_TEXT, build_home_tab_view, read_time_zone
 from app.mcp.config_service import get_mcp_config
-from app.mcp.oauth_control_service import (
-    get_user_oauth_urls,
-    get_user_oauth_verification_codes,
-)
-from app.mcp.oauth_tools_logic import session_tools_by_server
-from app.mcp.oauth_tools_service import get_user_oauth_sessions
+from app.mcp.oauth_sessions import oauth_sessions
+from app.mcp.sign_in_service import sign_in_prompts
 
 logger = logging.getLogger(__name__)
 
@@ -30,36 +29,73 @@ async def get_user_timezone(client: AsyncWebClient, user_id: str) -> str:
         str: User's timezone string (defaults to UTC if unavailable).
     """
     try:
-        user_info = await client.users_info(user=user_id)
-        # Slack gives null for a user who has none.
-        return user_info["user"].get("tz") or "UTC"
+        user = (await client.users_info(user=user_id))["user"]
     except Exception:
         logger.debug("Failed to get user timezone", exc_info=True)
-        return "UTC"
+        user = None
+    return read_time_zone(user)
 
 
-async def update_home_tab(
-    client: AsyncWebClient,
-    user_id: str,
-    error_message: str | None = None,
+async def publish_home_tab(client: AsyncWebClient, user_id: str, view: View) -> None:
+    """
+    Show a person their Home tab.
+
+    An update that fails is made once more, and only a second failure is
+    raised.
+
+    Args:
+        client (AsyncWebClient): The Slack AsyncWebClient instance.
+        user_id (str): User ID.
+        view (View): What the tab shows.
+    """
+    try:
+        await client.views_publish(user_id=user_id, view=view)
+    except Exception:
+        logger.warning("Failed to update the Home tab; trying again", exc_info=True)
+        await client.views_publish(user_id=user_id, view=view)
+
+
+async def show_home_tab(
+    client: AsyncWebClient, user_id: str, error_message: str | None = None
 ) -> None:
     """
-    Update home tab by fetching all data from mcp_service.
+    Show a person's Home tab as things are now.
 
     Args:
         client (AsyncWebClient): Slack WebClient instance.
         user_id (str): User ID.
-        error_message (str, optional): Error message to display.
+        error_message (str | None): What went wrong, if anything did.
     """
     user_tz = await get_user_timezone(client, user_id)
-    sessions = get_user_oauth_sessions(user_id)
     view = build_home_tab_view(
         mcp_config=get_mcp_config(),
-        user_oauth_urls=get_user_oauth_urls(user_id),
-        user_oauth_verification_codes=get_user_oauth_verification_codes(user_id),
-        user_oauth_sessions=sessions,
-        user_oauth_tools=session_tools_by_server(sessions),
+        user_sign_ins=sign_in_prompts(user_id),
+        user_oauth_sessions=oauth_sessions.of(user_id),
         user_tz=user_tz,
         error_message=error_message,
     )
-    await client.views_publish(user_id=user_id, view=view)
+    await publish_home_tab(client, user_id, view)
+
+
+async def act_on_home_tab(
+    client: AsyncWebClient, user_id: str, action: Callable[[], Awaitable[None]]
+) -> None:
+    """
+    Do what a person asked for on the Home tab, and show how things are after.
+
+    An action that fails is told on the tab, above what the person can do
+    next. A tab that cannot be updated is not an action that failed.
+
+    Args:
+        client (AsyncWebClient): Slack WebClient instance.
+        user_id (str): User ID.
+        action (Callable[[], Awaitable[None]]): Does it.
+    """
+    done = await attempt(
+        action,
+        failure="Failed to do what was asked for on the Home tab",
+        level=logging.ERROR,
+    )
+    await show_home_tab(
+        client, user_id, SYSTEM_ERROR_TEXT if isinstance(done, Exception) else None
+    )

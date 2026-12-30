@@ -5,12 +5,15 @@ Tests for the MCP configuration logic module.
 from copy import deepcopy
 from itertools import product
 
+import pytest
+
 from app.mcp.config_logic import (
     DEFAULT_AGENTCORE_REGION,
     DEFAULT_AUTH_SESSION_DURATION_MINUTES,
     DEFAULT_WORKLOAD_NAME,
     BearerServer,
     _with_values,
+    agentcore_provider,
     build_bearer_headers,
     get_bearer_servers_from_config,
     get_no_auth_servers_from_config,
@@ -18,6 +21,7 @@ from app.mcp.config_logic import (
     get_oauth_server_index_from_config,
     get_oauth_servers_from_config,
     normalize_mcp_config,
+    uploads_files,
 )
 
 ABSENT = object()
@@ -229,3 +233,23 @@ def test_only_the_keys_written_without_a_value_are_left_out():
             # As text, so that False and 0 are told apart.
             assert repr(list(_with_values(keys).items())) == repr(stays)
             assert keys == before
+
+
+def test_only_true_itself_sends_the_files_to_the_thread():
+    for (_, server), upload in product(VARIANTS, UPLOAD_FILES):
+        given = _with(
+            {k: v for k, v in server.items() if k != "upload_files"},
+            "upload_files",
+            upload,
+        )
+        assert uploads_files(given) is (upload is True), given
+
+
+def test_a_sign_in_goes_through_the_provider_named_or_the_server_is_told_of():
+    for name, provider in product(["A", "日本"], [ABSENT, None, "", "github"]):
+        server = _with({"name": name}, "agentcore_provider", provider)
+        if provider == "github":
+            assert agentcore_provider(server) == provider
+        else:
+            with pytest.raises(ValueError, match=name):
+                agentcore_provider(server)

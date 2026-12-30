@@ -19,12 +19,23 @@ from app.home_tab_logic import (
     extract_server_index_from_action_id,
     format_server_display,
     format_timestamp,
+    read_time_zone,
 )
 from app.mcp.config_logic import SharedServer
-from app.mcp.oauth_control_service import OAUTH_URL_PROCESSING
+from app.mcp.oauth_tools_logic import OAUTH_URL_FETCHING, OAUTH_URL_PROCESSING
+from app.mcp.sign_in_logic import SignInPrompt
 
 NEW_YEAR = 1640995200  # 2022-01-01 00:00:00 UTC
 SUMMER = 1656633600  # 2022-07-01 00:00:00 UTC
+
+
+def test_a_user_with_no_time_zone_is_on_utc():
+    # Slack could not be asked.
+    assert read_time_zone(None) == "UTC"
+    for name, zone in product([{}, {"name": "ann"}], ["Asia/Tokyo", "UTC"]):
+        assert read_time_zone({**name, "tz": zone}) == zone
+        for none in ({}, {"tz": None}, {"tz": ""}):
+            assert read_time_zone({**name, **none}) == "UTC"
 
 
 def test_a_time_is_the_clock_of_the_persons_time_zone():
@@ -72,14 +83,19 @@ def test_only_a_usable_server_is_bold_with_when_its_session_ends():
 
 # --- the Home tab, for every server layout and per-user state ------------------
 
-# What Collmbo may hold for one person and one per-user server: an
-# authorization URL (or the mark that one is being made), its verification
-# code, a session, and the tools fetched with it. None is nothing held.
-URLS = [None, OAUTH_URL_PROCESSING, "https://auth.example.com/authorize?a=1&b=<2>"]
-CODES = [None, "", "e9f0a1b2"]
+# What Collmbo may hold for one person and one per-user server: what a sign-in
+# under way shows (an authorization URL and its verification code, the mark that
+# they are being made, or the mark that the person has signed in and the tools
+# are being fetched), and a session. None is nothing held.
+SIGN_INS = [
+    None,
+    SignInPrompt(OAUTH_URL_PROCESSING),
+    SignInPrompt(OAUTH_URL_FETCHING),
+    SignInPrompt("https://auth.example.com/authorize?a=1&b=<2>", "e9f0a1b2"),
+    SignInPrompt("https://auth.example.com/", ""),
+]
 SESSIONS = [None, {}, {"expires_at": None}, {"expires_at": NEW_YEAR}]
-TOOLS = [None, [], [{"name": "a"}]]
-STATES = list(product(URLS, CODES, SESSIONS, TOOLS))
+STATES = list(product(SIGN_INS, SESSIONS))
 
 
 def _text(text: str) -> SectionBlock:
@@ -114,28 +130,23 @@ def _per_user_blocks(index: int, name: str, state: tuple, tz: str) -> list:
     person can do — disable it, wait for its tools, open the authorization
     link (unless it is still being made) or cancel, or enable it.
     """
-    url, code, session, tools = state
-    if session is not None and tools is not None:
+    sign_in, session = state
+    if session is not None:
         expiry = f" (expires at {EXPIRY[tz]})" if session.get("expires_at") else ""
         return [
             _text(f"*{name}*{expiry}"),
             _button("Disable", f"disable_mcp_oauth_{index}"),
         ]
-    if session is not None:
+    if sign_in is None:
+        return [_text(name), _button("Enable", f"enable_mcp_oauth_{index}", "primary")]
+    if sign_in.url == OAUTH_URL_FETCHING:
         return [_text(name), _text("⏳ Fetching tools...")]
-    if url == OAUTH_URL_PROCESSING:
-        return [
-            _text(name),
-            _text("⏳ Please wait..."),
-            _button("Cancel", f"cancel_mcp_oauth_{index}"),
-        ]
-    if url is not None:
-        return [
-            _text(name),
-            _text(f"🔗 <{url}|Click to authorize> / Code: `{code or ''}`"),
-            _button("Cancel", f"cancel_mcp_oauth_{index}"),
-        ]
-    return [_text(name), _button("Enable", f"enable_mcp_oauth_{index}", "primary")]
+    shown = (
+        "⏳ Please wait..."
+        if sign_in.url == OAUTH_URL_PROCESSING
+        else f"🔗 <{sign_in.url}|Click to authorize> / Code: `{sign_in.code}`"
+    )
+    return [_text(name), _text(shown), _button("Cancel", f"cancel_mcp_oauth_{index}")]
 
 
 def test_the_shared_servers_are_listed_in_order_or_said_to_be_none():
@@ -158,13 +169,11 @@ def test_a_per_user_server_shows_what_the_person_can_do_in_every_state():
             {
                 "index": index,
                 "server": {"name": name},
-                "auth_url": url,
-                "oauth_verification_code": code,
+                "sign_in": sign_in,
                 "session_data": session,
                 "has_valid_session": session is not None,
-                "has_cached_tools": tools is not None,
             }
-            for index, (name, (url, code, session, tools)) in enumerate(
+            for index, (name, (sign_in, session)) in enumerate(
                 zip(NAMES, states, strict=False)
             )
         ]
@@ -205,9 +214,9 @@ def _server(name: str, auth_type: str) -> dict:
     return {"name": name, "url": "http://test", "auth_type": auth_type, **extra}
 
 
-def _held(states: dict[str, tuple]) -> tuple[dict, dict, dict, dict]:
+def _held(states: dict[str, tuple]) -> tuple[dict, dict]:
     """What Collmbo holds for the person, by server name."""
-    held: tuple[dict, dict, dict, dict] = ({}, {}, {}, {})
+    held: tuple[dict, dict] = ({}, {})
     for name, state in states.items():
         for kept, value in zip(held, state, strict=True):
             if value is not None:
@@ -243,18 +252,17 @@ ERRORS = ["Test error message", "日本 *x*"]
 
 
 @pytest.mark.parametrize("error", [None, "", *ERRORS])
-def test_the_tab_groups_and_numbers_the_servers_or_shows_only_the_error(
+def test_the_tab_groups_and_numbers_the_servers_below_the_error(
     error: str | None,
 ):
     for servers, states, tz in _homes(4 if error is None else 2):
         config = {"servers": servers}
         held = _held(states)
         given = deepcopy((config, held))
-        assert build_home_tab_blocks(config, *held, tz, error) == (
-            [_text(f":warning: *Error:* {error}")]
-            if error
-            else _expected(servers, states, tz)
-        ), (servers, states, tz)
+        assert build_home_tab_blocks(config, *held, tz, error) == [
+            *([_text(f":warning: *Error:* {error}")] if error else []),
+            *_expected(servers, states, tz),
+        ], (servers, states, tz)
         assert (config, held) == given
 
 
@@ -266,9 +274,10 @@ def test_the_view_is_a_home_tab_of_those_blocks(error: str | None):
         given = deepcopy((config, held))
         assert build_home_tab_view(config, *held, tz, error) == View(
             type="home",
-            blocks=[_text(f":warning: *Error:* {error}")]
-            if error
-            else _expected(servers, states, tz),
+            blocks=[
+                *([_text(f":warning: *Error:* {error}")] if error else []),
+                *_expected(servers, states, tz),
+            ],
         ), (servers, states, tz)
         assert (config, held) == given
 

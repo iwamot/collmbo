@@ -5,11 +5,10 @@ This module contains middleware functions for the Slack Bolt app.
 import logging
 from collections.abc import Awaitable, Callable
 
-from cobito import is_retried_request
 from slack_bolt import BoltResponse
 from slack_bolt.request.async_request import AsyncBoltRequest
 
-from app.bolt_logic import should_skip_event
+from app.bolt_logic import why_to_skip
 
 logger = logging.getLogger(__name__)
 
@@ -39,15 +38,10 @@ async def before_authorize(
     Returns:
         Optional[BoltResponse]: A BoltResponse object if the event is skipped, None otherwise.
     """
-    if is_retried_request(request.headers):
+    reason = why_to_skip(request.headers, body, payload)
+    if reason is not None:
         logger.debug(
-            "Skipped the following middleware and listeners for this retried delivery"
-        )
-        return BoltResponse(status=200, body="")
-    if should_skip_event(body, payload):
-        logger.debug(
-            "Skipped the following middleware and listeners "
-            f"for this message event (subtype: {payload.get('subtype')})"
+            "Skipped the following middleware and listeners for this %s", reason
         )
         return BoltResponse(status=200, body="")
     await next_()

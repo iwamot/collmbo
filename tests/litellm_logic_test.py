@@ -2,13 +2,16 @@ import json
 from itertools import product
 
 import litellm
-from cobito import TextDelta, Thinking
+import pytest
+from cobito import FileOutput, TextDelta, Thinking, ToolResult, ToolUse
 from litellm.exceptions import MidStreamFallbackError
 from litellm.types.llms.openai import (
     ChatCompletionRedactedThinkingBlock,
     ChatCompletionThinkingBlock,
 )
 from litellm.types.utils import (
+    ChatCompletionDeltaCustomToolCall,
+    ChatCompletionDeltaCustomToolCallPayload,
     ChatCompletionDeltaToolCall,
     Delta,
     Function,
@@ -16,12 +19,21 @@ from litellm.types.utils import (
     StreamingChoices,
 )
 
+from app.elicitation_logic import Paused
 from app.litellm_logic import (
+    EMPTY_REPLY_TEXT,
+    EndReply,
+    NoAnswer,
+    RunTools,
+    decide_after_turn,
     extract_delta_content,
     extract_message_from_chunks,
+    is_file_sent,
     is_final_chunk,
+    is_finished,
     is_model_timeout,
     is_reasoning_chunk,
+    is_resendable,
     is_unanswered,
     needs_empty_reply_note,
     read_chunk,
@@ -30,6 +42,7 @@ from app.litellm_logic import (
     without_thinking,
 )
 
+SPOKEN = {"role": "assistant", "content": "Let me look."}
 CONTENTS = [None, "", "Hello", "17", "日本\n"]
 # Reasoning whose text the provider hides arrives empty.
 REASONINGS = [None, "", "Let me"]
@@ -181,6 +194,36 @@ def test_a_call_is_run_as_the_model_wrote_it_and_kept_as_a_json_object():
                 assert isinstance(json.loads(kept["function"]["arguments"]), dict), raw
 
 
+def _custom_call_chunk(index: int) -> ModelResponse:
+    call = ChatCompletionDeltaCustomToolCall(
+        id=f"c{index}",
+        custom=ChatCompletionDeltaCustomToolCallPayload(name="note", input="hi"),
+        type="custom",
+        index=index,
+    )
+    return _chunk(Delta(role="assistant", content=None, tool_calls=[call]))
+
+
+def test_the_calls_nothing_can_run_are_set_apart_and_kept_in_the_conversation():
+    for size in range(1, 5):
+        for customs in product([False, True], repeat=size):
+            chunks = [
+                *(
+                    _custom_call_chunk(i) if custom else _call_chunk(i, "tool")
+                    for i, custom in enumerate(customs)
+                ),
+                _chunk(Delta(), "tool_calls"),
+            ]
+            turn = read_turn("", chunks)
+            for parted, wanted in ((turn.tool_calls, False), (turn.skipped, True)):
+                assert [call.id for call in parted] == [
+                    f"c{i}" for i, custom in enumerate(customs) if custom is wanted
+                ]
+            assert [call["id"] for call in turn.message["tool_calls"]] == [
+                f"c{i}" for i in range(size)
+            ]
+
+
 def test_a_turn_that_calls_tools_keeps_its_thinking_and_one_kept_for_later_does_not():
     blocks: list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock] = [
         ChatCompletionThinkingBlock(
@@ -269,6 +312,44 @@ def test_a_reply_with_nothing_in_it_is_noted_unless_it_may_be_meant():
                 assert noted is asked, (turn, end)
 
 
+def test_a_reply_runs_the_tools_called_or_ends_and_says_so_when_empty():
+    for text, calls, custom, finished, reason in product(
+        ["", " \n", "Hello"], range(3), [False, True], [False, True], FINISHES
+    ):
+        chunks = [
+            _chunk(Delta(role="assistant", content=text)),
+            *(_call_chunk(i, f"tool{i}") for i in range(calls)),
+            *([_custom_call_chunk(calls)] if custom else []),
+            _chunk(Delta(), reason),
+        ]
+        turn = read_turn(text, chunks)
+        given = turn.message.copy()
+        for before, sent_file, asked in product(
+            [[], [{"role": "assistant", "content": ""}], [SPOKEN]],
+            [False, True],
+            [False, True],
+        ):
+            earlier = [message.copy() for message in before]
+            step = decide_after_turn(
+                turn,
+                earlier=earlier,
+                finish_reason=reason,
+                finished=finished,
+                sent_file=sent_file,
+                asked=asked,
+            )
+            if calls:
+                assert step == RunTools(turn.tool_calls)
+                assert len(turn.tool_calls) == calls
+            elif not text and not custom and not finished:
+                assert step == NoAnswer()
+            else:
+                shown = bool(text.strip()) or SPOKEN in before or sent_file
+                noted = not shown and (asked or reason != "stop")
+                assert step == EndReply(EMPTY_REPLY_TEXT if noted else None, reason)
+            assert (earlier, turn.message) == (before, given)
+
+
 def test_only_the_model_not_answering_in_time_is_a_model_timeout():
     model = "openai/gpt-x"
     errors: list[tuple[Exception | None, bool]] = [
@@ -284,22 +365,47 @@ def test_only_the_model_not_answering_in_time_is_a_model_timeout():
     for error, expected in errors:
         if error is not None:
             assert is_model_timeout(error) is expected, error
+            # Sending the conversation again helps with anything else.
+            assert is_resendable(error) is not expected, error
         # A stream that fails after it started.
         wrapped = MidStreamFallbackError(
             "failed", model=model, llm_provider="openai", original_exception=error
         )
         assert is_model_timeout(wrapped) is expected, error
+        assert is_resendable(wrapped) is not expected, error
 
 
 def test_the_message_of_a_stream_is_all_its_text_in_order():
     pieces = ["", "a", " b", "日本\n"]
-    for size in range(1, 5):
+    for size, ended in product(range(5), [False, True]):
         for texts in product(pieces, repeat=size):
             chunks = [
                 *(_chunk(Delta(role="assistant", content=text)) for text in texts),
-                _chunk(Delta(), "stop"),
+                *([_chunk(Delta(), "stop")] if ended else []),
             ]
+            if not chunks:
+                # Nothing came, so there is no message to read.
+                with pytest.raises(RuntimeError):
+                    extract_message_from_chunks(chunks)
+                continue
             message = extract_message_from_chunks(chunks)
-            assert message is not None
             assert message.role == "assistant"
             assert (message.content or "") == "".join(texts), texts
+
+
+def test_a_turn_is_finished_when_either_place_holds_the_reason():
+    for received_any, received in product([False, True], [None, *FINISHES]):
+        finished = is_finished(received_any=received_any, received=received)
+        assert finished is (received_any or received is not None)
+
+
+def test_only_a_file_shows_as_one():
+    events = [
+        (FileOutput(name="a.png", data=b"x"), True),
+        (TextDelta("a.png"), False),
+        (ToolUse(tool_use_id="c0", name="draw"), False),
+        (ToolResult(tool_use_id="c0", error=False), False),
+        (Paused(text="asks", blocks=[], metadata={}), False),
+    ]
+    for event, sent in events:
+        assert is_file_sent(event) is sent, event

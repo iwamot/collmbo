@@ -9,7 +9,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     BedrockImageProcessor,
 )
 
-from app.env import DEFAULT_REDACT_PATTERNS
+from app.env_logic import DEFAULT_REDACT_PATTERNS
 from app.message_logic import (
     FILE_BLOCK_OVERHEAD_BYTES,
     FileBlock,

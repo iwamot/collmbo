@@ -1,5 +1,5 @@
 """
-Service functions shared by the MCP clients that collmbo opens.
+Listing and calling the tools of the MCP servers that collmbo is a client of.
 
 Each call opens its own session over streamable HTTP and closes it when done.
 Tool listings outlive the sessions: they are kept in the MCP SDK's response
@@ -8,11 +8,11 @@ fetched them (see `cache_logic`). A tool is listed in the session that calls
 it, so arguments its listing marks with `x-mcp-header` travel in headers too;
 the listing is usually served from the cache.
 
-A server that cannot be reached raises `MCPConnectionError`, and one that
-refuses the credential the session is opened with (an expired OAuth token,
-say) raises its subclass `MCPAuthorizationError`. A tool call that fails once the
-session is open comes back as an error result instead, so the model sees what
-went wrong and the reply goes on.
+A listing of a server that cannot be reached raises `MCPConnectionError`. A
+tool call that fails comes back as an error result instead, so the model sees
+what went wrong and the reply goes on. Either raises `MCPAuthorizationError`
+when the server refuses the credential the session is opened with (an expired
+OAuth token, say).
 
 Collmbo answers a server's elicitations: a tool call can come back as a
 request for the user's input (`InputRequiredResult`), which Collmbo asks in
@@ -21,35 +21,45 @@ Slack and sends back with the call again. A server on a protocol older than
 person, so that is refused.
 """
 
+import asyncio
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
-import anyio
 import httpx2
 from mcp import MCPError
 from mcp.client import (
     CacheConfig,
     Client,
-    ClientRequestContext,
     InMemoryResponseCacheStore,
 )
 from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 from mcp.types import (
-    HEADER_MISMATCH,
-    INVALID_REQUEST,
     CallToolResult,
-    ElicitRequestParams,
-    ElicitResult,
-    ErrorData,
     InputRequiredResult,
     InputResponses,
     Tool,
 )
 
-from app.mcp.cache_logic import UNHINTED_LISTING_SECONDS, listing_lifetime_seconds
-from app.mcp.client_logic import failed_call_result
+from app.attempt import attempt
+from app.mcp.cache_logic import (
+    UNHINTED_LISTING_SECONDS,
+    ToolListing,
+    listing_lifetime_seconds,
+    stated_ttl_ms,
+)
+from app.mcp.client_logic import (
+    MCPConnectionError,
+    answer_after_failure,
+    asks_to_call_again,
+    ends_relisting,
+    refuse_elicitation,
+    refuses_credential,
+    result_of_call,
+    session_error,
+    shows_stale_listing,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -58,43 +68,69 @@ logger = logging.getLogger(__name__)
 STATE_ONLY_ROUNDS = 10
 STATE_ONLY_WAIT_SECONDS = 0.25
 
-# The listings of every server Collmbo talks to, kept between sessions.
-_LISTINGS = InMemoryResponseCacheStore()
-
 # How many pages of a listing are read before giving up on one that never
 # ends.
 LISTING_PAGE_CAP = 100
 
-
-@dataclass(frozen=True)
-class ToolListing:
-    """A server's tools, and how long the listing stays fresh."""
-
-    tools: list[Tool]
-    lifetime_seconds: int
+# The listings of every server Collmbo talks to, kept between sessions.
+_LISTINGS = InMemoryResponseCacheStore()
 
 
-# The statuses with which a server refuses the credential a request carries.
-REFUSED_STATUSES = frozenset({401, 403})
+@dataclass
+class _LatestAnswer:
+    """What a server's answer to the latest request says."""
+
+    # Whether it refused the credential; a request that then fails without an
+    # answer was not refused.
+    refused: bool = False
 
 
-class MCPConnectionError(Exception):
-    """Opening a session with an MCP server failed."""
+@asynccontextmanager
+async def _connect(
+    url: str, headers: dict[str, str] | None, partition: str, latest: _LatestAnswer
+) -> AsyncGenerator[Client]:
+    """
+    Connect to an MCP server.
 
+    Args:
+        url (str): The MCP server URL.
+        headers (Optional[dict[str, str]]): Headers to send, or None.
+        partition (str): The credential the headers carry, which keeps the
+            listings it fetches apart from any other's.
+        latest (_LatestAnswer): Where to note what the server answers.
 
-class MCPAuthorizationError(MCPConnectionError):
-    """The server refused the credential a session was opened with."""
-
-
-async def _refuse_elicitation(
-    context: ClientRequestContext, params: ElicitRequestParams
-) -> ElicitResult | ErrorData:
-    # Declaring an elicitation callback is what tells servers Collmbo takes
-    # elicitations; it is only called by a server that asks mid-call.
-    return ErrorData(
-        code=INVALID_REQUEST,
-        message="Collmbo asks for input only between calls (protocol 2026-07-28)",
+    Yields:
+        Client: The client, connected and ready for requests.
+    """
+    # The client is handed a transport rather than the URL, so the URL is
+    # named as the server's identity in the shared store.
+    cache = CacheConfig(
+        store=_LISTINGS,
+        partition=partition,
+        target_id=url,
+        default_ttl_ms=UNHINTED_LISTING_SECONDS * 1000,
     )
+
+    async def forget_refusal(_: httpx2.Request) -> None:
+        latest.refused = False
+
+    async def note_refusal(response: httpx2.Response) -> None:
+        latest.refused = refuses_credential(response.status_code)
+
+    async with create_mcp_http_client(headers=headers) as http_client:
+        http_client.event_hooks["request"].append(forget_refusal)
+        http_client.event_hooks["response"].append(note_refusal)
+        async with Client(
+            streamable_http_client(url, http_client=http_client),
+            mode="auto",
+            elicitation_callback=refuse_elicitation,
+            cache=cache,
+            # What the server gives is passed on as it is. A result refused
+            # for structured content that does not match the tool's output
+            # schema would be told as a failure of a tool that has run.
+            validate_tool_results=False,
+        ) as client:
+            yield client
 
 
 @asynccontextmanager
@@ -121,49 +157,17 @@ async def _open_session(
             in answer to the last request made opening the session.
         MCPConnectionError: If the session could not be opened otherwise.
     """
-    # The client is handed a transport rather than the URL, so the URL is
-    # named as the server's identity in the shared store.
-    cache = CacheConfig(
-        store=_LISTINGS,
-        partition=partition,
-        target_id=url,
-        default_ttl_ms=UNHINTED_LISTING_SECONDS * 1000,
-    )
+    latest = _LatestAnswer()
     opened = False
-    # Whether the answer to the latest request refused the credential; a
-    # request that then fails without an answer was not refused.
-    refused = False
-
-    async def forget_refusal(_: httpx2.Request) -> None:
-        nonlocal refused
-        refused = False
-
-    async def note_refusal(response: httpx2.Response) -> None:
-        nonlocal refused
-        refused = response.status_code in REFUSED_STATUSES
-
     try:
-        async with create_mcp_http_client(headers=headers) as http_client:
-            http_client.event_hooks["request"].append(forget_refusal)
-            http_client.event_hooks["response"].append(note_refusal)
-            async with Client(
-                streamable_http_client(url, http_client=http_client),
-                mode="auto",
-                elicitation_callback=_refuse_elicitation,
-                cache=cache,
-                # What the server gives is passed on as it is. A result refused
-                # for structured content that does not match the tool's output
-                # schema would be told as a failure of a tool that has run.
-                validate_tool_results=False,
-            ) as client:
-                opened = True
-                yield client
+        async with _connect(url, headers, partition, latest) as client:
+            opened = True
+            yield client
     except Exception as err:
-        if opened:
+        error = session_error(url, opened=opened, refused=latest.refused)
+        if error is None:
             raise
-        if refused:
-            raise MCPAuthorizationError(f"{url} refused the credential") from err
-        raise MCPConnectionError(f"Could not connect to {url}") from err
+        raise error from err
 
 
 async def list_all_tools(
@@ -190,6 +194,7 @@ async def list_all_tools(
     """
     try:
         async with _open_session(url, headers, partition) as client:
+            # The first page is served from the cache while it is fresh.
             first = await client.list_tools()
             tools: list[Tool] = list(first.tools)
             cursor = first.next_cursor
@@ -199,8 +204,7 @@ async def list_all_tools(
                 page = await client.list_tools(cursor=cursor)
                 tools.extend(page.tools)
                 cursor = page.next_cursor
-            ttl_ms = first.ttl_ms if "ttl_ms" in first.model_fields_set else None
-            return ToolListing(tools, listing_lifetime_seconds(ttl_ms))
+            return ToolListing(tools, listing_lifetime_seconds(stated_ttl_ms(first)))
     except MCPConnectionError:
         raise
     except Exception as err:
@@ -212,9 +216,9 @@ async def _relist(client: Client, name: str) -> None:
     cursor: str | None = None
     for _ in range(LISTING_PAGE_CAP):
         page = await client.list_tools(cursor=cursor, cache_mode="refresh")
-        cursor = page.next_cursor
-        if cursor is None or any(tool.name == name for tool in page.tools):
+        if ends_relisting(page, name):
             return
+        cursor = page.next_cursor
 
 
 async def _send_call(
@@ -244,10 +248,30 @@ async def _send_call(
     try:
         return await send()
     except MCPError as err:
-        if err.code != HEADER_MISMATCH:
+        if not shows_stale_listing(err):
             raise
         await _relist(client, name)
         return await send()
+
+
+async def _call_until_answered(
+    client: Client,
+    name: str,
+    arguments: dict,
+    input_responses: InputResponses | None,
+    request_state: str | None,
+) -> CallToolResult | InputRequiredResult:
+    """Call a tool, and again for as long as the server asks for just that."""
+    # Listing the tools in this session is what has the call mirror arguments
+    # into headers; the cache usually serves it.
+    await client.list_tools()
+    result = await _send_call(client, name, arguments, input_responses, request_state)
+    for _ in range(STATE_ONLY_ROUNDS):
+        if not asks_to_call_again(result):
+            break
+        await asyncio.sleep(STATE_ONLY_WAIT_SECONDS)
+        result = await _send_call(client, name, arguments, None, result.request_state)
+    return result
 
 
 async def call_tool(
@@ -276,53 +300,28 @@ async def call_tool(
 
     Returns:
         CallToolResult | InputRequiredResult: The tool's result, an error
-            result when the call failed once the session was open, or the
-            server's request for the user's input.
+            result when the call failed or the server could not be reached,
+            or the server's request for the user's input.
 
     Raises:
         MCPAuthorizationError: If the server refused the credential the
             session was opened with.
-        MCPConnectionError: If the session could not be opened otherwise.
     """
-    result: CallToolResult | InputRequiredResult | None = None
-    opened = False
+    outcome: CallToolResult | InputRequiredResult | Exception | None = None
     try:
         async with _open_session(url, headers, partition) as client:
-            opened = True
-            try:
-                # Listing the tools in this session is what has the call
-                # mirror arguments into headers; the cache usually serves it.
-                await client.list_tools()
-                result = await _send_call(
+            outcome = await attempt(
+                lambda: _call_until_answered(
                     client, name, arguments, input_responses, request_state
-                )
-                for _ in range(STATE_ONLY_ROUNDS):
-                    if (
-                        not isinstance(result, InputRequiredResult)
-                        or result.input_requests
-                    ):
-                        break
-                    await anyio.sleep(STATE_ONLY_WAIT_SECONDS)
-                    # What is in hand is not the answer; a call that fails
-                    # from here on must not be taken to have given it.
-                    state, result = result.request_state, None
-                    result = await _send_call(client, name, arguments, None, state)
-            except Exception as err:
-                logger.warning("MCP tool %s failed", name, exc_info=True)
-                result = failed_call_result(err)
-            return result
+                ),
+                failure=f"MCP tool {name} failed",
+            )
+            return result_of_call(outcome)
     except Exception as err:
-        if not opened:
+        # What is in hand is the answer, unless the session never got that far.
+        result = None if outcome is None else result_of_call(outcome)
+        answer = answer_after_failure(err, name=name, result=result)
+        if answer is None:
             raise
-        if result is None:
-            # A request failing on the open session surfaces here, once the
-            # session is closed, rather than where it was awaited.
-            logger.warning("MCP tool %s failed", name, exc_info=True)
-            return failed_call_result(err)
-        # The result is in hand, so what failed is closing the session, and
-        # the answer stands: told of a failure, the model may call again a
-        # tool that has already run. No request that fails leads here, as
-        # none is sent once the answer has come and the SDK logs a close it
-        # could not make; this is for whatever else closing may raise.
-        logger.debug("Failed to close the MCP session", exc_info=True)
-        return result
+        logger.log(answer.level, answer.reason, exc_info=True)
+        return answer.result

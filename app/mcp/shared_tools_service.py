@@ -1,29 +1,31 @@
 """
-Service functions for shared MCP tools integration.
+The loading and the calls of the tools of the MCP servers everyone shares.
 """
 
 import asyncio
 import logging
 import os
 import time
-from dataclasses import dataclass
 
 from cobito import FileOutput
 from mcp.types import InputRequiredResult, InputResponses
 
-from app.mcp.cache_logic import (
-    SHORTEST_LISTING_SECONDS,
-    UNHINTED_LISTING_SECONDS,
-    cache_partition,
-)
+from app.attempt import attempt
+from app.mcp.cache_logic import SHORTEST_LISTING_SECONDS, cache_partition
+from app.mcp.client_logic import MCPAuthorizationError, failed_call_result
 from app.mcp.client_service import call_tool, list_all_tools
-from app.mcp.config_logic import SharedServer, build_bearer_headers
 from app.mcp.config_service import get_bearer_servers, get_no_auth_servers
-from app.mcp.oauth_tools_service import refresh_oauth_mcp_tools
-from app.mcp.tools_logic import (
-    render_tool_result,
-    transform_mcp_listing_to_classic_tools,
+from app.mcp.oauth_calls_service import refresh_oauth_mcp_tools
+from app.mcp.shared_tools_logic import (
+    LoadedTools,
+    ServerKey,
+    ServerToLoad,
+    ServerWithoutToken,
+    list_loaded_tools,
+    loaded_tools,
+    servers_to_load,
 )
+from app.mcp.tools_logic import render_call_result
 
 logger = logging.getLogger(__name__)
 
@@ -31,78 +33,8 @@ logger = logging.getLogger(__name__)
 # stale one is fetched again, each on its own server's schedule.
 REFRESH_CHECK_SECONDS = SHORTEST_LISTING_SECONDS
 
-
-@dataclass(frozen=True)
-class _Loaded:
-    """A server's tools in classic format, and when to fetch them again."""
-
-    tools: list[dict]
-    due_at: float
-
-
-# By auth type and server index.
-_loaded: dict[tuple[str, int], _Loaded] = {}
-
-
-async def _load_server(
-    *,
-    auth_type: str,
-    server_index: int,
-    server: SharedServer,
-    headers: dict[str, str] | None,
-    now: float,
-) -> _Loaded:
-    """
-    Load the tools of one server Collmbo authenticates itself.
-
-    A server that cannot be listed contributes no tools, and is tried again
-    at the next check.
-    """
-    url = server["url"]
-    partition = cache_partition(auth_type, server["name"], None)
-    try:
-        listing = await list_all_tools(url, headers, partition)
-    except Exception:
-        logger.warning("Failed to load MCP tools from %s", url, exc_info=True)
-        return _Loaded([], now + SHORTEST_LISTING_SECONDS)
-    tools = transform_mcp_listing_to_classic_tools(
-        mcp_specs=listing.tools, auth_type=auth_type, server_index=server_index
-    )
-    return _Loaded(tools, now + listing.lifetime_seconds)
-
-
-async def load_shared_mcp_tools() -> None:
-    """
-    Load the tools of the servers Collmbo authenticates itself (none and
-    bearer) whose listings have gone stale, or were never loaded.
-    """
-    now = time.monotonic()
-    servers: list[tuple[str, int, SharedServer]] = [
-        *(("none", i, s) for i, s in enumerate(get_no_auth_servers())),
-        *(("bearer", i, s) for i, s in enumerate(get_bearer_servers())),
-    ]
-    for auth_type, idx, server in servers:
-        key = (auth_type, idx)
-        loaded = _loaded.get(key)
-        if loaded is not None and loaded.due_at > now:
-            continue
-        headers = None
-        if auth_type == "bearer":
-            headers = build_bearer_headers(get_bearer_servers()[idx], os.environ)
-            if headers is None:
-                logger.warning(
-                    "Skipping bearer MCP server %s: its token env var is not set",
-                    server["name"],
-                )
-                _loaded[key] = _Loaded([], now + UNHINTED_LISTING_SECONDS)
-                continue
-        _loaded[key] = await _load_server(
-            auth_type=auth_type,
-            server_index=idx,
-            server=server,
-            headers=headers,
-            now=now,
-        )
+# What each server gave, by auth type and server index.
+_loaded: dict[ServerKey, LoadedTools] = {}
 
 
 def get_shared_mcp_tools() -> list[dict]:
@@ -113,14 +45,48 @@ def get_shared_mcp_tools() -> list[dict]:
     Returns:
         list[dict]: Shared MCP tools in classic format.
     """
-    order = {"none": 0, "bearer": 1}
-    return [
-        tool
-        for _, loaded in sorted(
-            _loaded.items(), key=lambda i: (order[i[0][0]], i[0][1])
+    return list_loaded_tools(_loaded)
+
+
+async def load_server(due: ServerToLoad | ServerWithoutToken, *, now: float) -> None:
+    """
+    Load the tools of one server Collmbo authenticates itself.
+
+    A server that cannot be listed contributes no tools.
+    """
+    if isinstance(due, ServerWithoutToken):
+        logger.warning(
+            "Skipping bearer MCP server %s: its token env var is not set",
+            due.server["name"],
         )
-        for tool in loaded.tools
-    ]
+        _loaded[due.key] = loaded_tools(due, None, now=now)
+        return
+    url = due.server["url"]
+    headers = due.headers
+    listing = await attempt(
+        lambda: list_all_tools(
+            url, headers, cache_partition(due.key[0], due.server["name"], None)
+        ),
+        failure=f"Failed to load MCP tools from {url}",
+    )
+    given = None if isinstance(listing, Exception) else listing
+    _loaded[due.key] = loaded_tools(due, given, now=now)
+
+
+async def load_shared_mcp_tools() -> None:
+    """
+    Load the tools of the servers Collmbo authenticates itself (none and
+    bearer) whose listings have gone stale, or were never loaded.
+    """
+    now = time.monotonic()
+    for due in servers_to_load(
+        no_auth_servers=get_no_auth_servers(),
+        bearer_servers=get_bearer_servers(),
+        loaded=_loaded,
+        now=now,
+        env=os.environ,
+    ):
+        await load_server(due, now=now)
 
 
 async def start_shared_mcp_tools_refresh_loop() -> asyncio.Task[None]:
@@ -176,15 +142,20 @@ async def process_shared_mcp_tool_call(
             the model and the files for the thread, or the server's request
             for the user's input.
     """
-    result = await call_tool(
-        url=server_url,
-        headers=headers,
-        partition=partition,
-        name=tool_name,
-        arguments=arguments,
-        input_responses=input_responses,
-        request_state=request_state,
-    )
-    if isinstance(result, InputRequiredResult):
-        return result
-    return render_tool_result(result, upload_files=upload_files)
+    try:
+        result = await call_tool(
+            url=server_url,
+            headers=headers,
+            partition=partition,
+            name=tool_name,
+            arguments=arguments,
+            input_responses=input_responses,
+            request_state=request_state,
+        )
+    except MCPAuthorizationError as err:
+        # The credential is Collmbo's own, so nobody in the thread can do
+        # anything about its refusal: the model is told of it as of any other
+        # failure.
+        logger.warning("MCP tool %s failed", tool_name, exc_info=True)
+        result = failed_call_result(err)
+    return render_call_result(result, upload_files=upload_files)

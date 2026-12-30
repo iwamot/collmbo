@@ -1,27 +1,26 @@
-"""I/O for keeping a reply that waits for someone's answer.
+"""
+Where a reply that waits for someone's answer is kept.
 
-The reply is kept in the metadata of the message that asks, and in
-PAUSED_RUN_BUCKET, through cobito's `S3PausedRuns`, when it does not fit.
+It is kept in the metadata of the message that asks, and in PAUSED_RUN_BUCKET
+when it does not fit.
 """
 
-from __future__ import annotations
-
 import logging
-from functools import cache
 from typing import cast
 
-import boto3
-from cobito import METADATA_MAX_BYTES, S3PausedRuns, metadata_bytes
+from cobito import S3PausedRuns
 
-from app.elicitation_logic import paused_metadata
+from app.elicitation_logic import Paused, PausedCall, paused_metadata
 from app.env import PAUSED_RUN_BUCKET
+from app.paused_run_logic import (
+    RunInBucket,
+    build_question,
+    find_run,
+    metadata_holding,
+)
+from app.s3_service import get_s3_client
 
 logger = logging.getLogger(__name__)
-
-
-@cache
-def _paused_runs() -> S3PausedRuns:
-    return S3PausedRuns(boto3.client("s3"), bucket=str(PAUSED_RUN_BUCKET))
 
 
 async def keep_paused_run(run: dict) -> dict | None:
@@ -35,8 +34,8 @@ async def keep_paused_run(run: dict) -> dict | None:
         dict | None: The metadata for the asking message, or None when the
             reply does not fit and there is no bucket to keep it in.
     """
-    metadata = paused_metadata({"run": run})
-    if metadata_bytes(metadata) <= METADATA_MAX_BYTES:
+    metadata = metadata_holding(run)
+    if metadata is not None:
         return metadata
     if PAUSED_RUN_BUCKET is None:
         logger.warning(
@@ -44,8 +43,26 @@ async def keep_paused_run(run: dict) -> dict | None:
             "PAUSED_RUN_BUCKET is not set, so nobody is asked"
         )
         return None
-    key = await _paused_runs().store(run)
+    key = await S3PausedRuns(get_s3_client(), bucket=PAUSED_RUN_BUCKET).store(run)
     return paused_metadata({"run_key": key})
+
+
+async def pause_run(call: PausedCall, run: dict) -> Paused | None:
+    """
+    Keep a reply that stopped for someone's answer, and give what asks for it.
+
+    Args:
+        call (PausedCall): The call the reply stopped at.
+        run (dict): The paused reply, as JSON.
+
+    Returns:
+        Paused | None: The message that asks, or None when the reply could not
+            be kept, so that nobody is to be asked.
+    """
+    metadata = await keep_paused_run(run)
+    if metadata is None:
+        return None
+    return build_question(call, metadata=metadata)
 
 
 async def load_paused_run(payload: dict) -> dict:
@@ -58,6 +75,8 @@ async def load_paused_run(payload: dict) -> dict:
     Returns:
         dict: The paused reply.
     """
-    if "run" in payload:
-        return payload["run"]
-    return cast("dict", await _paused_runs().load(payload["run_key"]))
+    run = find_run(payload)
+    if isinstance(run, RunInBucket):
+        runs = S3PausedRuns(get_s3_client(), bucket=str(PAUSED_RUN_BUCKET))
+        return cast("dict", await runs.load(run.key))
+    return run

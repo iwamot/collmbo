@@ -14,7 +14,7 @@ This app receives OAuth callbacks from AgentCore Identity and verifies user iden
 
 ## Deployment
 
-1. Deploy `lambda_handler.py` as a Lambda function with Function URL enabled
+1. Deploy `lambda_handler.py` and `callback_logic.py` together as a Lambda function with Function URL enabled
 2. Set environment variable `AGENTCORE_REGION` to your AgentCore region
 3. Attach IAM role with `bedrock-agentcore:CompleteResourceTokenAuth` and `secretsmanager:GetSecretValue` permissions
 4. Create a boto3 layer with the latest version if needed

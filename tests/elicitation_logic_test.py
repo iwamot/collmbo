@@ -4,7 +4,7 @@ import html
 import json
 from collections.abc import Iterator
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import permutations, product
 from typing import Literal
 
@@ -13,6 +13,8 @@ import pytest
 from cobito import Form, build_form_blocks, parse_form
 from litellm.types.utils import ChatCompletionMessageToolCall, Function
 from mcp.types import InputRequiredResult
+from slack_sdk.errors import SlackApiError
+from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
 from app.elicitation_logic import (
     BUTTON_ACTIONS,
@@ -43,9 +45,33 @@ from app.elicitation_logic import (
     resumed_tool_calls,
     show_problems,
     unanswerable_text,
+    with_answers,
+    with_calls_left,
 )
 from app.elicitation_logic import _button as build_button
-from tests.reply_failures_test import GATEWAY_PAGE, TEXT_PAGE, slack_error
+
+
+def response(data: dict[str, object], status_code: int = 200) -> AsyncSlackResponse:
+    return AsyncSlackResponse(
+        client=None,
+        http_verb="POST",
+        api_url="https://slack.com/api/",
+        req_args={},
+        data=data,
+        headers={},
+        status_code=status_code,
+    )
+
+
+def slack_error(reason: str) -> SlackApiError:
+    return SlackApiError(reason, response({"ok": False, "error": reason}))
+
+
+# What the SDK raises when a gateway's page comes in place of Slack's answer:
+# it keeps nothing of an HTML one. A plain-text one that comes with status 200
+# it takes for a JSON object.
+GATEWAY_PAGE = SlackApiError("The request to the Slack API failed.", response({}, 504))
+TEXT_PAGE = AttributeError("'str' object has no attribute 'get'")
 
 # --- the questions a server may ask -------------------------------------------------
 
@@ -426,9 +452,10 @@ def test_the_text_says_who_asks_and_everything_asked():
         assert lines == []
 
 
-def test_the_time_zone_is_needed_only_for_a_date_time():
-    for asks in _asks():
-        assert needs_time_zone(_questions(asks)) is (WHEN in asks), asks
+def test_the_time_zone_is_needed_only_to_send_a_date_time():
+    for asks, action in product(_asks(), BUTTON_ACTIONS.values()):
+        needed = action == "accept" and WHEN in asks
+        assert needs_time_zone(_questions(asks), action) is needed, (asks, action)
 
 
 # --- the answer --------------------------------------------------------------------------
@@ -618,6 +645,44 @@ def test_an_answer_is_shown_again_after_longer_pauses_unless_slack_refused_it():
 
 
 # --- the paused reply ---------------------------------------------------------------------
+
+
+def test_a_paused_call_holds_itself_and_the_calls_after_it():
+    call = PausedCall(
+        tool_calls=({"id": "before"},),
+        server_name="Tickets",
+        result={"inputRequests": {}},
+        questions=(),
+        blocks=[{"type": "divider"}],
+    )
+    given = deepcopy(call)
+    calls = [
+        ChatCompletionMessageToolCall(
+            id=f"c{i}", function=Function(name=f"n_{i}_run", arguments='{"a": "日"}')
+        )
+        for i in range(3)
+    ]
+    for start in range(4):
+        held = with_calls_left(call, calls[start:])
+        assert held == replace(given, tool_calls=held.tool_calls)
+        # They come back from JSON as the calls they were.
+        kept = json.loads(json.dumps(held.tool_calls))
+        assert [ChatCompletionMessageToolCall(**left) for left in kept] == calls[start:]
+        assert call == given
+
+
+def test_only_the_call_that_paused_has_the_answer():
+    calls = [
+        ChatCompletionMessageToolCall(
+            id=f"c{i}", function=Function(name=f"n_{i}_run", arguments="{}")
+        )
+        for i in range(3)
+    ]
+    answer = Resumed(tool_calls=(), input_responses={}, request_state=None)
+    for size, resumed in product(range(4), [None, answer]):
+        paired = with_answers(calls[:size], resumed)
+        assert [call for call, _ in paired] == calls[:size]
+        assert [given for _, given in paired] == [resumed, None, None][:size]
 
 
 def test_a_paused_reply_goes_on_with_its_calls_in_order():

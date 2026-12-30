@@ -1,55 +1,47 @@
 """
-This module provides service functions for MCP configuration.
+What the MCP configuration says.
 """
 
+from functools import cache
 from pathlib import Path
 
 import yaml
 
 from app.mcp.config_logic import (
-    DEFAULT_AGENTCORE_REGION,
-    DEFAULT_WORKLOAD_NAME,
     BearerServer,
     SharedServer,
     get_bearer_servers_from_config,
     get_no_auth_servers_from_config,
     get_oauth_server_from_config,
     get_oauth_server_index_from_config,
-    get_oauth_servers_from_config,
     normalize_mcp_config,
 )
 
 CONFIG_FILE_PATH = "config/mcp.yml"
 
-mcp_config: dict | None = None
 
-
-def load_mcp_config() -> dict:
+@cache
+def read_mcp_config() -> dict | None:
     """
-    Load MCP configuration from YAML file.
+    Read the configuration file, once for the whole process.
 
     Returns:
-        dict: Normalized configuration with default values.
+        dict | None: What it says; None when there is none or it is empty.
     """
-    config_data = None
     path = Path(CONFIG_FILE_PATH)
-    if path.exists():
-        with path.open(encoding="utf-8") as f:
-            config_data = yaml.safe_load(f)
-    return normalize_mcp_config(config_data)
+    if not path.exists():
+        return None
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
 def get_mcp_config() -> dict:
     """
-    Get the cached MCP configuration, loading it if necessary.
+    Get the MCP configuration.
 
     Returns:
-        dict: The MCP configuration.
+        dict: The configuration, with default values.
     """
-    global mcp_config
-    if mcp_config is None:
-        mcp_config = load_mcp_config()
-    return mcp_config
+    return normalize_mcp_config(read_mcp_config())
 
 
 def get_no_auth_servers() -> list[SharedServer]:
@@ -72,17 +64,6 @@ def get_bearer_servers() -> list[BearerServer]:
     """
     config = get_mcp_config()
     return get_bearer_servers_from_config(config)
-
-
-def get_oauth_servers() -> list[dict]:
-    """
-    Get OAuth MCP servers from configuration.
-
-    Returns:
-        list[dict]: List of OAuth server configurations.
-    """
-    config = get_mcp_config()
-    return get_oauth_servers_from_config(config)
 
 
 def get_oauth_server(server_index: int) -> dict:
@@ -118,10 +99,10 @@ def get_workload_name() -> str:
     Get workload name from configuration.
 
     Returns:
-        str: Workload name, defaults to DEFAULT_WORKLOAD_NAME if not set.
+        str: Workload name.
     """
     config = get_mcp_config()
-    return config.get("workload_name", DEFAULT_WORKLOAD_NAME)
+    return config["workload_name"]
 
 
 def get_agentcore_region() -> str:
@@ -132,7 +113,7 @@ def get_agentcore_region() -> str:
         str: AgentCore region for OAuth MCP servers.
     """
     config = get_mcp_config()
-    return config.get("agentcore_region", DEFAULT_AGENTCORE_REGION)
+    return config["agentcore_region"]
 
 
 def get_auth_session_duration_minutes() -> int:
@@ -154,4 +135,4 @@ def get_oauth_callback_url() -> str:
         str: OAuth callback URL for AgentCore Identity.
     """
     config = get_mcp_config()
-    return config.get("oauth_callback_url", "")
+    return config["oauth_callback_url"]

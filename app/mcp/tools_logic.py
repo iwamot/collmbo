@@ -20,6 +20,7 @@ from mcp.types import (
     ContentBlock,
     EmbeddedResource,
     ImageContent,
+    InputRequiredResult,
     ResourceLink,
     TextContent,
     TextResourceContents,
@@ -420,3 +421,23 @@ def render_tool_result(
     if not result.is_error:
         return body, kept
     return (f"Tool error: {body}" if body else "Tool error"), kept
+
+
+def render_call_result(
+    result: CallToolResult | InputRequiredResult, *, upload_files: bool
+) -> tuple[str, list[FileOutput]] | InputRequiredResult:
+    """
+    Render what a server gave a call, unless it asks for the user's input.
+
+    Args:
+        result (CallToolResult | InputRequiredResult): What the server gave.
+        upload_files (bool): Whether the server's files go to the thread.
+
+    Returns:
+        tuple[str, list[FileOutput]] | InputRequiredResult: The response for
+            the model and the files for the thread, or the server's request
+            for the user's input as it is.
+    """
+    if isinstance(result, InputRequiredResult):
+        return result
+    return render_tool_result(result, upload_files=upload_files)
