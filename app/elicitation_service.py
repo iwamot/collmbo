@@ -144,9 +144,9 @@ async def time_zone_to_read_with(
     Returns:
         tzinfo: The time zone; UTC when it is not needed or not known.
     """
-    if not needs_time_zone(questions, press.action):
-        return find_time_zone(None)
-    user = (await client.users_info(user=press.user_id)).get("user")
+    user = None
+    if needs_time_zone(questions, press.action):
+        user = (await client.users_info(user=press.user_id)).get("user")
     return find_time_zone(read_time_zone(user))
 
 

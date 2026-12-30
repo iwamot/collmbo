@@ -12,13 +12,14 @@ from cobito import S3PausedRuns
 from app.elicitation_logic import Paused, PausedCall
 from app.env import PAUSED_RUN_BUCKET
 from app.paused_run_logic import (
+    KeepInBucket,
     PausedRun,
     RunInBucket,
     UnreadableRunError,
     build_question,
     find_run,
-    metadata_holding,
     metadata_pointing_to,
+    place_to_keep,
     read_run,
 )
 from app.s3_service import get_s3_client
@@ -37,16 +38,16 @@ async def keep_paused_run(run: dict) -> dict | None:
         dict | None: The metadata for the asking message, or None when the
             reply does not fit and there is no bucket to keep it in.
     """
-    metadata = metadata_holding(run)
-    if metadata is not None:
-        return metadata
-    if PAUSED_RUN_BUCKET is None:
+    place = place_to_keep(run, bucket=PAUSED_RUN_BUCKET)
+    if place is None:
         logger.warning(
             "A paused reply does not fit the message's metadata, and "
             "PAUSED_RUN_BUCKET is not set, so nobody is asked"
         )
         return None
-    key = await S3PausedRuns(get_s3_client(), bucket=PAUSED_RUN_BUCKET).store(run)
+    if not isinstance(place, KeepInBucket):
+        return place
+    key = await S3PausedRuns(get_s3_client(), bucket=place.bucket).store(run)
     return metadata_pointing_to(key)
 
 

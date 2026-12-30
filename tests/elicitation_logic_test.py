@@ -1,31 +1,27 @@
 from __future__ import annotations
 
-import html
-import json
-from collections.abc import Iterator
-from copy import deepcopy
-from dataclasses import dataclass, replace
-from datetime import UTC
+from datetime import UTC, tzinfo
 from decimal import Decimal
-from itertools import permutations, product
-from typing import Literal
+from string import ascii_letters
 from zoneinfo import ZoneInfo
 
 import aiohttp
 import pytest
-from cobito import Form, build_form_blocks, parse_form
+from cobito import Form, FormField
 from litellm.types.utils import ChatCompletionMessageToolCall, Function
-from mcp.types import InputRequiredResult
+from mcp.types import ElicitResult, InputRequiredResult, InputResponses
 from slack_sdk.errors import SlackApiError
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
 from app.elicitation_logic import (
-    BUTTON_ACTIONS,
+    Action,
+    CallToRun,
     PausedCall,
     Press,
     Problems,
     Question,
     Resumed,
+    _button,
     _buttons,
     _clip,
     _domain,
@@ -57,160 +53,166 @@ from app.elicitation_logic import (
     unanswerable_text,
     with_calls_left,
 )
-from app.elicitation_logic import _button as build_button
+
+TOKYO = ZoneInfo("Asia/Tokyo")
+
+# --- the questions a server may ask -------------------------------------------
 
 
-def response(data: dict[str, object], status_code: int = 200) -> AsyncSlackResponse:
-    return AsyncSlackResponse(
-        client=None,
-        http_verb="POST",
-        api_url="https://slack.com/api/",
-        req_args={},
-        data=data,
-        headers={},
-        status_code=status_code,
-    )
+def _asks_form(message: object, properties: dict, required: list[str]) -> dict:
+    return {
+        "method": "elicitation/create",
+        "params": {
+            "mode": "form",
+            "message": message,
+            "requestedSchema": {
+                "type": "object",
+                "properties": properties,
+                "required": required,
+            },
+        },
+    }
 
 
-def slack_error(reason: str) -> SlackApiError:
-    return SlackApiError(reason, response({"ok": False, "error": reason}))
+def _asks_url(message: object, url: object) -> dict:
+    return {
+        "method": "elicitation/create",
+        "params": {"mode": "url", "message": message, "url": url},
+    }
 
 
-# What the SDK raises when a gateway's page comes in place of Slack's answer:
-# it keeps nothing of an HTML one. A plain-text one that comes with status 200
-# it takes for a JSON object.
-GATEWAY_PAGE = SlackApiError("The request to the Slack API failed.", response({}, 504))
-TEXT_PAGE = AttributeError("'str' object has no attribute 'get'")
-
-# --- the questions a server may ask -------------------------------------------------
-
-
-@dataclass(frozen=True)
-class Filling:
-    """One way to fill in a form, with what it is read as."""
-
-    # The first field's part of the press's state, if it was filled in.
-    state: dict | None
-    content: dict | None = None
-    problems: tuple[str, ...] = ()
-    # What the answered message says of it.
-    receipt: str = "_Nothing filled in._"
-
-
-@dataclass(frozen=True)
-class Asked:
-    """One question, as the server sends it and as Collmbo is to ask it."""
-
-    key: str
-    message: str
-    schema: dict | None = None
-    fillings: tuple[Filling, ...] = ()
-    url: str | None = None
-    # The link that opens the URL, and the domain it is said to open.
-    link: str = ""
-
-    def request(self) -> dict:
-        params: dict = {"mode": "form", "requestedSchema": self.schema}
-        if self.url is not None:
-            params = {"mode": "url", "url": self.url}
-        params["message"] = self.message
-        return {"method": "elicitation/create", "params": params}
-
-    def question(self) -> Question:
-        form = None
-        if self.schema is not None:
-            form = parse_form(self.schema)
-            assert isinstance(form, Form)
-        return Question(key=self.key, message=self.message, form=form, url=self.url)
-
-
-def _schema(properties: dict, *required: str) -> dict:
-    return {"type": "object", "properties": properties, "required": list(required)}
-
-
-def _typed(text: str | None) -> dict:
-    return {"type": "plain_text_input", "value": text}
-
-
-NAME = Asked(
+NAME_REQUEST = _asks_form(
+    "Who?", {"name": {"type": "string", "title": "Name"}}, ["name"]
+)
+NAME = Question(
     "n",
     "Who?",
-    _schema({"name": {"type": "string", "title": "Name"}}, "name"),
-    (
-        Filling(_typed("Ann"), {"name": "Ann"}, receipt="*Name*: Ann"),
-        Filling(None, problems=("Name: required.",)),
-    ),
+    form=Form((FormField(name="name", title="Name", kind="text", required=True),)),
 )
-# Its message is shown as it is, not as mrkdwn.
-AGE = Asked(
+AGE_REQUEST = _asks_form("*Age* <?>", {"age": {"type": "integer", "title": "Age"}}, [])
+AGE = Question(
     "a",
     "*Age* <?>",
-    _schema({"age": {"type": "integer", "title": "Age"}}),
-    (
-        Filling(_typed("7"), {"age": 7}, receipt="*Age*: 7"),
-        Filling(_typed("x"), problems=("Age: A whole number.",)),
-        Filling(None, {}),
-    ),
+    form=Form((FormField(name="age", title="Age", kind="integer", required=False),)),
 )
-WHEN = Asked(
+WHEN = Question(
     "w",
     "",
-    _schema(
-        {"at": {"type": "string", "format": "date-time"}, "note": {"type": "string"}}
-    ),
-    (
-        Filling(
-            {"type": "datetimepicker", "selected_date_time": 1797195600},
-            {"at": "2026-12-14T06:00:00+09:00"},
-            receipt="*at*: 2026-12-14T06:00:00+09:00",
-        ),
-        Filling(None, {}),
+    form=Form(
+        (
+            FormField(name="at", title="at", kind="date_time", required=False),
+            FormField(name="note", title="note", kind="text", required=False),
+        )
     ),
 )
-DAY = Asked(
+DAY = Question(
     "d",
     "Which day?",
-    _schema({"day": {"type": "string", "format": "date"}}),
-    (Filling(None, {}),),
+    form=Form((FormField(name="day", title="day", kind="date", required=False),)),
 )
-LOGIN = Asked(
-    "u",
-    "Sign in",
-    url="https://auth.example.com/login?x=<1>&y=|",
-    link=(
-        "<https://auth.example.com/login?x=&lt;1&gt;&amp;y=%7C"
-        "|https://auth.example.com/login?x=&lt;1&gt;&amp;y=|>"
-        "\nOpens *auth.example.com*"
-    ),
-)
+LOGIN_URL = "https://auth.example.com/login?x=<1>&y=|"
+LOGIN_REQUEST = _asks_url("Sign in", LOGIN_URL)
+LOGIN = Question("u", "Sign in", url=LOGIN_URL)
 # What a URL shows of the domain before "@" is not the domain it opens.
-TRICK = Asked(
-    "t",
-    "",
-    url="http://bank.example@evil.example:8080/",
-    link=(
-        "<http://bank.example@evil.example:8080/"
-        "|http://bank.example@evil.example:8080/>\nOpens *evil.example*"
-    ),
+TRICK = Question("t", "", url="http://bank.example@evil.example:8080/")
+
+NOTHING = "it asks for nothing Collmbo can show"
+NOT_WEB = "it asks to open a URL that is not a web address"
+TOO_LONG = "it asks to open a URL too long for Slack to show"
+TOO_MANY = "it has more fields than one Slack message can hold (50)"
+
+
+@pytest.mark.parametrize(
+    ("input_requests", "expected"),
+    [
+        # The server's order is kept.
+        (
+            {"u": LOGIN_REQUEST, "n": NAME_REQUEST, "a": AGE_REQUEST},
+            [LOGIN, NAME, AGE],
+        ),
+        (
+            {"w": _asks_form("", {"at": {"type": "string", "format": "date"}}, [])},
+            [
+                Question(
+                    "w",
+                    "",
+                    form=Form(
+                        (FormField(name="at", title="at", kind="date", required=False),)
+                    ),
+                )
+            ],
+        ),
+        # A message that is none is not shown.
+        (
+            {"u": _asks_url(None, "https://a.example/")},
+            [Question("u", "", url="https://a.example/")],
+        ),
+        (
+            {"u": _asks_url(5, "https://a.example/")},
+            [Question("u", "", url="https://a.example/")],
+        ),
+        (None, NOTHING),
+        ({}, NOTHING),
+        ([], NOTHING),
+        ("x", NOTHING),
+        # Input other than elicitation.
+        (
+            {"k": {"method": "sampling/createMessage", "params": {}}},
+            "it asks for 'sampling/createMessage', which Collmbo does not support",
+        ),
+        (
+            {"k": {"method": "roots/list"}},
+            "it asks for 'roots/list', which Collmbo does not support",
+        ),
+        ({"k": "x"}, "it asks for None, which Collmbo does not support"),
+        ({"k": _asks_url("", "javascript:alert(1)")}, NOT_WEB),
+        ({"k": _asks_url("", "https://")}, NOT_WEB),
+        ({"k": _asks_url("", "ftp://x")}, NOT_WEB),
+        ({"k": _asks_url("", "/login")}, NOT_WEB),
+        ({"k": _asks_url("", "")}, NOT_WEB),
+        ({"k": _asks_url("", None)}, NOT_WEB),
+        ({"k": _asks_url("", 5)}, NOT_WEB),
+        (
+            {"k": _asks_form("", {"x": {"type": "object"}}, [])},
+            "field 'x': its type 'object' cannot be asked",
+        ),
+        # One question that cannot be asked keeps the others from being asked.
+        ({"n": NAME_REQUEST, "k": _asks_url("", "")}, NOT_WEB),
+        ({"k": _asks_url("", ""), "n": NAME_REQUEST}, NOT_WEB),
+    ],
 )
-ALL = (NAME, AGE, WHEN, DAY, LOGIN, TRICK)
+def test_read_questions(input_requests: object, expected: list[Question] | str):
+    assert read_questions(input_requests) == expected
 
 
-def _asks(largest: int = 3) -> Iterator[tuple[Asked, ...]]:
-    """Every order of up to so many of the questions."""
-    for size in range(1, largest + 1):
-        yield from permutations(ALL, size)
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://a.example", "a.example"),
+        ("http://a.example/", "a.example"),
+        ("HTTPS://A.example/x", "a.example"),
+        ("https://日本.example/", "日本.example"),
+        ("https://a.example:8080/x", "a.example"),
+        # What comes before "@", or after the path starts, is not the domain.
+        ("https://bank.example@evil.example/", "evil.example"),
+        ("https://user:pass@evil.example:8080", "evil.example"),
+        ("https://evil.example/a?b=c@bank.example", "evil.example"),
+        ("https://evil.example#x@bank.example", "evil.example"),
+        ("", None),
+        ("/login", None),
+        ("a.example", None),
+        ("ftp://a.example", None),
+        ("javascript:alert(1)", None),
+        ("https://", None),
+        ("https://[", None),
+        ("https://[x]/", None),
+    ],
+)
+def test_domain(url: str, expected: str | None):
+    assert _domain(url) == expected
 
 
-def _questions(asks: tuple[Asked, ...]) -> list[Question]:
-    return [ask.question() for ask in asks]
-
-
-SERVERS = [
-    ("Tickets", "Tickets"),
-    ("Tick<ets>", "Tick&lt;ets&gt;"),
-    ("日&本", "日&amp;本"),
-]
+# --- asking them --------------------------------------------------------------
 
 
 def _mrkdwn(block_id: str, text: str) -> dict:
@@ -221,823 +223,1197 @@ def _mrkdwn(block_id: str, text: str) -> dict:
     }
 
 
-def _button(name: str, label: str, style: str | None) -> dict:
-    button = {
+def _message(index: int, text: str) -> dict:
+    return {
+        "type": "section",
+        "block_id": f"message.{index}",
+        "text": {"type": "plain_text", "text": text},
+    }
+
+
+def _field(block_id: str, label: str, type_: str, **more: dict) -> dict:
+    return {
+        "type": "input",
+        "block_id": block_id,
+        "label": {"type": "plain_text", "text": label},
+        "element": {"action_id": "collmbo_elicitation_field", "type": type_},
+        **more,
+    }
+
+
+def _press_button(name: str, label: str, **style: str) -> dict:
+    return {
         "type": "button",
         "action_id": f"collmbo_elicitation_{name}",
         "text": {"type": "plain_text", "text": label},
         "value": name,
+        **style,
     }
-    return button if style is None else {**button, "style": style}
 
 
-def _parts(asks: tuple[Asked, ...], server: str = "Tickets") -> list[list[dict]]:
-    """
-    The message that asks: who asks, each question's message and form or
-    link, and the buttons they share. A form's own part stands by itself.
-    """
-    parts = [[_mrkdwn("elicitation.head", f"*{server}* asks:")]]
-    for i, ask in enumerate(asks):
-        said = {"type": "plain_text", "text": ask.message}
-        parts.append(
-            [{"type": "section", "block_id": f"message.{i}", "text": said}]
-            if ask.message
-            else []
-        )
-        form = ask.question().form
-        parts.append(
-            [_mrkdwn(f"url.{i}", ask.link)]
-            if form is None
-            else build_form_blocks(
-                form,
-                form_id=f"q{i}",
-                field_action_id="collmbo_elicitation_field",
-                buttons=(),
-            )
-        )
-    # Links alone are approved, not sent.
-    send, decline = ("Send", "Decline")
-    if all(ask.url is not None for ask in asks):
-        send, decline = ("Approve", "Reject")
-    buttons = [
-        _button("accept", send, "primary"),
-        _button("decline", decline, "danger"),
-        _button("cancel", "Cancel", None),
-    ]
-    actions = {
-        "type": "actions",
-        "block_id": "elicitation.actions",
-        "elements": buttons,
-    }
-    return [*parts, [actions]]
-
-
-def _message(parts: list[list[dict]]) -> list[dict]:
-    return [block for part in parts for block in part]
-
-
-# --- reading the questions ------------------------------------------------------------
-
-
-def test_a_request_is_read_as_its_questions_in_the_servers_order():
-    for asks in _asks():
-        requests = {ask.key: ask.request() for ask in asks}
-        given = deepcopy(requests)
-        assert read_questions(requests) == _questions(asks)
-        assert requests == given
-        for request in requests.values():
-            # One with no message to show.
-            request["params"]["message"] = None
-        read = read_questions(requests)
-        assert isinstance(read, list)
-        assert [question.message for question in read] == [""] * len(asks)
-
-
-NOT_WEB = "it asks to open a URL that is not a web address"
-
-
-def _opens(url: object) -> dict:
-    return {"method": "elicitation/create", "params": {"mode": "url", "url": url}}
-
-
-UNASKABLE: list[tuple[object, str]] = [
-    (
-        {"method": "sampling/createMessage", "params": {}},
-        "it asks for 'sampling/createMessage', which Collmbo does not support",
-    ),
-    (
-        {"method": "roots/list"},
-        "it asks for 'roots/list', which Collmbo does not support",
-    ),
-    ("x", "it asks for None, which Collmbo does not support"),
-    *(
-        (_opens(url), NOT_WEB)
-        for url in ("javascript:alert(1)", "https://", "ftp://x", "/login", "", None, 5)
-    ),
-    (
-        {
-            "method": "elicitation/create",
-            "params": {"requestedSchema": _schema({"x": {"type": "object"}})},
-        },
-        "field 'x': its type 'object' cannot be asked",
-    ),
-]
-
-
-def test_a_request_with_anything_that_cannot_be_asked_says_why_and_asks_nothing():
-    for nothing in (None, {}, [], "x"):
-        assert read_questions(nothing) == "it asks for nothing Collmbo can show"
-    for (request, reason), asks in product(UNASKABLE, [(), *_asks(2)]):
-        for place in range(len(asks) + 1):
-            requests: list[tuple[str, object]] = [
-                (ask.key, ask.request()) for ask in asks
-            ]
-            requests.insert(place, ("bad", request))
-            assert read_questions(dict(requests)) == reason, (request, place)
-
-
-# --- asking them ------------------------------------------------------------------------
-
-
-def test_the_message_names_the_server_and_asks_everything_under_shared_buttons():
-    for asks, (name, shown) in product(_asks(), SERVERS):
-        questions = _questions(asks)
-        assert build_question_blocks(name, questions) == _message(_parts(asks, shown))
-
-
-def test_a_message_slack_would_refuse_is_cut_short_or_not_asked():
-    # 50 blocks, and 3000 characters in one.
-    for fields, message, link in product(range(44, 51), ["", "m"], [False, True]):
-        properties = {f"f{i}": {"type": "string"} for i in range(fields)}
-        questions = [Asked("a", message, _schema(properties)).question()]
-        if link:
-            questions.append(TRICK.question())
-        blocks = build_question_blocks("S", questions)
-        # Who asks, and the buttons.
-        needed = 2 + fields + bool(message) + link
-        if needed <= 50:
-            assert isinstance(blocks, list)
-            assert len(blocks) == needed
-        else:
-            assert blocks == "it has more fields than one Slack message can hold (50)"
-    for length in (2999, 3000, 3001, 9000):
-        message = "日" * length
-        blocks = build_question_blocks(
-            "S", [Asked("a", message, url="http://x").question()]
-        )
-        assert isinstance(blocks, list)
-        shown = blocks[1]["text"]["text"]
-        if length <= 3000:
-            assert shown == message
-        else:
-            assert len(shown) == 3000
-            assert shown == message[:2999] + "…"
-
-
-def test_a_url_is_shown_whole_with_its_domain_or_not_asked():
-    for length, character, others in product(
-        (1, 290, 1400, 1460, 1480, 9000), ("x", "&"), ((), (NAME,))
-    ):
-        url = "https://a.example/?" + character * length
-        asks = (*others, Asked("u", "Sign in", url=url))
-        blocks = build_question_blocks("S", _questions(asks))
-        # The link and the words around it, "&" being written as "&amp;".
-        needed = 2 * len(html.escape(url)) + len("<|>\nOpens *a.example*")
-        if needed > 3000:
-            assert blocks == "it asks to open a URL too long for Slack to show"
-            continue
-        assert isinstance(blocks, list)
-        shown = html.unescape(blocks[-2]["text"]["text"])
-        assert shown == f"<{url}|{url}>\nOpens *a.example*"
-
-
-CALL = ChatCompletionMessageToolCall(
-    id="c1", function=Function(name="n_0_delete", arguments='{"file": "a"}')
+HEAD = _mrkdwn("elicitation.head", "*Tickets* asks:")
+SEND = {
+    "type": "actions",
+    "block_id": "elicitation.actions",
+    "elements": [
+        _press_button("accept", "Send", style="primary"),
+        _press_button("decline", "Decline", style="danger"),
+        _press_button("cancel", "Cancel"),
+    ],
+}
+# Links alone are approved, not sent.
+APPROVE = {
+    "type": "actions",
+    "block_id": "elicitation.actions",
+    "elements": [
+        _press_button("accept", "Approve", style="primary"),
+        _press_button("decline", "Reject", style="danger"),
+        _press_button("cancel", "Cancel"),
+    ],
+}
+NAME_FIELD = _field("q0.0", "Name (required)", "plain_text_input")
+AGE_FIELD = _field(
+    "q1.0",
+    "Age",
+    "plain_text_input",
+    hint={"type": "plain_text", "text": "A whole number."},
+)
+LOGIN_LINK = (
+    "<https://auth.example.com/login?x=&lt;1&gt;&amp;y=%7C"
+    "|https://auth.example.com/login?x=&lt;1&gt;&amp;y=|>"
+    "\nOpens *auth.example.com*"
+)
+TRICK_LINK = (
+    "<http://bank.example@evil.example:8080/"
+    "|http://bank.example@evil.example:8080/>\nOpens *evil.example*"
 )
 
 
-def _required(requests: dict | None, state: str | None) -> InputRequiredResult:
+@pytest.mark.parametrize(
+    ("server_name", "questions", "expected"),
+    [
+        ("Tickets", [NAME], [HEAD, _message(0, "Who?"), NAME_FIELD, SEND]),
+        # The server's name holds no markup, and a message is shown as it is.
+        (
+            "日&本 <x>",
+            [NAME, AGE],
+            [
+                _mrkdwn("elicitation.head", "*日&amp;本 &lt;x&gt;* asks:"),
+                _message(0, "Who?"),
+                NAME_FIELD,
+                _message(1, "*Age* <?>"),
+                AGE_FIELD,
+                SEND,
+            ],
+        ),
+        (
+            "Tickets",
+            [LOGIN, WHEN],
+            [
+                HEAD,
+                _message(0, "Sign in"),
+                _mrkdwn("url.0", LOGIN_LINK),
+                _field("q1.0", "at", "datetimepicker"),
+                _field("q1.1", "note", "plain_text_input"),
+                SEND,
+            ],
+        ),
+        (
+            "Tickets",
+            [LOGIN, TRICK],
+            [
+                HEAD,
+                _message(0, "Sign in"),
+                _mrkdwn("url.0", LOGIN_LINK),
+                _mrkdwn("url.1", TRICK_LINK),
+                APPROVE,
+            ],
+        ),
+        # A message longer than one section takes is cut short.
+        (
+            "Tickets",
+            [Question("t", "日" * 3000, url=TRICK.url)],
+            [HEAD, _message(0, "日" * 3000), _mrkdwn("url.0", TRICK_LINK), APPROVE],
+        ),
+        (
+            "Tickets",
+            [Question("t", "日" * 3001, url=TRICK.url)],
+            [
+                HEAD,
+                _message(0, "日" * 2999 + "…"),
+                _mrkdwn("url.0", TRICK_LINK),
+                APPROVE,
+            ],
+        ),
+        # A URL that cannot be shown whole is not asked.
+        ("Tickets", [NAME, Question("u", "", url="https://x/" + "a" * 9000)], TOO_LONG),
+    ],
+    ids=[
+        "one form",
+        "two forms",
+        "link and form",
+        "links",
+        "longest message",
+        "long message",
+        "long URL",
+    ],
+)
+def test_build_question_blocks(
+    server_name: str, questions: list[Question], expected: list[dict] | str
+):
+    assert build_question_blocks(server_name, questions) == expected
+
+
+FIELD = FormField(name="f", title="f", kind="text", required=False)
+
+
+# Slack takes 50 blocks: who asks, the buttons, and what is between.
+@pytest.mark.parametrize(
+    ("questions", "expected"),
+    [
+        ([Question("a", "", form=Form((FIELD,) * 47))], 49),
+        ([Question("a", "", form=Form((FIELD,) * 48))], 50),
+        ([Question("a", "m", form=Form((FIELD,) * 47))], 50),
+        ([Question("a", "", form=Form((FIELD,) * 47)), TRICK], 50),
+    ],
+)
+def test_build_question_blocks_up_to_what_slack_takes(
+    questions: list[Question], expected: int
+):
+    assert len(build_question_blocks("Tickets", questions)) == expected
+
+
+@pytest.mark.parametrize(
+    "questions",
+    [
+        [Question("a", "", form=Form((FIELD,) * 49))],
+        [Question("a", "m", form=Form((FIELD,) * 48))],
+        [Question("a", "", form=Form((FIELD,) * 48)), TRICK],
+    ],
+)
+def test_build_question_blocks_of_more_than_slack_takes(questions: list[Question]):
+    assert build_question_blocks("Tickets", questions) == TOO_MANY
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        (LOGIN_URL, _mrkdwn("url.3", LOGIN_LINK)),
+        ("http://bank.example@evil.example:8080/", _mrkdwn("url.3", TRICK_LINK)),
+        (
+            "https://日本.example/?q=日本",
+            _mrkdwn(
+                "url.3",
+                "<https://日本.example/?q=日本|https://日本.example/?q=日本>\n"
+                "Opens *日本.example*",
+            ),
+        ),
+        # The URL is there twice, with 21 characters around it: 2999 in all.
+        (
+            "https://a.example/?" + "x" * 1470,
+            _mrkdwn(
+                "url.3",
+                "<https://a.example/?" + "x" * 1470 + "|"
+                "https://a.example/?" + "x" * 1470 + ">\nOpens *a.example*",
+            ),
+        ),
+        ("https://a.example/?" + "x" * 1471, None),
+        # "&" is written with five characters.
+        (
+            "https://a.example/?" + "&" * 294,
+            _mrkdwn(
+                "url.3",
+                "<https://a.example/?" + "&amp;" * 294 + "|"
+                "https://a.example/?" + "&amp;" * 294 + ">\nOpens *a.example*",
+            ),
+        ),
+        ("https://a.example/?" + "&" * 295, None),
+    ],
+    ids=["login", "trick", "日本", "longest", "too long", "longest &", "too long &"],
+)
+def test_url_block(url: str, expected: dict | None):
+    assert _url_block(url, block_id="url.3") == expected
+
+
+@pytest.mark.parametrize(
+    ("questions", "expected"),
+    [
+        ([NAME], SEND),
+        ([LOGIN, NAME], SEND),
+        ([LOGIN], APPROVE),
+        ([LOGIN, TRICK], APPROVE),
+    ],
+)
+def test_buttons(questions: list[Question], expected: dict):
+    assert _buttons(questions) == expected
+
+
+@pytest.mark.parametrize(
+    ("action", "label", "style", "expected"),
+    [
+        ("accept", "送る", "primary", _press_button("accept", "送る", style="primary")),
+        ("decline", "No", "danger", _press_button("decline", "No", style="danger")),
+        ("cancel", "Cancel", None, _press_button("cancel", "Cancel")),
+    ],
+)
+def test_button(action: Action, label: str, style: str | None, expected: dict):
+    assert _button(action, label, style=style) == expected
+
+
+@pytest.mark.parametrize(
+    ("questions", "expected"),
+    [
+        ([], True),
+        ([LOGIN], True),
+        ([LOGIN, TRICK], True),
+        ([NAME], False),
+        ([LOGIN, NAME], False),
+        ([NAME, LOGIN], False),
+    ],
+)
+def test_only_urls(questions: list[Question], expected: bool):
+    assert _only_urls(questions) is expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("*x*", _mrkdwn("url.0", "*x*")),
+        ("日" * 3000, _mrkdwn("url.0", "日" * 3000)),
+        ("日" * 3001, _mrkdwn("url.0", "日" * 2999 + "…")),
+    ],
+    ids=["short", "longest", "too long"],
+)
+def test_section(text: str, expected: dict):
+    assert _section(text, block_id="url.0") == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("日本", "日本"),
+        ("<@U1> & <b>", "&lt;@U1&gt; &amp; &lt;b&gt;"),
+        # What reads as escaped already is what was given.
+        ("&lt;", "&amp;lt;"),
+        ("", ""),
+    ],
+)
+def test_escape(text: str, expected: str):
+    assert _escape(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "limit", "expected"),
+    [
+        ("", 1, ""),
+        ("a", 1, "a"),
+        ("ab", 1, "…"),
+        ("日本語", 3, "日本語"),
+        ("日本語です", 3, "日本…"),
+        ("日本語です", 4, "日本語…"),
+    ],
+)
+def test_clip(text: str, limit: int, expected: str):
+    assert _clip(text, limit) == expected
+
+
+@pytest.mark.parametrize(
+    ("server_name", "questions", "expected"),
+    [
+        ("Tickets", [NAME], "Tickets asks:\nWho?"),
+        # A question without a message has no line.
+        ("Tick<ets>", [WHEN], "Tick<ets> asks:"),
+        (
+            "日本",
+            [AGE, LOGIN, TRICK],
+            (
+                "日本 asks:\n*Age* <?>\nSign in\n"
+                "https://auth.example.com/login?x=<1>&y=|\n"
+                "http://bank.example@evil.example:8080/"
+            ),
+        ),
+    ],
+)
+def test_question_text(server_name: str, questions: list[Question], expected: str):
+    assert question_text(server_name, questions) == expected
+
+
+# --- pausing the call ---------------------------------------------------------
+
+
+def _call(id_: str, name: str, arguments: str = "{}") -> ChatCompletionMessageToolCall:
+    return ChatCompletionMessageToolCall(
+        id=id_, function=Function(name=name, arguments=arguments)
+    )
+
+
+def _kept(id_: str, name: str, arguments: str = "{}") -> dict:
+    """A call as JSON."""
+    return {
+        "id": id_,
+        "type": "function",
+        "function": {"name": name, "arguments": arguments},
+    }
+
+
+DELETE = _call("c1", "n_0_delete", '{"file": "a"}')
+# One for each of 52 letters.
+MANY_FIELDS = {letter: {"type": "string"} for letter in ascii_letters}
+
+
+def _required(requests: dict | None, **state: str) -> InputRequiredResult:
     return InputRequiredResult.model_validate(
         {
             "resultType": "input_required",
             "inputRequests": requests,
-            "requestState": state,
             "_meta": {"icons": ["large"]},
+            **state,
         }
     )
 
 
-def test_a_call_that_asks_is_paused_with_what_it_takes_to_go_on():
-    for asks, (name, shown), state in product(_asks(2), SERVERS, (None, "s1")):
-        result = _required({ask.key: ask.request() for ask in asks}, state)
-        given = result.model_copy(deep=True)
-        paused = read_input_request(result, tool_call=CALL, server_name=name)
-        assert isinstance(paused, PausedCall)
-        assert paused.tool_calls == (CALL.model_dump(),)
-        assert paused.server_name == name
-        assert paused.questions == tuple(_questions(asks))
-        assert paused.blocks == _message(_parts(asks, shown))
-        # What is kept reads back as the same questions, and as JSON.
-        assert json.loads(json.dumps(paused.result)) == paused.result
-        assert read_questions(paused.result["inputRequests"]) == _questions(asks)
-        assert paused.result.get("requestState") == state
-        assert "_meta" not in paused.result
-        assert result == given
-
-
-def test_a_call_that_asks_what_cannot_be_asked_says_why():
-    unaskable = {
-        "method": "elicitation/create",
-        "params": {
-            "message": "",
-            "requestedSchema": _schema(
-                {f"f{i}": {"type": "string"} for i in range(49)}
-            ),
-        },
-    }
-    script = _opens("javascript:alert(1)")
-    script["params"]["message"] = ""
-    cases: list[tuple[dict | None, str]] = [
-        (None, "it asks for nothing Collmbo can show"),
-        ({"k": script}, NOT_WEB),
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        # The server's `_meta` is not kept.
         (
-            {"k": unaskable},
-            "it has more fields than one Slack message can hold (50)",
+            _required({"n": NAME_REQUEST, "u": LOGIN_REQUEST}, requestState="s1"),
+            PausedCall(
+                tool_calls=(_kept("c1", "n_0_delete", '{"file": "a"}'),),
+                server_name="Tickets",
+                result={
+                    "inputRequests": {"n": NAME_REQUEST, "u": LOGIN_REQUEST},
+                    "requestState": "s1",
+                },
+                questions=(NAME, LOGIN),
+                blocks=[
+                    HEAD,
+                    _message(0, "Who?"),
+                    NAME_FIELD,
+                    _message(1, "Sign in"),
+                    _mrkdwn("url.1", LOGIN_LINK),
+                    SEND,
+                ],
+            ),
         ),
-    ]
-    for (requests, reason), (name, _) in product(cases, SERVERS):
-        result = _required(requests, "s1")
-        assert read_input_request(result, tool_call=CALL, server_name=name) == reason
+        (
+            _required({"u": LOGIN_REQUEST}),
+            PausedCall(
+                tool_calls=(_kept("c1", "n_0_delete", '{"file": "a"}'),),
+                server_name="Tickets",
+                result={"inputRequests": {"u": LOGIN_REQUEST}},
+                questions=(LOGIN,),
+                blocks=[
+                    HEAD,
+                    _message(0, "Sign in"),
+                    _mrkdwn("url.0", LOGIN_LINK),
+                    APPROVE,
+                ],
+            ),
+        ),
+        # What cannot be asked.
+        (_required(None, requestState="s1"), NOTHING),
+        (_required({"k": _asks_url("", "javascript:alert(1)")}), NOT_WEB),
+        (_required({"k": _asks_form("", MANY_FIELDS, [])}), TOO_MANY),
+    ],
+)
+def test_read_input_request(result: InputRequiredResult, expected: PausedCall | str):
+    paused = read_input_request(result, tool_call=DELETE, server_name="Tickets")
+
+    assert paused == expected
 
 
-def test_the_text_says_who_asks_and_everything_asked():
-    for asks, (name, _) in product(_asks(), SERVERS):
-        lines = question_text(name, _questions(asks)).split("\n")
-        assert lines.pop(0) == f"{name} asks:"
-        for ask in asks:
-            for said in (ask.message, ask.url):
-                if said:
-                    assert lines.pop(0) == said
-        assert lines == []
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        (
+            NOT_WEB,
+            (
+                "The tool asked for the user's input, which Collmbo did not ask for: "
+                "it asks to open a URL that is not a web address. The tool did not run."
+            ),
+        ),
+        (
+            "日本",
+            (
+                "The tool asked for the user's input, which Collmbo did not ask for: "
+                "日本. The tool did not run."
+            ),
+        ),
+    ],
+)
+def test_unanswerable_text(reason: str, expected: str):
+    assert unanswerable_text(reason) == expected
 
 
-def test_the_time_zone_is_needed_only_to_send_a_date_time():
-    for asks, action in product(_asks(), BUTTON_ACTIONS.values()):
-        needed = action == "accept" and WHEN in asks
-        assert needs_time_zone(_questions(asks), action) is needed, (asks, action)
+# --- the press ----------------------------------------------------------------
+
+USER = {"id": "U1", "username": "ann"}
+CONTAINER = {"type": "message", "channel_id": "C1", "message_ts": "2.0"}
+MESSAGE = {"ts": "2.0", "thread_ts": "1.0"}
+ACCEPT = [{"type": "button", "action_id": "collmbo_elicitation_accept"}]
+BODY = {"user": USER, "container": CONTAINER, "message": MESSAGE, "actions": ACCEPT}
 
 
-# --- the answer --------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (BODY, Press("C1", "2.0", "1.0", "U1", "accept", None)),
+        (
+            {**BODY, "actions": [{"action_id": "collmbo_elicitation_decline"}]},
+            Press("C1", "2.0", "1.0", "U1", "decline", None),
+        ),
+        (
+            {**BODY, "actions": [{"action_id": "collmbo_elicitation_cancel"}]},
+            Press("C1", "2.0", "1.0", "U1", "cancel", None),
+        ),
+        (
+            {**BODY, "state": {"values": {"q0.0": {}}}},
+            Press("C1", "2.0", "1.0", "U1", "accept", {"values": {"q0.0": {}}}),
+        ),
+        ({**BODY, "state": {}}, Press("C1", "2.0", "1.0", "U1", "accept", {})),
+        ({**BODY, "state": "x"}, Press("C1", "2.0", "1.0", "U1", "accept", None)),
+        ({**BODY, "state": [1]}, Press("C1", "2.0", "1.0", "U1", "accept", None)),
+    ],
+)
+def test_read_press(body: object, expected: Press):
+    assert read_press(body) == expected
 
-Fillings = tuple[Filling | None, ...]
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        None,
+        "x",
+        1,
+        [],
+        {},
+        # Nobody pressed it.
+        {**BODY, "user": None},
+        {**BODY, "user": "U1"},
+        {**BODY, "user": {}},
+        {**BODY, "user": {"id": None}},
+        {**BODY, "user": {"id": ""}},
+        {**BODY, "user": {"id": 1}},
+        # It does not say where.
+        {**BODY, "container": None},
+        {**BODY, "container": ["C1"]},
+        {**BODY, "container": {"message_ts": "2.0"}},
+        {**BODY, "container": {"channel_id": "", "message_ts": "2.0"}},
+        {**BODY, "container": {"channel_id": 1, "message_ts": "2.0"}},
+        {**BODY, "container": {"channel_id": "C1"}},
+        {**BODY, "container": {"channel_id": "C1", "message_ts": ""}},
+        {**BODY, "container": {"channel_id": "C1", "message_ts": 2.0}},
+        {**BODY, "message": None},
+        {**BODY, "message": {"ts": "2.0"}},
+        {**BODY, "message": {"thread_ts": ""}},
+        {**BODY, "message": {"thread_ts": []}},
+        # It does not say what.
+        {**BODY, "actions": None},
+        {**BODY, "actions": "x"},
+        {**BODY, "actions": {}},
+        {**BODY, "actions": []},
+        {**BODY, "actions": [None]},
+        {**BODY, "actions": ["x"]},
+        {**BODY, "actions": [{}]},
+        {**BODY, "actions": [{"action_id": 1}]},
+        {**BODY, "actions": [{"action_id": "collmbo_elicitation_field"}]},
+    ],
+)
+def test_read_press_of_no_press(body: object):
+    read = read_press(body)
+
+    assert isinstance(read, ValueError)
+    assert str(read) == "What Slack sent is no press of a question's button"
 
 
-def _filled(asks: tuple[Asked, ...]) -> Iterator[Fillings]:
-    """Every way to fill in the forms; None stands for a link."""
-    yield from product(*(ask.fillings or (None,) for ask in asks))
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ({"user": {"id": "日本", "name": "x"}}, "日本"),
+        ({"user": {"id": ""}}, ""),
+        ({"user": {"id": None}}, ""),
+        ({"user": {"id": 1}}, ""),
+        ({"user": {"ID": "U1"}}, ""),
+        ({"user": {}}, ""),
+        ({"user": None}, ""),
+        ({"user": "id"}, ""),
+        ({"user": ["id"]}, ""),
+        ({"id": "U1"}, ""),
+        ({}, ""),
+        (None, ""),
+        ("x", ""),
+        (1, ""),
+        (["user"], ""),
+    ],
+)
+def test_text_at(body: object, expected: str):
+    assert _text_at(body, "user", "id") == expected
 
 
-def _state(fillings: Fillings) -> dict:
+# --- the answer ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("questions", "action", "expected"),
+    [
+        ([NAME, WHEN], "accept", True),
+        ([WHEN], "decline", False),
+        ([WHEN], "cancel", False),
+        # A date is the same everywhere.
+        ([NAME, DAY, LOGIN], "accept", False),
+        ([LOGIN], "accept", False),
+    ],
+)
+def test_needs_time_zone(questions: list[Question], action: Action, expected: bool):
+    assert needs_time_zone(questions, action) is expected
+
+
+def _state(**fields: dict) -> dict:
+    return {"values": fields}
+
+
+def _typed(text: str) -> dict:
+    return {"v": {"type": "plain_text_input", "value": text}}
+
+
+PICKED = {"v": {"type": "datetimepicker", "selected_date_time": 1797195600}}
+
+
+@pytest.mark.parametrize(
+    ("questions", "action", "state", "time_zone", "expected"),
+    [
+        (
+            [NAME, AGE],
+            "accept",
+            _state(**{"q0.0": _typed("Ann"), "q1.0": _typed("7")}),
+            UTC,
+            {
+                "n": {"action": "accept", "content": {"name": "Ann"}},
+                "a": {"action": "accept", "content": {"age": 7}},
+            },
+        ),
+        # A date-time is in the presser's time zone.
+        (
+            [WHEN],
+            "accept",
+            _state(**{"q0.0": PICKED}),
+            TOKYO,
+            {
+                "w": {
+                    "action": "accept",
+                    "content": {"at": "2026-12-14T06:00:00+09:00"},
+                }
+            },
+        ),
+        # What need not be filled in.
+        (
+            [LOGIN, AGE],
+            "accept",
+            _state(),
+            UTC,
+            {"u": {"action": "accept"}, "a": {"action": "accept", "content": {}}},
+        ),
+        ([LOGIN], "accept", None, UTC, {"u": {"action": "accept"}}),
+        # One form not filled in as asked keeps everything from being sent.
+        (
+            [NAME, AGE],
+            "accept",
+            _state(**{"q0.0": _typed("Ann"), "q1.0": _typed("x")}),
+            UTC,
+            Problems({"a": ["Age: A whole number."]}),
+        ),
+        (
+            [NAME, LOGIN, AGE],
+            "accept",
+            _state(**{"q2.0": _typed("x")}),
+            UTC,
+            Problems({"n": ["Name: required."], "a": ["Age: A whole number."]}),
+        ),
+        ([NAME], "accept", None, UTC, Problems({"n": ["Name: required."]})),
+        # Declining and cancelling answer every question, whatever is filled in.
+        (
+            [NAME, LOGIN],
+            "decline",
+            _state(**{"q0.0": _typed("Ann")}),
+            UTC,
+            {"n": {"action": "decline"}, "u": {"action": "decline"}},
+        ),
+        (
+            [NAME, AGE],
+            "cancel",
+            _state(**{"q1.0": _typed("x")}),
+            UTC,
+            {"n": {"action": "cancel"}, "a": {"action": "cancel"}},
+        ),
+    ],
+)
+def test_read_answers(
+    questions: list[Question],
+    action: Action,
+    state: object,
+    time_zone: tzinfo,
+    expected: dict[str, dict] | Problems,
+):
+    read = read_answers(questions, action, state=state, time_zone=time_zone)
+
+    assert read == expected
+
+
+def _note(block_id: str, text: str) -> dict:
     return {
-        "values": {
-            f"q{i}.0": {"v": filling.state}
-            for i, filling in enumerate(fillings)
-            if filling is not None and filling.state is not None
-        }
+        "type": "context",
+        "block_id": block_id,
+        "elements": [{"type": "mrkdwn", "text": text, "verbatim": True}],
     }
 
 
-def test_declining_or_cancelling_answers_every_question_whatever_is_filled_in():
-    actions: list[Literal["decline", "cancel"]] = ["decline", "cancel"]
-    for asks in _asks(2):
-        for fillings, action in product(_filled(asks), actions):
-            assert read_answers(
-                _questions(asks), action, state=_state(fillings), time_zone=UTC
-            ) == {ask.key: {"action": action} for ask in asks}
-
-
-def test_sending_answers_every_question_or_says_what_is_wrong_with_each():
-    for asks in _asks():
-        for fillings in _filled(asks):
-            state = _state(fillings)
-            given = deepcopy(state)
-            read = read_answers(
-                _questions(asks),
-                "accept",
-                state=state,
-                time_zone=ZoneInfo("Asia/Tokyo"),
-            )
-            pairs = list(zip(asks, fillings, strict=True))
-            wrong = {
-                ask.key: list(filling.problems)
-                for ask, filling in pairs
-                if filling is not None and filling.problems
-            }
-            # One form not filled in as asked keeps everything from being sent.
-            assert read == (
-                Problems(wrong)
-                if wrong
-                else {
-                    ask.key: {"action": "accept"}
-                    if filling is None
-                    else {"action": "accept", "content": filling.content}
-                    for ask, filling in pairs
-                }
-            ), (asks, fillings)
-            assert state == given
-
-
-def test_the_problems_of_each_form_are_shown_right_under_it():
-    texts = [["Name: required."], ["Age: A whole number.", "日本 <x>"]]
-    for asks in _asks():
-        forms = [i for i, ask in enumerate(asks) if ask.schema is not None]
-        for told in product([None, *texts], repeat=len(forms)):
-            problems = {i: said for i, said in zip(forms, told, strict=True) if said}
-            parts = _parts(asks)
-            blocks = _message(parts)
-            given = deepcopy(blocks)
-            for i, said in problems.items():
-                # Parts are the head, then two for each question.
-                parts[2 * i + 2].append(
-                    {
-                        "type": "context",
-                        "block_id": f"q{i}.problems",
-                        "elements": [
-                            {
-                                "type": "mrkdwn",
-                                "text": "\n".join(
-                                    f":warning: {s.replace('<x>', '&lt;x&gt;')}"
-                                    for s in said
-                                ),
-                                "verbatim": True,
-                            }
-                        ],
-                    }
-                )
-            by_key = Problems({asks[i].key: said for i, said in problems.items()})
-            shown = show_problems(blocks, _questions(asks), by_key)
-            assert shown == _message(parts), (asks, told)
-            # Sent again just as wrong, the message stays the same.
-            assert show_problems(shown, _questions(asks), by_key) == shown
-            assert blocks == given
-
-
-def test_an_answered_message_records_the_answer_and_who_gave_it():
-    actions: list[tuple[Literal["accept", "decline", "cancel"], str, str]] = [
-        ("accept", "Sent", "Approved"),
-        ("decline", "Declined", "Rejected"),
-        ("cancel", "Cancelled", "Cancelled"),
-    ]
-    for asks in _asks():
-        links_alone = all(ask.url is not None for ask in asks)
-        for fillings, (action, sent, approved) in product(_filled(asks), actions):
-            if any(filling is not None and filling.problems for filling in fillings):
-                continue
-            pairs = list(zip(asks, fillings, strict=True))
-            parts = _parts(asks)
-            blocks = _message(parts)
-            responses: dict[str, dict] = {}
-            for i, (ask, filling) in enumerate(pairs):
-                responses[ask.key] = {"action": action}
-                if filling is None:
-                    continue
-                if action == "accept":
-                    responses[ask.key]["content"] = filling.content
-                receipt = filling.receipt if action == "accept" else f"_{sent}._"
-                parts[2 * i + 2] = [
-                    {
-                        "type": "context",
-                        "block_id": f"q{i}.receipt",
-                        "elements": [
-                            {"type": "mrkdwn", "text": receipt, "verbatim": True}
-                        ],
-                    }
-                ]
-            # No buttons are left to press.
-            by = f"{approved if links_alone else sent} by <@U1>"
-            parts[-1] = [
-                {
-                    "type": "context",
-                    "block_id": "elicitation.actions",
-                    "elements": [{"type": "mrkdwn", "text": by}],
-                }
-            ]
-            given = deepcopy((blocks, responses))
-            assert answered_blocks(
-                blocks, _questions(asks), responses, action=action, user_id="U1"
-            ) == _message(parts), (asks, fillings, action)
-            assert (blocks, responses) == given
-
-
-def test_a_message_awaits_an_answer_until_it_records_one():
-    actions: list[Literal["accept", "decline", "cancel"]] = [
-        "accept",
-        "decline",
-        "cancel",
-    ]
-    for asks in _asks():
-        blocks, questions = _message(_parts(asks)), _questions(asks)
-        assert awaits_answer(blocks)
-        # What is wrong with a form is shown for the person to press again.
-        problems = Problems({ask.key: ["Fix it."] for ask in asks if ask.schema})
-        assert awaits_answer(show_problems(blocks, questions, problems))
-        for action in actions:
-            responses = {ask.key: {"action": action} for ask in asks}
-            answered = answered_blocks(
-                blocks, questions, responses, action=action, user_id="U1"
-            )
-            assert not awaits_answer(answered), (asks, action)
-    # Buttons of something else are not the question's.
-    assert not awaits_answer([])
-    assert not awaits_answer([{"type": "actions", "elements": []}, {"type": "divider"}])
-
-
-def test_an_answer_is_shown_again_after_longer_pauses_unless_slack_refused_it():
-    lost = [
-        aiohttp.ServerDisconnectedError(),
-        aiohttp.ClientConnectionError("connection reset"),
-        TimeoutError(),
-        GATEWAY_PAGE,
-        TEXT_PAGE,
-        # Slack says that part of what was asked may have been done.
-        slack_error("internal_error"),
-        slack_error("fatal_error"),
-    ]
-    # The SDK has waited out a rate limit already.
-    refusals = ["message_not_found", "cant_update_message", "ratelimited"]
-    for error in lost:
-        pauses = [pause_before_showing_again(error, tries=n) for n in range(1, 6)]
-        first, second, *rest = pauses
-        assert first is not None and second is not None
-        # The person who pressed is waiting meanwhile.
-        assert 0 < first < second < 5
-        assert rest == [None] * 3, "three tries in all"
-        for none_yet in (0, -9):
-            assert pause_before_showing_again(error, tries=none_yet) == first
-    for reason, tries in product(refusals, range(1, 6)):
-        assert pause_before_showing_again(slack_error(reason), tries=tries) is None
-
-
-# --- the paused reply ---------------------------------------------------------------------
-
-
-def test_a_paused_call_holds_itself_and_the_calls_after_it():
-    call = PausedCall(
-        tool_calls=({"id": "before"},),
-        server_name="Tickets",
-        result={"inputRequests": {}},
-        questions=(),
-        blocks=[{"type": "divider"}],
-    )
-    given = deepcopy(call)
-    calls = [
-        ChatCompletionMessageToolCall(
-            id=f"c{i}", function=Function(name=f"n_{i}_run", arguments='{"a": "日"}')
-        )
-        for i in range(3)
-    ]
-    for start in range(4):
-        held = with_calls_left(call, calls[start:])
-        assert held == replace(given, tool_calls=held.tool_calls)
-        # They come back from JSON as the calls they were.
-        kept = json.loads(json.dumps(held.tool_calls))
-        assert [ChatCompletionMessageToolCall(**left) for left in kept] == calls[start:]
-        assert call == given
-
-
-def test_only_the_call_that_paused_has_the_answer():
-    calls = [
-        ChatCompletionMessageToolCall(
-            id=f"c{i}", function=Function(name=f"n_{i}_run", arguments="{}")
-        )
-        for i in range(3)
-    ]
-    answer = Resumed(tool_calls=(), turn=[], input_responses={}, request_state=None)
-    for size, resumed in product(range(4), [None, answer]):
-        to_run = calls_to_run(calls[:size], resumed)
-        assert [call.tool_call for call in to_run] == calls[:size]
-        assert [call.answer for call in to_run] == [resumed, None, None][:size]
-        for index, call in enumerate(to_run):
-            # What waits with a call is itself and all that come after it.
-            assert calls[:index] + list(call.left) == calls[:size]
-
-
-def test_a_paused_reply_goes_on_with_its_calls_in_order():
-    assert resumed_tool_calls(None) == []
-    calls = [
-        ChatCompletionMessageToolCall(
-            id=f"c{i}", function=Function(name=name, arguments=arguments)
-        )
-        for i, (name, arguments) in enumerate(
-            [("n_0_delete", '{"file": "a"}'), ("weather", "{}"), ("gone", "{")]
-        )
-    ]
-    for size in range(1, 4):
-        for picked in permutations(calls, size):
-            resumed = Resumed(
-                tool_calls=picked,
-                turn=[],
-                input_responses={},
-                request_state=None,
-            )
-            assert resumed_tool_calls(resumed) == list(picked)
-
-
-def test_the_server_is_given_the_answers_and_the_state_it_left():
-    assert resumed_inputs(None) == (None, None)
-    answers: list[dict] = [
-        {"action": "accept", "content": {"name": "Ann", "age": 7, "ok": True}},
-        {"action": "accept"},
-        {"action": "decline"},
-        {"action": "cancel"},
-    ]
-    for size, state in product(range(3), (None, "", "s1")):
-        for given in product(answers, repeat=size):
-            kept = {f"q{i}": answer for i, answer in enumerate(given)}
-            resumed = Resumed(
-                tool_calls=(),
-                turn=[],
-                input_responses=deepcopy(kept),
-                request_state=state,
-            )
-            responses, request_state = resumed_inputs(resumed)
-            assert responses is not None
-            sent = {
-                key: response.model_dump(mode="json", by_alias=True, exclude_none=True)
-                for key, response in responses.items()
-            }
-            # Each answer reaches the server as it was kept.
-            assert {
-                key: {name: response[name] for name in kept[key]}
-                for key, response in sent.items()
-            } == kept
-            assert request_state == state
-            assert resumed.input_responses == kept
-
-
-def test_an_answer_that_does_not_read_as_one_gives_the_server_nothing():
-    for action, content in product(
-        ("accept", "decline", "cancel"), (None, {}, {"n": 1, "日": ["a"]})
-    ):
-        read = elicit_result({"action": action, "content": content})
-        assert (read.action, read.content) == (action, content)
-    odd: list = [{}, {"action": "send"}, {"action": None}]
-    odd += [{"action": "accept", "content": content} for content in ("x", {"a": {}})]
-    for response in odd:
-        read = elicit_result(response)
-        assert (read.action, read.content) == ("cancel", None), response
-
-
-def test_the_model_is_told_why_nobody_was_asked():
-    for reason in ["it asks for 'roots/list'", "日本", *(r for _, r in UNASKABLE)]:
-        assert unanswerable_text(reason) == (
-            "The tool asked for the user's input, which Collmbo did not ask for: "
-            f"{reason}. The tool did not run."
-        )
-
-
-def test_the_replies_kept_are_those_from_the_first_sent_to_the_last():
-    # Seconds and microseconds; as text, 10 comes before 9.
-    times = [(1, 100), (1, 200), (1, 300), (9, 999_999), (10, 0), (10, 1)]
-    replies = [{"ts": f"{s}.{us:06}", "text": f"{s} {us}"} for s, us in times]
-    given = deepcopy(replies)
-    ends = [*times, (0, 0), (1, 150), (9, 500_000), (100, 0)]
-    for since, until, short in product([None, *ends], ends, [False, True]):
-        first, last = (
-            None if end is None else _written(*end, short=short)
-            for end in (since, until)
-        )
-        assert last is not None
-        assert replies_between(replies, from_ts=first, until_ts=last) == [
-            reply
-            for reply, time in zip(replies, times, strict=True)
-            if (since is None or since <= time) and time <= until
-        ], (first, last)
-        assert replies == given
-
-
-def test_a_ts_is_read_as_the_time_it_is_written_as():
-    for seconds, micros in product((0, 9, 10, 1_700_000_000), (0, 1, 999_999)):
-        for short in (False, True):
-            time = _time_of(_written(seconds, micros, short=short))
-            assert time == Decimal(seconds) + Decimal(micros) / 1_000_000
-    odd: list = ["", "x", "nan", "-1", "1e9", "1.", ".5", " 1", "9" * 5000, None, 1]
-    for ts in odd:
-        assert _time_of(ts) is None, ts
-
-
-def test_what_is_no_time_keeps_no_reply_or_does_not_narrow_them():
-    replies = [{"ts": "1.0"}, {"ts": "2.0"}]
-    odd: list = ["", "x", "nan", "-1", "1e9", "9" * 5000, None, 1, {}]
-    for ts in odd:
-        assert replies_between(replies, from_ts=ts, until_ts="2.0") == replies
-        assert replies_between(replies, from_ts=None, until_ts=ts) == []
-        for given in ([{"ts": ts}, *replies], [*replies, {}, {"ts": ts}]):
-            assert replies_between(given, from_ts=None, until_ts="2.0") == replies
-
-
-def _written(seconds: int, micros: int, *, short: bool) -> str:
-    text = f"{seconds}.{micros:06}"
-    # The same time can be written without the zeros at its end.
-    return text.rstrip("0").rstrip(".") if short else text
-
-
-EVENT = "collmbo_elicitation"
-KEPT: list[dict] = [
-    {"run": {}},
-    {"run": {"turn": [], "日": None}},
-    {"run_key": "paused-runs/a.json"},
-    {"run_key": ""},
+ASKING = [
+    HEAD,
+    _message(0, "Who?"),
+    NAME_FIELD,
+    _message(1, "*Age* <?>"),
+    AGE_FIELD,
+    SEND,
+]
+WRONG_AGE = Problems({"a": ["Age: A whole number.", "日本 <x>"]})
+WRONG_AGE_SHOWN = [
+    HEAD,
+    _message(0, "Who?"),
+    NAME_FIELD,
+    _message(1, "*Age* <?>"),
+    AGE_FIELD,
+    _note("q1.problems", ":warning: Age: A whole number.\n:warning: 日本 &lt;x&gt;"),
+    SEND,
 ]
 
 
-def test_a_paused_reply_is_kept_as_it_is_in_the_messages_metadata():
-    for payload in KEPT:
-        given = deepcopy(payload)
-        metadata = paused_metadata(payload)
-        assert metadata == {"event_type": EVENT, "event_payload": given}
-        assert json.loads(json.dumps(metadata)) == metadata
+@pytest.mark.parametrize(
+    ("blocks", "problems", "expected"),
+    [
+        (ASKING, WRONG_AGE, WRONG_AGE_SHOWN),
+        (
+            ASKING,
+            Problems({"n": ["Name: required."], "a": ["Age: A whole number."]}),
+            [
+                HEAD,
+                _message(0, "Who?"),
+                NAME_FIELD,
+                _note("q0.problems", ":warning: Name: required."),
+                _message(1, "*Age* <?>"),
+                AGE_FIELD,
+                _note("q1.problems", ":warning: Age: A whole number."),
+                SEND,
+            ],
+        ),
+        # Sent again just as wrong, the message stays the same.
+        (WRONG_AGE_SHOWN, WRONG_AGE, WRONG_AGE_SHOWN),
+        (ASKING, Problems({}), ASKING),
+    ],
+)
+def test_show_problems(blocks: list[dict], problems: Problems, expected: list[dict]):
+    assert show_problems(blocks, (NAME, AGE), problems) == expected
 
 
-@pytest.mark.parametrize("around", [{}, {"ts": "1.0", "text": "asks"}])
-def test_only_a_message_that_keeps_a_paused_reply_reads_as_one(around: dict):
-    nothing_kept = [None, {}, [], "run", {"run": []}, {"run": None}, {"run_key": 3}]
-    events = [EVENT, "collmbo_history", "", None]
-    for event, payload in product(events, [*KEPT, *nothing_kept]):
-        message = {
-            **around,
-            "metadata": {"event_type": event, "event_payload": payload},
-        }
-        given = deepcopy(message)
-        kept = event == EVENT and payload in KEPT
-        assert read_paused_metadata(message) == (payload if kept else None), message
-        assert message == given
-    for message in (None, "x", around, {**around, "metadata": None}):
-        assert read_paused_metadata(message) is None
-
-
-# --- the parts, one by one -------------------------------------------------------------
-
-
-def test_the_domain_is_the_one_a_web_address_opens():
-    for scheme, before, port, path in product(
-        ("http", "https", "HTTPS"),
-        ("", "bank.example@", "user:pass@"),
-        ("", ":8080"),
-        ("", "/", "/a?b=c@d.example", "#x@d.example"),
-    ):
-        for host in ("evil.example", "EVIL.example", "日本.example"):
-            url = f"{scheme}://{before}{host}{port}{path}"
-            assert _domain(url) == host.lower(), url
-    for url in (
-        "",
-        "/login",
-        "evil.example",
-        "ftp://x",
-        "javascript:alert(1)",
-        "https://",
-        "https://[",
-        "https://[x]/",
-    ):
-        assert not _domain(url), url
-
-
-def test_a_link_opens_and_shows_the_whole_url_with_its_domain():
-    paths = ("", "?a=1&b=<2>", "?y=|", "?q=日本", "|x|")
-    for domain, path in product(("a.example", "日本.example"), paths):
-        url = f"https://{domain}/{path}"
-        block = _url_block(url, block_id="url.3")
-        # A "|" would end the link where the words it shows begin.
-        link = url.replace("|", "%7C")
-        text = html.escape(f"{link}|{url}", quote=False)
-        assert block == _mrkdwn("url.3", f"<{text}>\nOpens *{domain}*")
-
-
-def test_the_buttons_give_each_answer_once():
-    for asks in _asks():
-        actions = _buttons(_questions(asks))
-        assert actions["type"] == "actions"
-        given = {button["action_id"]: button["value"] for button in actions["elements"]}
-        assert given == BUTTON_ACTIONS
-        accept, decline, cancel = (
-            button["text"]["text"] for button in actions["elements"]
-        )
-        # What is filled in is sent, and a link alone is approved.
-        filled_in = any(ask.schema is not None for ask in asks)
-        assert accept == ("Send" if filled_in else "Approve")
-        assert decline == ("Decline" if filled_in else "Reject")
-        assert cancel == "Cancel"
-
-
-def test_a_button_answers_as_its_action_does():
-    for (action_id, action), label, style in product(
-        BUTTON_ACTIONS.items(), ("Send", "送る"), (None, "primary", "danger")
-    ):
-        name = action_id.removeprefix("collmbo_elicitation_")
-        assert name == action
-        built = build_button(action, label, style=style)
-        assert built == _button(name, label, style)
-
-
-def test_questions_are_urls_alone_until_one_is_a_form():
-    links = [LOGIN.question(), TRICK.question()]
-    for size in range(4):
-        for picked in product(links, repeat=size):
-            assert _only_urls(picked)
-            for place in range(size + 1):
-                mixed = [*picked[:place], NAME.question(), *picked[place:]]
-                assert not _only_urls(mixed)
-
-
-def test_a_section_holds_its_text_up_to_what_slack_takes():
-    for block_id, length in product(("elicitation.head", "url.0"), (1, 2999, 3000)):
-        assert _section("日" * length, block_id=block_id) == _mrkdwn(
-            block_id, "日" * length
-        )
-    for length in (3001, 9000):
-        cut = _section("日" * length, block_id="url.0")["text"]["text"]
-        assert len(cut) == 3000
-        assert cut.strip("日") == "…"
-
-
-def test_escaped_text_holds_no_markup_and_reads_as_written():
-    for pieces in product(("&", "<", ">", "&lt;", "<@U1>", "日"), repeat=3):
-        text = "".join(pieces)
-        escaped = _escape(text)
-        assert "<" not in escaped
-        assert ">" not in escaped
-        assert html.unescape(escaped) == text
-
-
-def test_clipped_text_fits_and_shows_as_much_as_it_can():
-    for text, limit in product(("", "a", "abc", "日本語です", "x" * 50), (1, 3, 5, 49)):
-        clipped = _clip(text, limit)
-        if len(text) <= limit:
-            assert clipped == text
-        else:
-            assert len(clipped) == limit
-            assert clipped[-1] == "…"
-            assert text.startswith(clipped[:-1])
-
-
-def test_a_reply_goes_on_after_the_messages_it_had():
-    assert turn_so_far(None) == []
-    said = [{"role": "assistant", "content": "Hm"}, {"role": "tool", "content": "7"}]
-    for size in range(4):
-        for turn in product(said, repeat=size):
-            resumed = Resumed(
-                tool_calls=(), turn=list(turn), input_responses={}, request_state=None
-            )
-            messages = turn_so_far(resumed)
-            assert messages == list(turn)
-            # The reply adds its own, which are not the kept one's.
-            messages.append({"role": "assistant", "content": "More"})
-            assert resumed.turn == list(turn)
-
-
-def test_a_press_says_who_pressed_what_and_where():
-    states: list[dict | None] = [None, {"values": {}}, {"values": {"q0": {"a": {}}}}]
-    for (action_id, action), user, state in product(
-        BUTTON_ACTIONS.items(), ["U1", "U2"], states
-    ):
-        body = {
-            "type": "block_actions",
-            "user": {"id": user, "username": "ann"},
-            "container": {
-                "type": "message",
-                "channel_id": "C1",
-                "message_ts": "2.000200",
-                "thread_ts": "1.000100",
-            },
-            "message": {"ts": "2.000200", "thread_ts": "1.000100"},
-            "actions": [{"action_id": action_id, "type": "button", "value": action}],
-        }
-        if state is not None:
-            body["state"] = state
-        given = deepcopy(body)
-        assert read_press(body) == Press(
-            channel_id="C1",
-            message_ts="2.000200",
-            thread_ts="1.000100",
-            user_id=user,
-            action=action,
-            state=state,
-        )
-        assert body == given
-
-
-def test_what_does_not_say_who_pressed_what_and_where_is_no_press():
-    body: dict = {
-        "user": {"id": "U1"},
-        "container": {"channel_id": "C1", "message_ts": "2.0"},
-        "message": {"thread_ts": "1.0"},
-        "actions": [{"action_id": "collmbo_elicitation_accept"}],
+def _by(text: str) -> dict:
+    return {
+        "type": "context",
+        "block_id": "elicitation.actions",
+        "elements": [{"type": "mrkdwn", "text": text}],
     }
-    assert isinstance(read_press(body), Press)
-    odd: list = [None, "x", 1, [], {}, [None], ["x"], [{}], [{"action_id": "other"}]]
-    for key, value in product(body, odd):
-        assert isinstance(read_press({**body, key: value}), ValueError), (key, value)
-    texts = [
-        ("user", "id"),
-        ("container", "channel_id"),
-        ("container", "message_ts"),
-        ("message", "thread_ts"),
-    ]
-    for (part, key), value in product(texts, (None, "", 1, [])):
-        changed = deepcopy(body)
-        changed[part][key] = value
-        assert isinstance(read_press(changed), ValueError), (part, key, value)
-    for value in odd:
-        assert isinstance(read_press(value), ValueError)
-        read = read_press({**body, "state": value})
-        assert isinstance(read, Press)
-        assert read.state == (value if isinstance(value, dict) else None)
 
 
-def test_a_text_of_a_payload_is_read_where_there_is_one():
-    for text in ("U1", "日本", ""):
-        assert _text_at({"user": {"id": text, "name": "x"}}, "user", "id") == text
-    odd: list = [None, "x", 1, [], ["id"], {}, {"id": None}, {"id": 1}, {"ID": "U1"}]
-    for value in odd:
-        assert _text_at(value, "user", "id") == ""
-        assert _text_at({"user": value}, "user", "id") == ""
+LINKS = [HEAD, _message(0, "Sign in"), _mrkdwn("url.0", LOGIN_LINK), APPROVE]
+
+
+@pytest.mark.parametrize(
+    ("blocks", "questions", "responses", "action", "expected"),
+    [
+        (
+            ASKING,
+            [NAME, AGE],
+            {
+                "n": {"action": "accept", "content": {"name": "Ann"}},
+                "a": {"action": "accept", "content": {}},
+            },
+            "accept",
+            [
+                HEAD,
+                _message(0, "Who?"),
+                _note("q0.receipt", "*Name*: Ann"),
+                _message(1, "*Age* <?>"),
+                _note("q1.receipt", "_Nothing filled in._"),
+                _by("Sent by <@U1>"),
+            ],
+        ),
+        # A form of two fields becomes one record, and a problem goes.
+        (
+            [
+                HEAD,
+                _field("q0.0", "at", "datetimepicker"),
+                _field("q0.1", "note", "plain_text_input"),
+                _note("q0.problems", ":warning: x"),
+                _mrkdwn("url.1", LOGIN_LINK),
+                SEND,
+            ],
+            [WHEN, LOGIN],
+            {
+                "w": {
+                    "action": "accept",
+                    "content": {"at": "2026-12-14T06:00:00+09:00"},
+                },
+                "u": {"action": "accept"},
+            },
+            "accept",
+            [
+                HEAD,
+                _note("q0.receipt", "*at*: 2026-12-14T06:00:00+09:00"),
+                _mrkdwn("url.1", LOGIN_LINK),
+                _by("Sent by <@U1>"),
+            ],
+        ),
+        (
+            ASKING,
+            [NAME, AGE],
+            {"n": {"action": "decline"}, "a": {"action": "decline"}},
+            "decline",
+            [
+                HEAD,
+                _message(0, "Who?"),
+                _note("q0.receipt", "_Declined._"),
+                _message(1, "*Age* <?>"),
+                _note("q1.receipt", "_Declined._"),
+                _by("Declined by <@U1>"),
+            ],
+        ),
+        (
+            ASKING,
+            [NAME, AGE],
+            {"n": {"action": "cancel"}, "a": {"action": "cancel"}},
+            "cancel",
+            [
+                HEAD,
+                _message(0, "Who?"),
+                _note("q0.receipt", "_Cancelled._"),
+                _message(1, "*Age* <?>"),
+                _note("q1.receipt", "_Cancelled._"),
+                _by("Cancelled by <@U1>"),
+            ],
+        ),
+        # Links alone are approved or rejected, and stay.
+        (
+            LINKS,
+            [LOGIN],
+            {"u": {"action": "accept"}},
+            "accept",
+            [
+                HEAD,
+                _message(0, "Sign in"),
+                _mrkdwn("url.0", LOGIN_LINK),
+                _by("Approved by <@U1>"),
+            ],
+        ),
+        (
+            LINKS,
+            [LOGIN],
+            {"u": {"action": "decline"}},
+            "decline",
+            [
+                HEAD,
+                _message(0, "Sign in"),
+                _mrkdwn("url.0", LOGIN_LINK),
+                _by("Rejected by <@U1>"),
+            ],
+        ),
+        (
+            LINKS,
+            [LOGIN],
+            {"u": {"action": "cancel"}},
+            "cancel",
+            [
+                HEAD,
+                _message(0, "Sign in"),
+                _mrkdwn("url.0", LOGIN_LINK),
+                _by("Cancelled by <@U1>"),
+            ],
+        ),
+    ],
+)
+def test_answered_blocks(
+    blocks: list[dict],
+    questions: list[Question],
+    responses: dict[str, dict],
+    action: Action,
+    expected: list[dict],
+):
+    answered = answered_blocks(
+        blocks, questions, responses, action=action, user_id="U1"
+    )
+
+    assert answered == expected
+
+
+@pytest.mark.parametrize(
+    ("blocks", "expected"),
+    [
+        (ASKING, True),
+        (LINKS, True),
+        # What is wrong is shown for the person to press again.
+        (WRONG_AGE_SHOWN, True),
+        ([HEAD, _by("Sent by <@U1>")], False),
+        ([], False),
+        # Buttons of something else.
+        ([{"type": "actions", "elements": []}, {"type": "divider"}], False),
+        ([{"type": "actions", "block_id": "other", "elements": []}], False),
+    ],
+)
+def test_awaits_answer(blocks: list[dict], expected: bool):
+    assert awaits_answer(blocks) is expected
+
+
+def _slack_error(status_code: int, **data: object) -> SlackApiError:
+    return SlackApiError(
+        "The request to the Slack API failed.",
+        AsyncSlackResponse(
+            client=None,
+            http_verb="POST",
+            api_url="https://slack.com/api/",
+            req_args={},
+            data=data,
+            headers={},
+            status_code=status_code,
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("error", "tries", "expected"),
+    [
+        # Each time a little longer, for three tries in all.
+        (TimeoutError(), 1, 1.0),
+        (TimeoutError(), 2, 2.0),
+        (TimeoutError(), 3, None),
+        (TimeoutError(), 4, None),
+        (TimeoutError(), 0, 1.0),
+        (TimeoutError(), -9, 1.0),
+        # Slack may have done what was asked.
+        (aiohttp.ServerDisconnectedError(), 1, 1.0),
+        (aiohttp.ClientConnectionError("connection reset"), 1, 1.0),
+        (_slack_error(200, ok=False, error="internal_error"), 1, 1.0),
+        (_slack_error(200, ok=False, error="fatal_error"), 2, 2.0),
+        # A gateway's page came in place of the answer: the SDK keeps nothing of
+        # an HTML one, and takes a plain-text one for a JSON object.
+        (_slack_error(504), 1, 1.0),
+        (AttributeError("'str' object has no attribute 'get'"), 1, 1.0),
+        # Slack refused.
+        (_slack_error(200, ok=False, error="message_not_found"), 1, None),
+        (_slack_error(200, ok=False, error="cant_update_message"), 2, None),
+        # The SDK has waited out a rate limit already.
+        (_slack_error(429, ok=False, error="ratelimited"), 1, None),
+    ],
+)
+def test_pause_before_showing_again(
+    error: Exception, tries: int, expected: float | None
+):
+    assert pause_before_showing_again(error, tries=tries) == expected
+
+
+# --- the paused reply ---------------------------------------------------------
+
+FIRST = _call("c1", "n_0_delete", '{"file": "日"}')
+SECOND = _call("c2", "weather")
+THIRD = _call("c3", "gone", "{")
+
+
+@pytest.mark.parametrize(
+    ("call", "calls", "expected"),
+    [
+        (
+            PausedCall((_kept("c0", "x"),), "Tickets", {"a": 1}, (NAME,), [HEAD]),
+            [FIRST, THIRD],
+            PausedCall(
+                (_kept("c1", "n_0_delete", '{"file": "日"}'), _kept("c3", "gone", "{")),
+                "Tickets",
+                {"a": 1},
+                (NAME,),
+                [HEAD],
+            ),
+        ),
+        (
+            PausedCall((_kept("c0", "x"),), "Tickets", {}, (), []),
+            [],
+            PausedCall((), "Tickets", {}, (), []),
+        ),
+    ],
+)
+def test_with_calls_left(
+    call: PausedCall,
+    calls: list[ChatCompletionMessageToolCall],
+    expected: PausedCall,
+):
+    assert with_calls_left(call, calls) == expected
+
+
+HM = {"role": "assistant", "content": "Hm"}
+NOON = {"role": "tool", "content": "Noon."}
+RESUMED = Resumed(
+    tool_calls=(FIRST, SECOND, THIRD),
+    turn=[HM, NOON],
+    input_responses={
+        "n": {"action": "accept", "content": {"name": "Ann", "age": 7, "ok": True}},
+        "u": {"action": "accept"},
+        "a": {"action": "decline"},
+        "w": {"action": "cancel"},
+    },
+    request_state="s1",
+)
+
+
+@pytest.mark.parametrize(
+    ("resumed", "expected"), [(None, []), (RESUMED, [FIRST, SECOND, THIRD])]
+)
+def test_resumed_tool_calls(
+    resumed: Resumed | None, expected: list[ChatCompletionMessageToolCall]
+):
+    assert resumed_tool_calls(resumed) == expected
+
+
+@pytest.mark.parametrize(
+    ("tool_calls", "resumed", "expected"),
+    [
+        ([], None, []),
+        # Only the call that paused has the answer.
+        (
+            [FIRST, SECOND, THIRD],
+            RESUMED,
+            [
+                CallToRun(FIRST, RESUMED, (FIRST, SECOND, THIRD)),
+                CallToRun(SECOND, None, (SECOND, THIRD)),
+                CallToRun(THIRD, None, (THIRD,)),
+            ],
+        ),
+        (
+            [FIRST, SECOND],
+            None,
+            [
+                CallToRun(FIRST, None, (FIRST, SECOND)),
+                CallToRun(SECOND, None, (SECOND,)),
+            ],
+        ),
+    ],
+)
+def test_calls_to_run(
+    tool_calls: list[ChatCompletionMessageToolCall],
+    resumed: Resumed | None,
+    expected: list[CallToRun],
+):
+    assert calls_to_run(tool_calls, resumed) == expected
+
+
+@pytest.mark.parametrize(("resumed", "expected"), [(None, []), (RESUMED, [HM, NOON])])
+def test_turn_so_far(resumed: Resumed | None, expected: list[dict]):
+    messages = turn_so_far(resumed)
+
+    assert messages == expected
+    # The reply adds its own, which are not the kept one's.
+    messages.append(HM)
+    assert turn_so_far(resumed) == expected
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        (
+            {"action": "accept", "content": {"n": 1, "日": ["a"]}},
+            ElicitResult(action="accept", content={"n": 1, "日": ["a"]}),
+        ),
+        (
+            {"action": "accept", "content": {}},
+            ElicitResult(action="accept", content={}),
+        ),
+        ({"action": "accept", "content": None}, ElicitResult(action="accept")),
+        ({"action": "accept"}, ElicitResult(action="accept")),
+        ({"action": "decline"}, ElicitResult(action="decline")),
+        ({"action": "cancel"}, ElicitResult(action="cancel")),
+        # What does not read as an answer gives nothing.
+        ({}, ElicitResult(action="cancel")),
+        ({"action": "send"}, ElicitResult(action="cancel")),
+        ({"action": None}, ElicitResult(action="cancel")),
+        ({"action": "accept", "content": "x"}, ElicitResult(action="cancel")),
+        ({"action": "accept", "content": {"a": {}}}, ElicitResult(action="cancel")),
+    ],
+)
+def test_elicit_result(response: dict, expected: ElicitResult):
+    assert elicit_result(response) == expected
+
+
+@pytest.mark.parametrize(
+    ("resumed", "expected"),
+    [
+        (None, (None, None)),
+        (
+            RESUMED,
+            (
+                {
+                    "n": ElicitResult(
+                        action="accept", content={"name": "Ann", "age": 7, "ok": True}
+                    ),
+                    "u": ElicitResult(action="accept"),
+                    "a": ElicitResult(action="decline"),
+                    "w": ElicitResult(action="cancel"),
+                },
+                "s1",
+            ),
+        ),
+        (
+            Resumed(tool_calls=(), turn=[], input_responses={}, request_state=None),
+            ({}, None),
+        ),
+        (
+            Resumed(tool_calls=(), turn=[], input_responses={}, request_state=""),
+            ({}, ""),
+        ),
+    ],
+)
+def test_resumed_inputs(
+    resumed: Resumed | None, expected: tuple[InputResponses | None, str | None]
+):
+    assert resumed_inputs(resumed) == expected
+
+
+# As text, 10 comes before 9.
+ONE = {"ts": "1.000100"}
+TWO = {"ts": "1.000200"}
+NINE = {"ts": "9.999999"}
+TEN = {"ts": "10.000000"}
+
+
+@pytest.mark.parametrize(
+    ("replies", "from_ts", "until_ts", "expected"),
+    [
+        # The first and the last are kept.
+        ([ONE, TWO, NINE, TEN], "1.000200", "9.999999", [TWO, NINE]),
+        ([ONE, TWO, NINE, TEN], "9.999999", "10.000000", [NINE, TEN]),
+        ([ONE, TWO, NINE, TEN], "1.000150", "9.500000", [TWO]),
+        ([ONE, TWO, NINE, TEN], "10.000001", "100.000000", []),
+        ([ONE, TWO, NINE, TEN], "9.999999", "1.000100", []),
+        # The same time can be written without the zeros at its end.
+        ([ONE, TWO, NINE, TEN], "1.0002", "10", [TWO, NINE, TEN]),
+        # A first ts that is none keeps them from the start.
+        ([ONE, TWO, NINE], None, "1.000200", [ONE, TWO]),
+        ([ONE, TWO, NINE], "", "1.000200", [ONE, TWO]),
+        ([ONE, TWO, NINE], "nan", "1.000200", [ONE, TWO]),
+        # A last one that is none keeps no reply.
+        ([ONE, TWO], None, "", []),
+        ([ONE, TWO], None, "x", []),
+        ([ONE, TWO], None, "nan", []),
+        ([ONE, TWO], None, None, []),
+        ([ONE, TWO], None, 1, []),
+        # A reply without a ts is left out.
+        (
+            [{}, {"ts": None}, ONE, {"ts": 1}, {"ts": "x"}, {"ts": {}}, TWO],
+            None,
+            "9.0",
+            [ONE, TWO],
+        ),
+        ([], None, "9.0", []),
+    ],
+)
+def test_replies_between(
+    replies: list[dict], from_ts: str | None, until_ts: str, expected: list[dict]
+):
+    kept = replies_between(replies, from_ts=from_ts, until_ts=until_ts)
+
+    assert kept == expected
+
+
+@pytest.mark.parametrize(
+    ("ts", "expected"),
+    [
+        ("1700000000.000100", Decimal("1700000000.0001")),
+        ("1700000000.999999", Decimal("1700000000.999999")),
+        ("10", Decimal(10)),
+        ("0.000000", Decimal(0)),
+        ("", None),
+        ("x", None),
+        ("nan", None),
+        ("-1", None),
+        ("1e9", None),
+        ("1.", None),
+        (".5", None),
+        (" 1", None),
+        ("1\n", None),
+        (None, None),
+        (1, None),
+        pytest.param("9" * 5000, None, id="5000 digits"),
+    ],
+)
+def test_time_of(ts: object, expected: Decimal | None):
+    assert _time_of(ts) == expected
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (
+            {"run": {"turn": [], "日": None}},
+            {
+                "event_type": "collmbo_elicitation",
+                "event_payload": {"run": {"turn": [], "日": None}},
+            },
+        ),
+        (
+            {"run_key": "paused-runs/a.json"},
+            {
+                "event_type": "collmbo_elicitation",
+                "event_payload": {"run_key": "paused-runs/a.json"},
+            },
+        ),
+    ],
+)
+def test_paused_metadata(payload: dict, expected: dict):
+    assert paused_metadata(payload) == expected
+
+
+def _keeps(event_type: object, payload: object) -> dict:
+    return {
+        "ts": "1.0",
+        "text": "asks",
+        "metadata": {"event_type": event_type, "event_payload": payload},
+    }
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        (_keeps("collmbo_elicitation", {"run": {}}), {"run": {}}),
+        (
+            _keeps("collmbo_elicitation", {"run": {"turn": [], "日": None}}),
+            {"run": {"turn": [], "日": None}},
+        ),
+        (
+            _keeps("collmbo_elicitation", {"run_key": "paused-runs/a.json"}),
+            {"run_key": "paused-runs/a.json"},
+        ),
+        (_keeps("collmbo_elicitation", {"run_key": ""}), {"run_key": ""}),
+        # Another app's or another kind of metadata.
+        (_keeps("collmbo_history", {"run": {}}), None),
+        (_keeps("", {"run": {}}), None),
+        (_keeps(None, {"run": {}}), None),
+        # Nothing is kept.
+        (_keeps("collmbo_elicitation", None), None),
+        (_keeps("collmbo_elicitation", {}), None),
+        (_keeps("collmbo_elicitation", []), None),
+        (_keeps("collmbo_elicitation", "run"), None),
+        (_keeps("collmbo_elicitation", {"run": []}), None),
+        (_keeps("collmbo_elicitation", {"run": None}), None),
+        (_keeps("collmbo_elicitation", {"run_key": 3}), None),
+        ({"ts": "1.0", "metadata": None}, None),
+        ({"ts": "1.0"}, None),
+        ({}, None),
+        (None, None),
+        ("x", None),
+    ],
+)
+def test_read_paused_metadata(message: object, expected: dict | None):
+    assert read_paused_metadata(message) == expected

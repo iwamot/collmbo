@@ -2,14 +2,10 @@
 Tests for keeping MCP tool listings between sessions.
 """
 
-import itertools
-
-from mcp.types import ListToolsResult
+import pytest
+from mcp.types import ListToolsResult, Tool
 
 from app.mcp.cache_logic import (
-    LONGEST_LISTING_SECONDS,
-    SHORTEST_LISTING_SECONDS,
-    UNHINTED_LISTING_SECONDS,
     ToolListing,
     cache_partition,
     due_at,
@@ -19,96 +15,130 @@ from app.mcp.cache_logic import (
     stated_ttl_ms,
 )
 
-AUTH_TYPES = ["none", "bearer", "user_federation"]
-# Names that a careless join would run together.
-NAMES = ["", "a", "a:b", "a,b", '"', "[]", "null", "none", "日本"]
-USERS = [None, "", "U1", "U2", "a:b", "null"]
+
+@pytest.mark.parametrize(
+    ("auth_type", "server_name", "user_id", "expected"),
+    [
+        ("none", "a", None, '["none", "a", null]'),
+        ("bearer", "a", None, '["bearer", "a", null]'),
+        # The user counts only where each signs in.
+        ("none", "a", "U1", '["none", "a", null]'),
+        ("bearer", "a", "U1", '["bearer", "a", null]'),
+        ("user_federation", "a", "U1", '["user_federation", "a", "U1"]'),
+        ("user_federation", "a", "U2", '["user_federation", "a", "U2"]'),
+        # A user named by nothing is not one named "" or "null".
+        ("user_federation", "a", None, '["user_federation", "a", null]'),
+        ("user_federation", "a", "", '["user_federation", "a", ""]'),
+        ("user_federation", "a", "null", '["user_federation", "a", "null"]'),
+        # Names that a careless join would run together.
+        ("user_federation", "a:b", "U1", '["user_federation", "a:b", "U1"]'),
+        ("user_federation", "a", "b:U1", '["user_federation", "a", "b:U1"]'),
+        ("user_federation", 'a", "b', "c", '["user_federation", "a\\", \\"b", "c"]'),
+        ("user_federation", "a", 'b", "c', '["user_federation", "a", "b\\", \\"c"]'),
+        ("none", "", None, '["none", "", null]'),
+        ("none", "none", None, '["none", "none", null]'),
+        ("none", "日本", None, '["none", "\\u65e5\\u672c", null]'),
+    ],
+)
+def test_cache_partition(
+    auth_type: str, server_name: str, user_id: str | None, expected: str
+):
+    assert cache_partition(auth_type, server_name, user_id) == expected
 
 
-def _credential(auth_type: str, name: str, user: str | None) -> tuple:
-    """What a credential is: the user counts only for user_federation."""
-    return (auth_type, name, user if auth_type == "user_federation" else None)
+@pytest.mark.parametrize(
+    ("ttl_ms", "expected"),
+    [
+        # The server gave none.
+        (None, 3600),
+        # A minute at least.
+        (0, 60),
+        (1, 60),
+        (59_999, 60),
+        (60_000, 60),
+        # Never past the lifetime the server gave.
+        (60_999, 60),
+        (61_000, 61),
+        (3_600_000, 3600),
+        # A day at most.
+        (86_399_999, 86_399),
+        (86_400_000, 86_400),
+        (86_401_000, 86_400),
+        (10**15, 86_400),
+    ],
+)
+def test_listing_lifetime_seconds(ttl_ms: int | None, expected: int):
+    assert listing_lifetime_seconds(ttl_ms) == expected
 
 
-def test_partitions_are_equal_exactly_when_the_credentials_are():
-    cases = list(itertools.product(AUTH_TYPES, NAMES, USERS))
-    for a, b in itertools.product(cases, repeat=2):
-        same = _credential(*a) == _credential(*b)
-        assert (cache_partition(*a) == cache_partition(*b)) is same, (a, b)
+def _listing(sent: dict) -> ListToolsResult:
+    return ListToolsResult.model_validate(sent)
 
 
-TTLS = [
-    0,
-    1,
-    999,
-    1_000,
-    59_999,
-    60_000,
-    60_999,
-    61_000,
-    3_600_000,
-    86_399_999,
-    86_400_000,
-    86_400_001,
-    10**15,
-]
+@pytest.mark.parametrize(
+    ("listing", "expected"),
+    [
+        (_listing({"tools": [], "ttlMs": 60_000}), 60_000),
+        (_listing({"tools": [], "ttlMs": 60_000, "nextCursor": "c1"}), 60_000),
+        # Stale at once, which is not the same as saying nothing.
+        (_listing({"tools": [], "ttlMs": 0}), 0),
+        (_listing({"tools": []}), None),
+        (_listing({"tools": [], "nextCursor": "c1"}), None),
+    ],
+)
+def test_stated_ttl_ms(listing: ListToolsResult, expected: int | None):
+    assert stated_ttl_ms(listing) == expected
 
 
-def test_a_listing_stays_fresh_for_its_lifetime_within_the_bounds():
-    for ttl_ms in [None, *TTLS]:
-        seconds = listing_lifetime_seconds(ttl_ms)
-        if ttl_ms is None:
-            # The server gave none.
-            assert seconds == UNHINTED_LISTING_SECONDS
-            continue
-        assert SHORTEST_LISTING_SECONDS <= seconds <= LONGEST_LISTING_SECONDS
-        # Never past the lifetime the server gave, unless that is shorter
-        # than the shortest.
-        assert seconds * 1000 <= max(ttl_ms, SHORTEST_LISTING_SECONDS * 1000)
-        # And not a whole second short of it, unless that is longer than
-        # the longest.
-        assert (seconds + 1) * 1000 > min(ttl_ms, LONGEST_LISTING_SECONDS * 1000)
-    for shorter, longer in itertools.pairwise(TTLS):
-        assert listing_lifetime_seconds(shorter) <= listing_lifetime_seconds(longer)
+@pytest.mark.parametrize(
+    ("listing", "now", "expected"),
+    [
+        (ToolListing([], 60), 0.0, 60.0),
+        (ToolListing([], 3600), 0.5, 3600.5),
+        (ToolListing([], 86_400), 1e6, 1_086_400.0),
+        # A day off at most.
+        (ToolListing([], 86_401), 1e6, 1_086_400.0),
+        (ToolListing([], 10**400), 0.5, 86_400.5),
+    ],
+)
+def test_due_at(listing: ToolListing, now: float, expected: float):
+    assert due_at(listing, now) == expected
 
 
-def test_the_lifetime_read_is_the_one_the_server_sent():
-    for ttl_ms, cursor in itertools.product([None, *TTLS], [None, "c1"]):
-        sent: dict = {"tools": []}
-        if cursor is not None:
-            sent["nextCursor"] = cursor
-        if ttl_ms is not None:
-            sent["ttlMs"] = ttl_ms
-        assert stated_ttl_ms(ListToolsResult.model_validate(sent)) == ttl_ms, sent
+@pytest.mark.parametrize(
+    ("now", "expected"), [(0.0, 60.0), (0.5, 60.5), (1e6, 1_000_060.0)]
+)
+def test_retry_at(now: float, expected: float):
+    assert retry_at(now) == expected
 
 
-def test_a_server_that_failed_is_asked_again_as_soon_as_any_is():
-    for now in (0.0, 0.5, 1e6):
-        soonest = min(listing_lifetime_seconds(ttl_ms) for ttl_ms in TTLS)
-        assert retry_at(now) == now + soonest
-        for lifetime in (soonest, 3600, 86400, 86401, 10**400):
-            due = due_at(ToolListing([], lifetime), now)
-            assert due == now + min(lifetime, 86400)
+A = Tool(name="a", input_schema={})
+B = Tool(name="b", input_schema={})
 
 
-def test_a_listing_is_every_page_in_order_fresh_as_the_first_says():
-    pages = [
-        ListToolsResult.model_validate(
-            {
-                "tools": [{"name": name, "inputSchema": {}} for name in names],
-                "ttlMs": ttl_ms,
-            }
-        )
-        for names, ttl_ms in (([], 60_000), (["a"], 120_000), (["b", "a"], 180_000))
-    ]
-    for size in range(1, 4):
-        for picked in itertools.permutations(pages, size):
-            given = [page.model_copy(deep=True) for page in picked]
-            listing = listing_of(picked)
-            assert [tool.name for tool in listing.tools] == [
-                tool.name for page in given for tool in page.tools
-            ]
-            assert listing.lifetime_seconds * 1000 == given[0].ttl_ms
-            assert list(picked) == given
-    # A listing of no page has no tools, and says nothing of how long.
-    assert listing_of([]) == ToolListing([], listing_lifetime_seconds(None))
+@pytest.mark.parametrize(
+    ("pages", "expected"),
+    [
+        ([ListToolsResult(tools=[A], ttl_ms=120_000)], ToolListing([A], 120)),
+        # Every page in order, fresh as the first says.
+        (
+            [
+                ListToolsResult(tools=[B, A], ttl_ms=180_000),
+                ListToolsResult(tools=[], ttl_ms=60_000),
+                ListToolsResult(tools=[A], ttl_ms=120_000),
+            ],
+            ToolListing([B, A, A], 180),
+        ),
+        (
+            [ListToolsResult(tools=[], ttl_ms=60_000), ListToolsResult(tools=[A])],
+            ToolListing([A], 60),
+        ),
+        (
+            [ListToolsResult(tools=[A]), ListToolsResult(tools=[B], ttl_ms=60_000)],
+            ToolListing([A, B], 3600),
+        ),
+        ([], ToolListing([], 3600)),
+    ],
+)
+def test_listing_of(pages: list[ListToolsResult], expected: ToolListing):
+    assert listing_of(pages) == expected

@@ -12,9 +12,9 @@ import logging
 import os
 
 import boto3
-from callback_logic import NOT_VERIFIED, VERIFIED, SignIn, read_request
+from callback_logic import NOT_VERIFIED, VERIFIED, SignIn, read_region, read_request
 
-AGENTCORE_REGION = os.environ.get("AGENTCORE_REGION", "us-west-2")
+AGENTCORE_REGION = read_region(os.environ)
 
 logger = logging.getLogger(__name__)
 

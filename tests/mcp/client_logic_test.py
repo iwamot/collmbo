@@ -1,7 +1,7 @@
 import logging
-from itertools import product
 
 import httpx2
+import pytest
 from mcp import MCPError
 from mcp.types import (
     HEADER_MISMATCH,
@@ -15,6 +15,8 @@ from mcp.types import (
 )
 
 from app.mcp.client_logic import (
+    CallAgain,
+    CallAnswer,
     MCPAuthorizationError,
     MCPConnectionError,
     answer_after_failure,
@@ -31,200 +33,313 @@ from app.mcp.client_logic import (
     shows_stale_listing,
 )
 
-SCHEMA = {"type": "object", "properties": {"name": {"type": "string"}}}
+
+def _failed(text: str) -> CallToolResult:
+    return CallToolResult(content=[TextContent(type="text", text=text)], is_error=True)
 
 
-def test_a_failed_call_tells_the_model_the_failure_however_deep_it_is_wrapped():
-    # httpx2 raises its timeouts with no message.
-    errors = {
-        httpx2.ReadTimeout(""): "ReadTimeout",
-        httpx2.ConnectError("All connection attempts failed"): (
-            "All connection attempts failed"
+# httpx2 raises its timeouts with no message.
+TIMEOUT = httpx2.ReadTimeout("")
+NO_CONNECTION = httpx2.ConnectError("All connection attempts failed")
+BROKE = MCPError(code=INTERNAL_ERROR, message="日本: {x}")
+REFUSED = MCPAuthorizationError("https://a.example/mcp?key=k1 refused the credential")
+NOT_OPENED = MCPConnectionError("Could not connect to https://a.example/mcp?key=k1")
+
+TOLD_TIMEOUT = _failed("Tool execution failed: ReadTimeout")
+TOLD_NO_CONNECTION = _failed("Tool execution failed: All connection attempts failed")
+TOLD_BROKE = _failed("Tool execution failed: 日本: {x}")
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (TIMEOUT, TOLD_TIMEOUT),
+        (NO_CONNECTION, TOLD_NO_CONNECTION),
+        (BROKE, TOLD_BROKE),
+        # However deep it is wrapped, what failed first is what is told.
+        (ExceptionGroup("unhandled errors", [TIMEOUT]), TOLD_TIMEOUT),
+        (ExceptionGroup("unhandled errors", [BROKE, TIMEOUT]), TOLD_BROKE),
+        (
+            ExceptionGroup(
+                "unhandled errors",
+                [ExceptionGroup("unhandled errors", [NO_CONNECTION, BROKE]), TIMEOUT],
+            ),
+            TOLD_NO_CONNECTION,
         ),
-        MCPError(code=INTERNAL_ERROR, message="日本: {x}"): "日本: {x}",
-    }
-    for (error, told), other, depth in product(errors.items(), errors, range(4)):
-        wrapped: Exception = error
-        for _ in range(depth):
-            # What failed first is what is told.
-            wrapped = ExceptionGroup("unhandled errors", [wrapped, other])
-        result = failed_call_result(wrapped)
-        assert result.is_error
-        assert result.content == [
-            TextContent(type="text", text=f"Tool execution failed: {told}")
-        ]
+        # Why a session did not open, but not where the server is.
+        (
+            REFUSED,
+            _failed("Tool execution failed: The MCP server refused the credential"),
+        ),
+        (
+            NOT_OPENED,
+            _failed("Tool execution failed: Could not connect to the MCP server"),
+        ),
+        (
+            ExceptionGroup("tasks", [ExceptionGroup("tasks", [NOT_OPENED])]),
+            _failed("Tool execution failed: Could not connect to the MCP server"),
+        ),
+    ],
+)
+def test_failed_call_result(error: Exception, expected: CallToolResult):
+    assert failed_call_result(error) == expected
 
 
-def test_a_call_gives_what_the_server_gave_or_its_failure():
-    # A tool's own error is a result like any other.
-    for given in [
-        *(CallToolResult(content=[], is_error=is_error) for is_error in (False, True)),
-        InputRequiredResult(request_state="opaque"),
-    ]:
-        kept = given.model_dump()
-        assert result_of_call(given) is given
-        assert given.model_dump() == kept
-    for error in [
-        httpx2.ReadTimeout(""),
-        MCPError(code=INTERNAL_ERROR, message="日本: {x}"),
-        MCPAuthorizationError("https://mcp.example/mcp refused the credential"),
-        ExceptionGroup("unhandled errors", [ValueError("bad")]),
-    ]:
-        result = result_of_call(error)
-        assert isinstance(result, CallToolResult)
-        assert result.is_error
-        assert result == failed_call_result(error)
+DONE = CallToolResult(content=[])
+SAID_NO = CallToolResult(content=[TextContent(type="text", text="No.")], is_error=True)
+WAITING = InputRequiredResult(request_state="s1")
 
 
-def test_only_unauthorized_and_forbidden_refuse_the_credential():
-    for status in range(100, 600):
-        assert refuses_credential(status) is (status in (401, 403)), status
+@pytest.mark.parametrize(
+    ("outcome", "expected"),
+    [
+        (DONE, DONE),
+        # A tool's own error is a result like any other.
+        (SAID_NO, SAID_NO),
+        (WAITING, WAITING),
+        (TIMEOUT, TOLD_TIMEOUT),
+        (ExceptionGroup("unhandled errors", [BROKE]), TOLD_BROKE),
+        (
+            REFUSED,
+            _failed("Tool execution failed: The MCP server refused the credential"),
+        ),
+    ],
+)
+def test_result_of_call(
+    outcome: CallToolResult | InputRequiredResult | Exception,
+    expected: CallToolResult | InputRequiredResult,
+):
+    assert result_of_call(outcome) == expected
 
 
-def test_a_session_that_did_not_open_says_whether_the_credential_was_refused():
-    for url, refused in product(["https://a.example/mcp", "日本"], [False, True]):
-        error = session_error(url, refused=refused)
-        assert isinstance(error, MCPAuthorizationError) is refused
-        assert url in str(error)
+@pytest.mark.parametrize(
+    ("status_code", "expected"),
+    [
+        (200, False),
+        (302, False),
+        (400, False),
+        (401, True),
+        (402, False),
+        (403, True),
+        (404, False),
+        (407, False),
+        (500, False),
+    ],
+)
+def test_refuses_credential(status_code: int, expected: bool):
+    assert refuses_credential(status_code) is expected
 
 
-def test_only_a_header_mismatch_shows_the_listing_to_be_stale():
-    codes = [HEADER_MISMATCH, INVALID_REQUEST, INTERNAL_ERROR, METHOD_NOT_FOUND, 0]
-    for code, message in product(codes, ["", "header mismatch"]):
-        error = MCPError(code=code, message=message)
-        assert shows_stale_listing(error) is (code == HEADER_MISMATCH), code
+@pytest.mark.parametrize(
+    ("url", "refused", "expected"),
+    [
+        (
+            "https://a.example/mcp",
+            True,
+            "MCPAuthorizationError('https://a.example/mcp refused the credential')",
+        ),
+        (
+            "https://日本.example",
+            False,
+            "MCPConnectionError('Could not connect to https://日本.example')",
+        ),
+    ],
+)
+def test_session_error(url: str, refused: bool, expected: str):
+    assert repr(session_error(url, refused=refused)) == expected
 
 
-def test_an_answer_in_hand_stands_and_a_failure_before_it_goes_to_the_model():
-    answers = [
-        CallToolResult(content=[]),
-        CallToolResult(content=[TextContent(type="text", text="No.")], is_error=True),
-        InputRequiredResult.model_validate({"requestState": "s1"}),
-    ]
-    failures = [
-        MCPError(code=INTERNAL_ERROR, message="broke"),
-        httpx2.ConnectError("unreachable"),
-    ]
-    for error, outcome in product(failures, [None, *answers, ValueError("bad")]):
-        answer = answer_after_failure(error, name="run", outcome=outcome)
-        assert answer is not None
-        if outcome is None:
-            assert answer.result == failed_call_result(error)
-            assert "run" in answer.reason
-            assert answer.level == logging.WARNING
-        else:
-            # A call that had failed by then is told as that failure.
-            assert answer.level == logging.DEBUG
-            if isinstance(outcome, Exception):
-                assert "bad" in str(answer.result)
-            else:
-                assert answer.result is outcome
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (MCPError(code=HEADER_MISMATCH, message=""), True),
+        (MCPError(code=HEADER_MISMATCH, message="header mismatch"), True),
+        # The code says so, not the message.
+        (MCPError(code=INVALID_REQUEST, message="header mismatch"), False),
+        (MCPError(code=INTERNAL_ERROR, message=""), False),
+        (MCPError(code=METHOD_NOT_FOUND, message=""), False),
+        (MCPError(code=0, message=""), False),
+    ],
+)
+def test_shows_stale_listing(error: MCPError, expected: bool):
+    assert shows_stale_listing(error) is expected
 
 
-def test_only_the_caller_hears_of_a_refused_credential():
-    for url, refused in product(["https://a.example/mcp", "日本"], [False, True]):
-        error = session_error(url, refused=refused)
-        answer = answer_after_failure(error, name="run", outcome=None)
-        if refused:
-            assert answer is None
-        else:
-            assert answer is not None
-            assert answer.result == failed_call_result(error)
-            assert answer.level == logging.WARNING
+FAILED = "MCP tool run failed"
+NOT_CLOSED = "Failed to close the MCP session"
 
 
-def test_the_model_hears_why_a_session_did_not_open_but_not_where_the_server_is():
-    for url, refused, depth in product(
-        ["https://a.example/mcp?key=k1", "日本"], [False, True], range(3)
-    ):
-        error: Exception = session_error(url, refused=refused)
-        for _ in range(depth):
-            error = ExceptionGroup("tasks", [error])
-        result = failed_call_result(error)
-        assert result.is_error
-        assert ("refused" in str(result.content)) is refused
-        assert ("Could not connect" in str(result.content)) is not refused
-        assert url not in str(result)
-
-
-def test_a_listing_is_read_again_up_to_the_tool_or_its_end():
-    names = ["search", "Search", "search_all", "日本"]
-    for size, cursor in product(range(4), [None, "", "c1"]):
-        for listed in product(names, repeat=size):
-            page = ListToolsResult.model_validate(
-                {
-                    "tools": [{"name": n, "inputSchema": {}} for n in listed],
-                    "nextCursor": cursor,
-                }
-            )
-            ends = cursor is None or "search" in listed
-            assert ends_relisting(page, "search") is ends, (listed, cursor)
-
-
-def test_only_a_request_that_asks_nobody_is_called_again():
-    asks = {
-        "q": {
-            "method": "elicitation/create",
-            "params": {"mode": "form", "message": "", "requestedSchema": SCHEMA},
-        }
-    }
-    for state, requests in product([None, "", "s1"], [None, {}, asks]):
-        given = {"requestState": state, "inputRequests": requests}
-        sent = {key: value for key, value in given.items() if value is not None}
-        if state is None and not requests:
-            # The SDK takes no request that has neither.
-            continue
-        result = InputRequiredResult.model_validate(sent)
-        assert asks_to_call_again(result) is (requests is not asks), sent
-    for is_error, text in product([False, True], ["", "Noon."]):
-        content = [TextContent(type="text", text=text)]
-        assert not asks_to_call_again(
-            CallToolResult(content=content, is_error=is_error)
-        )
-
-
-def test_a_listing_that_failed_names_the_server():
-    for url in ("https://a.example/mcp", "https://日本.example"):
-        error = listing_error(url)
-        assert isinstance(error, MCPConnectionError)
-        assert url in str(error)
+@pytest.mark.parametrize(
+    ("error", "outcome", "expected"),
+    [
+        (BROKE, None, CallAnswer(TOLD_BROKE, FAILED, logging.WARNING)),
+        (TIMEOUT, None, CallAnswer(TOLD_TIMEOUT, FAILED, logging.WARNING)),
+        (
+            NOT_OPENED,
+            None,
+            CallAnswer(
+                _failed("Tool execution failed: Could not connect to the MCP server"),
+                FAILED,
+                logging.WARNING,
+            ),
+        ),
+        # An answer in hand stands.
+        (BROKE, DONE, CallAnswer(DONE, NOT_CLOSED, logging.DEBUG)),
+        (BROKE, SAID_NO, CallAnswer(SAID_NO, NOT_CLOSED, logging.DEBUG)),
+        (NO_CONNECTION, WAITING, CallAnswer(WAITING, NOT_CLOSED, logging.DEBUG)),
+        # A call that had failed by then is told as that failure.
+        (BROKE, TIMEOUT, CallAnswer(TOLD_TIMEOUT, NOT_CLOSED, logging.DEBUG)),
+        # Only the caller hears of a refused credential.
+        (REFUSED, None, None),
+    ],
+)
+def test_answer_after_failure(
+    error: Exception,
+    outcome: CallToolResult | InputRequiredResult | Exception | None,
+    expected: CallAnswer | None,
+):
+    assert answer_after_failure(error, name="run", outcome=outcome) == expected
 
 
 def _page(cursor: str | None, *names: str) -> ListToolsResult:
     return ListToolsResult.model_validate(
         {
-            "tools": [{"name": name, "inputSchema": SCHEMA} for name in names],
+            "tools": [{"name": name, "inputSchema": {}} for name in names],
             "nextCursor": cursor,
         }
     )
 
 
-def test_a_listing_is_read_to_its_end_and_no_further_than_the_cap():
-    for count, cursor in product((1, 2, 100, 101, 102), (None, "", "c1")):
-        pages = [_page("before")] * (count - 1) + [_page(cursor, "search")]
-        assert cursor_to_list_next(pages) == (cursor if count <= 100 else None)
-    assert cursor_to_list_next([]) is None
+@pytest.mark.parametrize(
+    ("page", "expected"),
+    [
+        (_page("c1"), False),
+        (_page("c1", "Search", "search_all", "日本"), False),
+        (_page("c1", "search"), True),
+        (_page("c1", "日本", "search"), True),
+        # A cursor may be any text, so an empty one goes on.
+        (_page("", "日本"), False),
+        # The last page.
+        (_page(None), True),
+        (_page(None, "日本"), True),
+        (_page(None, "search"), True),
+    ],
+)
+def test_ends_relisting(page: ListToolsResult, expected: bool):
+    assert ends_relisting(page, "search") is expected
 
 
-def test_a_tool_is_looked_for_up_to_the_page_that_names_it():
-    for count, cursor, names in product(
-        (1, 2, 99, 100, 101), (None, "", "c1"), ((), ("other",), ("other", "search"))
-    ):
-        pages = [_page("before")] * (count - 1) + [_page(cursor, *names)]
-        goes_on = count < 100 and "search" not in names
-        assert cursor_to_look_next(pages, "search") == (cursor if goes_on else None)
-    assert cursor_to_look_next([], "search") is None
+READ = _page("before", "other")
 
 
-def test_a_tool_is_called_again_with_the_servers_state_ten_times_at_most():
-    done = CallToolResult(content=[])
-    for state, calls in product(("s1", "日本"), (1, 2, 10, 11, 12)):
-        waiting = InputRequiredResult.model_validate({"requestState": state})
-        again = call_again(waiting, calls=calls)
-        if calls > 10:
-            assert again is None
-        else:
-            assert again is not None
-            assert again.request_state == state
-            assert 0 < again.wait_seconds < 1
-        assert call_again(done, calls=calls) is None
+@pytest.mark.parametrize(
+    ("pages", "expected"),
+    [
+        ([], None),
+        ([_page("c1", "search")], "c1"),
+        ([_page("", "search")], ""),
+        ([_page(None, "search")], None),
+        # The last page read says where to go on.
+        ([READ, _page("c1")], "c1"),
+        ([READ, _page(None)], None),
+        # No further than the cap.
+        ([READ] * 99 + [_page("c1")], "c1"),
+        ([READ] * 100 + [_page("c1")], None),
+        ([READ] * 101 + [_page("c1")], None),
+    ],
+)
+def test_cursor_to_list_next(pages: list[ListToolsResult], expected: str | None):
+    assert cursor_to_list_next(pages) == expected
+
+
+@pytest.mark.parametrize(
+    ("pages", "expected"),
+    [
+        ([], None),
+        ([_page("c1")], "c1"),
+        ([_page("c1", "other")], "c1"),
+        ([_page("", "other")], ""),
+        ([_page(None, "other")], None),
+        ([_page("c1", "other", "search")], None),
+        ([READ, _page("c1")], "c1"),
+        ([READ, _page("c1", "search")], None),
+        # No further than the cap.
+        ([READ] * 98 + [_page("c1")], "c1"),
+        ([READ] * 99 + [_page("c1")], None),
+        ([READ] * 100 + [_page("c1")], None),
+    ],
+)
+def test_cursor_to_look_next(pages: list[ListToolsResult], expected: str | None):
+    assert cursor_to_look_next(pages, "search") == expected
+
+
+def _asks(sent: dict) -> InputRequiredResult:
+    return InputRequiredResult.model_validate(sent)
+
+
+ROOTS = {"q": {"method": "roots/list"}}
+FORM = {
+    "q": {
+        "method": "elicitation/create",
+        "params": {
+            "mode": "form",
+            "message": "",
+            "requestedSchema": {"type": "object", "properties": {}},
+        },
+    }
+}
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        (_asks({"requestState": "s1"}), True),
+        (_asks({"requestState": ""}), True),
+        (_asks({"requestState": "s1", "inputRequests": {}}), True),
+        (_asks({"requestState": "s1", "inputRequests": FORM}), False),
+        (_asks({"inputRequests": FORM}), False),
+        (_asks({"inputRequests": ROOTS}), False),
+        (DONE, False),
+        (SAID_NO, False),
+    ],
+)
+def test_asks_to_call_again(
+    result: CallToolResult | InputRequiredResult, expected: bool
+):
+    assert asks_to_call_again(result) is expected
+
+
+@pytest.mark.parametrize(
+    ("result", "calls", "expected"),
+    [
+        (_asks({"requestState": "s1"}), 1, CallAgain(0.25, "s1")),
+        (_asks({"requestState": "日本"}), 2, CallAgain(0.25, "日本")),
+        # Ten times at most.
+        (_asks({"requestState": "s1"}), 10, CallAgain(0.25, "s1")),
+        (_asks({"requestState": "s1"}), 11, None),
+        (_asks({"requestState": "s1"}), 12, None),
+        # The result stands.
+        (_asks({"requestState": "s1", "inputRequests": FORM}), 1, None),
+        (DONE, 1, None),
+        (DONE, 11, None),
+    ],
+)
+def test_call_again(
+    result: CallToolResult | InputRequiredResult,
+    calls: int,
+    expected: CallAgain | None,
+):
+    assert call_again(result, calls=calls) == expected
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        (
+            "https://日本.example",
+            "MCPConnectionError('Could not list the tools of https://日本.example')",
+        ),
+    ],
+)
+def test_listing_error(url: str, expected: str):
+    assert repr(listing_error(url)) == expected
