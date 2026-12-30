@@ -6,15 +6,18 @@ import asyncio
 import logging
 import os
 import time
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 
 from cobito import FileOutput
 from mcp.types import InputRequiredResult, InputResponses
 
 from app.attempt import attempt
-from app.mcp.cache_logic import SHORTEST_LISTING_SECONDS, cache_partition
+from app.background import in_background
+from app.mcp.cache_logic import SHORTEST_LISTING_SECONDS
 from app.mcp.client_logic import MCPAuthorizationError, failed_call_result
 from app.mcp.client_service import call_tool, list_all_tools
-from app.mcp.config_service import get_bearer_servers, get_no_auth_servers
+from app.mcp.config_service import get_mcp_config
 from app.mcp.oauth_calls_service import refresh_oauth_mcp_tools
 from app.mcp.shared_tools_logic import (
     LoadedTools,
@@ -23,6 +26,7 @@ from app.mcp.shared_tools_logic import (
     ServerWithoutToken,
     list_loaded_tools,
     loaded_tools,
+    no_tools_without_token,
     servers_to_load,
 )
 from app.mcp.tools_logic import render_call_result
@@ -59,18 +63,16 @@ async def load_server(due: ServerToLoad | ServerWithoutToken, *, now: float) -> 
             "Skipping bearer MCP server %s: its token env var is not set",
             due.server["name"],
         )
-        _loaded[due.key] = loaded_tools(due, None, now=now)
+        _loaded[due.key] = no_tools_without_token(now)
         return
     url = due.server["url"]
     headers = due.headers
     listing = await attempt(
-        lambda: list_all_tools(
-            url, headers, cache_partition(due.key[0], due.server["name"], None)
-        ),
-        failure=f"Failed to load MCP tools from {url}",
+        lambda: list_all_tools(url, headers, due.partition),
+        failure="Failed to load MCP tools from %s",
+        about=[url],
     )
-    given = None if isinstance(listing, Exception) else listing
-    _loaded[due.key] = loaded_tools(due, given, now=now)
+    _loaded[due.key] = loaded_tools(due.key, listing, now=now)
 
 
 async def load_shared_mcp_tools() -> None:
@@ -79,9 +81,10 @@ async def load_shared_mcp_tools() -> None:
     bearer) whose listings have gone stale, or were never loaded.
     """
     now = time.monotonic()
+    config = get_mcp_config()
     for due in servers_to_load(
-        no_auth_servers=get_no_auth_servers(),
-        bearer_servers=get_bearer_servers(),
+        no_auth_servers=config["no_auth_servers"],
+        bearer_servers=config["bearer_servers"],
         loaded=_loaded,
         now=now,
         env=os.environ,
@@ -89,26 +92,23 @@ async def load_shared_mcp_tools() -> None:
         await load_server(due, now=now)
 
 
-async def start_shared_mcp_tools_refresh_loop() -> asyncio.Task[None]:
+async def refresh_tools_for_good() -> None:
     """
-    Load the MCP tools, then keep them fresh in the background.
-
-    Each check fetches only the listings that have gone stale: the shared
-    servers', and those of every user's live OAuth session.
-
-    Returns:
-        asyncio.Task[None]: The refresh loop, for the caller to cancel on
-            shutdown.
+    Fetch again the listings that have gone stale, for as long as this runs:
+    the shared servers', and those of every user's live OAuth session.
     """
+    while True:
+        await asyncio.sleep(REFRESH_CHECK_SECONDS)
+        await load_shared_mcp_tools()
+        await refresh_oauth_mcp_tools()
+
+
+@asynccontextmanager
+async def mcp_tools_kept_fresh() -> AsyncGenerator[None]:
+    """Have the MCP tools loaded, and kept fresh while the body runs."""
     await load_shared_mcp_tools()
-
-    async def refresh_loop() -> None:
-        while True:
-            await asyncio.sleep(REFRESH_CHECK_SECONDS)
-            await load_shared_mcp_tools()
-            await refresh_oauth_mcp_tools()
-
-    return asyncio.create_task(refresh_loop(), name="shared-mcp-tools-refresh")
+    async with in_background(refresh_tools_for_good(), name="mcp-tools-refresh"):
+        yield
 
 
 async def process_shared_mcp_tool_call(

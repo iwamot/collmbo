@@ -1,10 +1,11 @@
 import json
+import re
 from collections.abc import Callable
 from copy import deepcopy
 from itertools import combinations, permutations, product
 
 import pytest
-from cobito import CONVERSE_FORMATS, FileToFetch, Modality, reply_payload_bytes
+from cobito import CONVERSE_FORMATS, FileToFetch, Masks, Modality, reply_payload_bytes
 from litellm.litellm_core_utils.prompt_templates.factory import (
     BedrockImageProcessor,
 )
@@ -14,6 +15,7 @@ from app.message_logic import (
     FILE_BLOCK_OVERHEAD_BYTES,
     FileBlock,
     _file_items_of,
+    _filled_in,
     build_assistant_message,
     build_conversation_messages,
     build_file_block,
@@ -22,8 +24,7 @@ from app.message_logic import (
     build_system_message,
     build_tool_message,
     build_user_message,
-    maybe_redact_string,
-    redaction,
+    masks_to_apply,
     with_cache_points,
 )
 
@@ -88,6 +89,25 @@ def test_a_tool_message_answers_its_call():
         }
 
 
+def test_a_prompt_with_braces_of_its_own_is_kept_as_written():
+    for braces, bot in product(
+        (
+            '{"a": 1}',
+            "{",
+            "}",
+            "{}",
+            "{0}",
+            "{x}",
+            "{bot_user_id.x}",
+            "{bot_user_id!z}",
+        ),
+        ("U12345", None),
+    ):
+        assert _filled_in(f"{{bot_user_id}} {braces}", bot) == f"{bot} {braces}"
+    # Doubled, a brace stands for one.
+    assert _filled_in("{{x}} {bot_user_id}", "U1") == "{x} U1"
+
+
 # --- redaction --------------------------------------------------------------------
 
 EMAIL = "test@example.com"
@@ -109,42 +129,38 @@ def _redacted_cases():
             becomes = {word: replacement for word, (_, replacement) in chosen}
             for words in product(WORDS, repeat=3):
                 masked = " ".join(becomes.get(word, word) for word in words)
-                yield [pattern for _, pattern in chosen], " ".join(words), masked
+                yield (
+                    [(re.compile(p), mask) for _, (p, mask) in chosen],
+                    " ".join(words),
+                    masked,
+                )
+
+
+def _read(text: str, masks: Masks) -> str:
+    """What the model reads of what the bot said."""
+    return build_reply_text(
+        {"user": BOT, "text": text}, BOT, masks=masks, display_names={}
+    )
 
 
 def test_each_pattern_masks_what_it_finds_and_nothing_when_redaction_is_off():
     for patterns, text, masked in _redacted_cases():
         given = list(patterns)
-        for enabled in (False, True):
-            assert maybe_redact_string(
-                input_string=text, patterns=patterns, redaction_enabled=enabled
-            ) == (masked if enabled else text), (patterns, text)
+        for enabled, read in ((False, text), (True, masked)):
+            masks = masks_to_apply(patterns, enabled=enabled)
+            assert _read(text, masks) == read.strip(), (patterns, text)
         assert patterns == given
     # The patterns are applied in order, each to what the one before left.
     for order, left in (
         ([("one", "two"), ("two", "3")], "3 3"),
         ([("two", "3"), ("one", "two")], "two 3"),
     ):
-        assert (
-            maybe_redact_string(
-                input_string="one two", patterns=order, redaction_enabled=True
-            )
-            == left
-        )
-
-
-def test_the_function_made_masks_what_the_patterns_find_only_when_enabled():
-    for patterns, text, masked in _redacted_cases():
-        assert redaction(patterns, enabled=True)(text) == masked, (patterns, text)
-        assert redaction(patterns, enabled=False)(text) == text
+        masks = [(re.compile(pattern), mask) for pattern, mask in order]
+        assert _read("one two", masks) == left
 
 
 def _masked_by_default(name: str, text: str) -> str:
-    return maybe_redact_string(
-        input_string=text,
-        patterns=[(DEFAULT_REDACT_PATTERNS[name], "[X]")],
-        redaction_enabled=True,
-    )
+    return _read(text, [(re.compile(DEFAULT_REDACT_PATTERNS[name]), "[X]")])
 
 
 def test_the_default_email_pattern_masks_the_whole_address():
@@ -263,7 +279,10 @@ def test_a_reply_is_read_whole_behind_its_speaker_with_its_words_masked():
         ("U0BBB", "@secret: "),
         ("UBOT", ""),
     ]
-    patterns = [(r"\b[\w.]+@[\w.]+\b", "[EMAIL]"), ("secret", "[S]")]
+    patterns = [
+        (re.compile(r"\b[\w.]+@[\w.]+\b"), "[EMAIL]"),
+        (re.compile("secret"), "[S]"),
+    ]
     words = [
         ("plan", "plan"),
         ("a@example.com", "[EMAIL]"),
@@ -277,8 +296,7 @@ def test_a_reply_is_read_whole_behind_its_speaker_with_its_words_masked():
         text = build_reply_text(
             reply,
             "UBOT",
-            redact_patterns=patterns,
-            redaction_enabled=enabled,
+            masks=masks_to_apply(patterns, enabled=enabled),
             display_names=names,
         )
         assert text == speaker + read(masked if enabled else word), reply
@@ -296,8 +314,7 @@ def test_a_mention_is_read_as_the_name_of_who_is_mentioned():
         text = build_reply_text(
             reply,
             "UBOT",
-            redact_patterns=[],
-            redaction_enabled=False,
+            masks=(),
             display_names={"U0AAA": "iwamot"},
         )
         assert text == f"@U123: @{name} list", reply
@@ -375,8 +392,7 @@ def test_a_thread_is_given_in_order_without_what_the_bot_posted_last():
                 replies,
                 BOT,
                 file_blocks_by_id=FILES,
-                redact_patterns=[],
-                redaction_enabled=False,
+                masks=(),
                 display_names={"U0AAA": "iwamot"},
             )
             kept = list(picked)
@@ -399,8 +415,7 @@ def test_without_a_bot_id_nothing_is_taken_for_the_bots():
                 [reply for reply, _ in picked],
                 None,
                 file_blocks_by_id={},
-                redact_patterns=[],
-                redaction_enabled=False,
+                masks=(),
                 display_names={"U0AAA": "iwamot"},
             ) == [m for _, text in picked for m in _user(_said(text))]
 
@@ -454,8 +469,7 @@ def test_the_model_is_given_the_prompt_and_then_the_thread_as_the_settings_say()
             file_blocks=FILES,
             display_names={"U0AAA": "iwamot"},
             system_prompt_template="You are <@{bot_user_id}>.",
-            redact_patterns=[("42", "[CODE]")],
-            redaction_enabled=redacts,
+            masks=[(re.compile("42"), "[CODE]")] if redacts else (),
             prompt_caching_enabled=enabled,
             prompt_caching_ttl=ttl,
         )
@@ -519,7 +533,7 @@ def test_a_reply_adds_to_the_payload_what_cobito_estimates_it_at(names: dict[str
     # estimate may add a fixed allowance, which must leave room for the
     # separator before the next message, but must not drift with what the
     # reply says.
-    patterns = [("o", "[O]")]
+    masks = [(re.compile("o"), "[O]")]
     allowances: dict[str, set[int]] = {"user": set(), "assistant": set()}
     for user, said in product(("U0AAA", "U0AAAAAAAAA", BOT), ESTIMATED):
         reply = {"user": user, **said}
@@ -533,15 +547,14 @@ def test_a_reply_adds_to_the_payload_what_cobito_estimates_it_at(names: dict[str
             thread,
             BOT,
             file_blocks_by_id={},
-            redact_patterns=patterns,
-            redaction_enabled=True,
+            masks=masks,
             display_names=names,
         )[1]
         estimate = reply_payload_bytes(
             reply,
             bot_user_id=BOT,
             display_names=names,
-            rewrite=lambda text: text.replace("o", "[O]"),
+            masks=masks,
         )
         # As LiteLLM encodes it.
         allowances[message["role"]].add(estimate - len(json.dumps(message)))
@@ -595,6 +608,21 @@ def test_every_format_reaches_bedrock_as_what_it_is_within_the_overhead_allowed(
                 len(json.dumps(sent)) - len(data) + len(", ")
                 <= FILE_BLOCK_OVERHEAD_BYTES
             ), format_
+
+
+def test_a_format_nobody_knows_is_sent_as_plain_bytes():
+    for modality, name in product(("image", "document", "video"), ("png", "a.xyz")):
+        selection = FileToFetch(
+            file_id="F1",
+            url="https://files.slack.com/F1",
+            modality=modality,
+            format="xyz",
+            name=name,
+            editable=False,
+        )
+        block = build_file_block(selection, data_base64="AAAA")
+        assert block.modality == modality
+        assert "data:application/octet-stream;base64,AAAA" in json.dumps(block.item)
 
 
 def test_a_replys_files_are_parted_into_documents_and_media_in_order():

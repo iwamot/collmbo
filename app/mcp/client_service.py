@@ -24,7 +24,7 @@ person, so that is refused.
 import asyncio
 import logging
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 
 import httpx2
@@ -36,25 +36,27 @@ from mcp.client import (
 )
 from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 from mcp.types import (
+    INVALID_REQUEST,
     CallToolResult,
+    ElicitRequestParams,
+    ErrorData,
     InputRequiredResult,
     InputResponses,
-    Tool,
 )
 
 from app.attempt import attempt
 from app.mcp.cache_logic import (
-    UNHINTED_LISTING_SECONDS,
+    UNHINTED_LISTING_MS,
     ToolListing,
-    listing_lifetime_seconds,
-    stated_ttl_ms,
+    listing_of,
 )
 from app.mcp.client_logic import (
     MCPConnectionError,
     answer_after_failure,
-    asks_to_call_again,
-    ends_relisting,
-    refuse_elicitation,
+    call_again,
+    cursor_to_list_next,
+    cursor_to_look_next,
+    listing_error,
     refuses_credential,
     result_of_call,
     session_error,
@@ -62,15 +64,6 @@ from app.mcp.client_logic import (
 )
 
 logger = logging.getLogger(__name__)
-
-# A server can ask to be called again with nothing but its state, to finish
-# work it has started. Collmbo does so after a short wait, this many times.
-STATE_ONLY_ROUNDS = 10
-STATE_ONLY_WAIT_SECONDS = 0.25
-
-# How many pages of a listing are read before giving up on one that never
-# ends.
-LISTING_PAGE_CAP = 100
 
 # The listings of every server Collmbo talks to, kept between sessions.
 _LISTINGS = InMemoryResponseCacheStore()
@@ -83,6 +76,19 @@ class _LatestAnswer:
     # Whether it refused the credential; a request that then fails without an
     # answer was not refused.
     refused: bool = False
+
+
+async def refuse_elicitation(context: object, params: ElicitRequestParams) -> ErrorData:
+    """
+    Refuse a server that asks for the user's input in the middle of a call.
+
+    Declaring an elicitation callback is what tells servers Collmbo takes
+    elicitations; it is only called by a server that asks mid-call.
+    """
+    return ErrorData(
+        code=INVALID_REQUEST,
+        message="Collmbo asks for input only between calls (protocol 2026-07-28)",
+    )
 
 
 @asynccontextmanager
@@ -108,7 +114,7 @@ async def _connect(
         store=_LISTINGS,
         partition=partition,
         target_id=url,
-        default_ttl_ms=UNHINTED_LISTING_SECONDS * 1000,
+        default_ttl_ms=UNHINTED_LISTING_MS,
     )
 
     async def forget_refusal(_: httpx2.Request) -> None:
@@ -158,16 +164,14 @@ async def _open_session(
         MCPConnectionError: If the session could not be opened otherwise.
     """
     latest = _LatestAnswer()
-    opened = False
-    try:
-        async with _connect(url, headers, partition, latest) as client:
-            opened = True
-            yield client
-    except Exception as err:
-        error = session_error(url, opened=opened, refused=latest.refused)
-        if error is None:
-            raise
-        raise error from err
+    async with AsyncExitStack() as session:
+        try:
+            client = await session.enter_async_context(
+                _connect(url, headers, partition, latest)
+            )
+        except Exception as err:
+            raise session_error(url, refused=latest.refused) from err
+        yield client
 
 
 async def list_all_tools(
@@ -195,30 +199,21 @@ async def list_all_tools(
     try:
         async with _open_session(url, headers, partition) as client:
             # The first page is served from the cache while it is fresh.
-            first = await client.list_tools()
-            tools: list[Tool] = list(first.tools)
-            cursor = first.next_cursor
-            for _ in range(LISTING_PAGE_CAP):
-                if cursor is None:
-                    break
-                page = await client.list_tools(cursor=cursor)
-                tools.extend(page.tools)
-                cursor = page.next_cursor
-            return ToolListing(tools, listing_lifetime_seconds(stated_ttl_ms(first)))
+            pages = [await client.list_tools()]
+            while (cursor := cursor_to_list_next(pages)) is not None:
+                pages.append(await client.list_tools(cursor=cursor))
+            return listing_of(pages)
     except MCPConnectionError:
         raise
     except Exception as err:
-        raise MCPConnectionError(f"Could not list the tools of {url}") from err
+        raise listing_error(url) from err
 
 
 async def _relist(client: Client, name: str) -> None:
     """Fetch the listing again, bypassing the cache, up to the page naming the tool."""
-    cursor: str | None = None
-    for _ in range(LISTING_PAGE_CAP):
-        page = await client.list_tools(cursor=cursor, cache_mode="refresh")
-        if ends_relisting(page, name):
-            return
-        cursor = page.next_cursor
+    pages = [await client.list_tools(cache_mode="refresh")]
+    while (cursor := cursor_to_look_next(pages, name)) is not None:
+        pages.append(await client.list_tools(cursor=cursor, cache_mode="refresh"))
 
 
 async def _send_call(
@@ -266,11 +261,11 @@ async def _call_until_answered(
     # into headers; the cache usually serves it.
     await client.list_tools()
     result = await _send_call(client, name, arguments, input_responses, request_state)
-    for _ in range(STATE_ONLY_ROUNDS):
-        if not asks_to_call_again(result):
-            break
-        await asyncio.sleep(STATE_ONLY_WAIT_SECONDS)
-        result = await _send_call(client, name, arguments, None, result.request_state)
+    calls = 1
+    while (again := call_again(result, calls=calls)) is not None:
+        await asyncio.sleep(again.wait_seconds)
+        result = await _send_call(client, name, arguments, None, again.request_state)
+        calls += 1
     return result
 
 
@@ -314,13 +309,12 @@ async def call_tool(
                 lambda: _call_until_answered(
                     client, name, arguments, input_responses, request_state
                 ),
-                failure=f"MCP tool {name} failed",
+                failure="MCP tool %s failed",
+                about=[name],
             )
             return result_of_call(outcome)
     except Exception as err:
-        # What is in hand is the answer, unless the session never got that far.
-        result = None if outcome is None else result_of_call(outcome)
-        answer = answer_after_failure(err, name=name, result=result)
+        answer = answer_after_failure(err, name=name, outcome=outcome)
         if answer is None:
             raise
         logger.log(answer.level, answer.reason, exc_info=True)

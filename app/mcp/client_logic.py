@@ -3,16 +3,14 @@ Pure logic for calling the tools of MCP servers.
 """
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TypeGuard
 
 from mcp import MCPError
 from mcp.types import (
     HEADER_MISMATCH,
-    INVALID_REQUEST,
     CallToolResult,
-    ElicitRequestParams,
-    ErrorData,
     InputRequiredResult,
     ListToolsResult,
     TextContent,
@@ -20,6 +18,15 @@ from mcp.types import (
 
 # The statuses with which a server refuses the credential a request carries.
 REFUSED_STATUSES = frozenset({401, 403})
+
+# A server can ask to be called again with nothing but its state, to finish
+# work it has started. Collmbo does so after a short wait, this many times.
+STATE_ONLY_ROUNDS = 10
+STATE_ONLY_WAIT_SECONDS = 0.25
+
+# How many pages of a listing are read before giving up on one that never
+# ends.
+LISTING_PAGE_CAP = 100
 
 
 class MCPConnectionError(Exception):
@@ -35,23 +42,17 @@ def refuses_credential(status_code: int) -> bool:
     return status_code in REFUSED_STATUSES
 
 
-def session_error(
-    url: str, *, opened: bool, refused: bool
-) -> MCPConnectionError | None:
+def session_error(url: str, *, refused: bool) -> MCPConnectionError:
     """
-    Read a failure of a session as that of opening it, if it is.
+    Say what is raised for a session that did not open.
 
     Args:
         url (str): The MCP server URL.
-        opened (bool): Whether the session had opened.
         refused (bool): Whether the server refused the credential.
 
     Returns:
-        MCPConnectionError | None: The error, MCPAuthorizationError when
-            refused; None when what failed is what the open session was for.
+        MCPConnectionError: The error, MCPAuthorizationError when refused.
     """
-    if opened:
-        return None
     if refused:
         return MCPAuthorizationError(f"{url} refused the credential")
     return MCPConnectionError(f"Could not connect to {url}")
@@ -81,7 +82,10 @@ class CallAnswer:
 
 
 def answer_after_failure(
-    error: Exception, *, name: str, result: CallToolResult | InputRequiredResult | None
+    error: Exception,
+    *,
+    name: str,
+    outcome: CallToolResult | InputRequiredResult | Exception | None,
 ) -> CallAnswer | None:
     """
     Decide what a tool call gives when its session failed.
@@ -89,8 +93,8 @@ def answer_after_failure(
     Args:
         error (Exception): What the session failed with.
         name (str): The tool's name.
-        result (CallToolResult | InputRequiredResult | None): The server's
-            answer, if it came before the failure.
+        outcome (CallToolResult | InputRequiredResult | Exception | None): How
+            calling the tool went, if that was known before the failure.
 
     Returns:
         CallAnswer | None: The answer in hand, or else the failure for the
@@ -99,7 +103,7 @@ def answer_after_failure(
     """
     if isinstance(error, MCPAuthorizationError):
         return None
-    if result is None:
+    if outcome is None:
         # A request failing on the open session surfaces once the session is
         # closed, rather than where it was awaited.
         return CallAnswer(
@@ -110,7 +114,9 @@ def answer_after_failure(
     # has already run. No request that fails leads here, as none is sent once
     # the answer has come and the SDK logs a close it could not make; this is
     # for whatever else closing may raise.
-    return CallAnswer(result, "Failed to close the MCP session", logging.DEBUG)
+    return CallAnswer(
+        result_of_call(outcome), "Failed to close the MCP session", logging.DEBUG
+    )
 
 
 def ends_relisting(page: ListToolsResult, name: str) -> bool:
@@ -127,6 +133,47 @@ def ends_relisting(page: ListToolsResult, name: str) -> bool:
     return page.next_cursor is None or any(tool.name == name for tool in page.tools)
 
 
+def cursor_to_list_next(pages: Sequence[ListToolsResult]) -> str | None:
+    """
+    Say which page of a listing to read next.
+
+    Args:
+        pages (Sequence[ListToolsResult]): The pages read.
+
+    Returns:
+        str | None: The page's cursor; None when no page was read, the listing is at its end, or
+            goes on past what is read of one.
+    """
+    if not pages or len(pages) > LISTING_PAGE_CAP:
+        return None
+    return pages[-1].next_cursor
+
+
+def cursor_to_look_next(pages: Sequence[ListToolsResult], name: str) -> str | None:
+    """
+    Say on which page of a listing to look next for a tool to call.
+
+    Args:
+        pages (Sequence[ListToolsResult]): The pages read.
+        name (str): The tool.
+
+    Returns:
+        str | None: The page's cursor; None when no page was read, the last
+            one names the tool, or no more is to be read.
+    """
+    if not pages or len(pages) >= LISTING_PAGE_CAP or ends_relisting(pages[-1], name):
+        return None
+    return pages[-1].next_cursor
+
+
+@dataclass(frozen=True)
+class CallAgain:
+    """How to call a tool again."""
+
+    wait_seconds: float
+    request_state: str | None
+
+
 def asks_to_call_again(
     result: CallToolResult | InputRequiredResult,
 ) -> TypeGuard[InputRequiredResult]:
@@ -140,6 +187,24 @@ def asks_to_call_again(
         bool: True for a request for input that asks nobody anything.
     """
     return isinstance(result, InputRequiredResult) and not result.input_requests
+
+
+def call_again(
+    result: CallToolResult | InputRequiredResult, *, calls: int
+) -> CallAgain | None:
+    """
+    Decide whether to call a tool again with nothing but the server's state.
+
+    Args:
+        result (CallToolResult | InputRequiredResult): What the last call gave.
+        calls (int): How many calls were made.
+
+    Returns:
+        CallAgain | None: How to; None when the result stands.
+    """
+    if calls > STATE_ONLY_ROUNDS or not asks_to_call_again(result):
+        return None
+    return CallAgain(STATE_ONLY_WAIT_SECONDS, result.request_state)
 
 
 def failed_call_result(error: BaseException) -> CallToolResult:
@@ -182,14 +247,14 @@ def result_of_call(
     return outcome
 
 
-async def refuse_elicitation(context: object, params: ElicitRequestParams) -> ErrorData:
+def listing_error(url: str) -> MCPConnectionError:
     """
-    Refuse a server that asks for the user's input in the middle of a call.
+    Say that a server's tools could not be listed.
 
-    Declaring an elicitation callback is what tells servers Collmbo takes
-    elicitations; it is only called by a server that asks mid-call.
+    Args:
+        url (str): The server.
+
+    Returns:
+        MCPConnectionError: What to raise.
     """
-    return ErrorData(
-        code=INVALID_REQUEST,
-        message="Collmbo asks for input only between calls (protocol 2026-07-28)",
-    )
+    return MCPConnectionError(f"Could not list the tools of {url}")

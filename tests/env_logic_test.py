@@ -1,30 +1,29 @@
-import logging
 import re
 from dataclasses import replace
 from itertools import combinations, product
-
-import pytest
 
 from app.env_logic import (
     DEFAULT_REDACT_PATTERNS,
     DEFAULT_SYSTEM_PROMPT_TEMPLATE,
     DEFAULT_VECTOR_STORE_TOOL_DESCRIPTION,
     Env,
-    _get_bool,
-    _get_float,
-    _get_log_level,
-    _get_names,
-    _get_pattern,
-    _get_positive_float,
-    _get_positive_int,
-    _get_queue_url,
-    _get_str,
-    _refuse_renamed_settings,
+    _all_mistakes,
+    _count,
+    _log_level,
+    _names,
+    _number,
+    _pattern,
+    _positive_number,
+    _queue_url,
+    _renamed_settings,
+    _switch,
     load_env,
     require_env,
 )
 
 QUEUE_URL = "https://sqs.ap-northeast-1.amazonaws.com/123456789012/collmbo.fifo"
+LOG_LEVELS = ("DEBUG", "INFO", "WARNING")
+PATTERNS = {name: re.compile(p) for name, p in DEFAULT_REDACT_PATTERNS.items()}
 DEFAULTS = Env(
     system_prompt_template=DEFAULT_SYSTEM_PROMPT_TEMPLATE,
     llm_model="gpt-5.5",
@@ -45,7 +44,7 @@ DEFAULTS = Env(
     prompt_caching_enabled=False,
     prompt_caching_ttl=None,
     redaction_enabled=False,
-    redact_patterns=DEFAULT_REDACT_PATTERNS,
+    redact_patterns=PATTERNS,
     sqs_queue_url=None,
     file_bucket=None,
     paused_run_bucket=None,
@@ -105,7 +104,7 @@ SETTINGS: dict[str, tuple[str, list[tuple[str, object]], list[tuple[str, str]]]]
     "FILE_INPUT_MODALITIES": (
         "file_input_modalities",
         [("image", ("image",)), ("image,document", ("image", "document"))],
-        [("audio", "contains")],
+        [("audio", "unsupported modality 'audio'")],
     ),
     "TOOLS_MODULE_NAME": ("tools_module_name", TEXT, []),
     "VECTOR_STORE_IDS": ("vector_store_ids", TEXT, []),
@@ -128,7 +127,7 @@ SETTINGS: dict[str, tuple[str, list[tuple[str, object]], list[tuple[str, str]]]]
     **{
         name: (
             "redact_patterns",
-            [(r"secret-\d+", DEFAULT_REDACT_PATTERNS | {name: r"secret-\d+"})],
+            [(r"secret-\d+", PATTERNS | {name: re.compile(r"secret-\d+")})],
             [("(", "is not a valid regular expression")],
         )
         for name in DEFAULT_REDACT_PATTERNS
@@ -136,10 +135,14 @@ SETTINGS: dict[str, tuple[str, list[tuple[str, object]], list[tuple[str, str]]]]
 }
 
 
+def _load(environ: dict[str, str]) -> Env | ValueError:
+    return load_env(environ, log_levels=LOG_LEVELS)
+
+
 def test_a_setting_fills_its_own_field_and_the_others_keep_their_defaults():
     # An empty value counts as unset.
-    assert load_env({}) == DEFAULTS
-    assert load_env(dict.fromkeys(SETTINGS, "")) == DEFAULTS
+    assert _load({}) == DEFAULTS
+    assert _load(dict.fromkeys(SETTINGS, "")) == DEFAULTS
     for one, other in combinations(SETTINGS, 2):
         (field, values, _), (other_field, other_values, _) = (
             SETTINGS[one],
@@ -150,20 +153,32 @@ def test_a_setting_fills_its_own_field_and_the_others_keep_their_defaults():
         for (text, value), (other_text, other_value) in product(values, other_values):
             environ = {"PATH": "/bin", one: text, other: other_text}
             expected = replace(DEFAULTS, **{field: value, other_field: other_value})
-            assert load_env(environ) == expected, environ
+            assert _load(environ) == expected, environ
 
 
-def test_a_value_a_setting_cannot_take_stops_the_start_naming_the_setting():
-    for name, (_, _, refused) in SETTINGS.items():
+def test_every_value_a_setting_cannot_take_is_told_of_naming_the_setting():
+    for one, other in combinations(SETTINGS, 2):
+        for (text, said), (other_text, other_said) in product(
+            SETTINGS[one][2], SETTINGS[other][2]
+        ):
+            told = _load({one: text, other: other_text})
+            assert isinstance(told, ValueError)
+            lines = str(told).splitlines()
+            assert len(lines) == 2, lines
+            for name, why in ((one, said), (other, other_said)):
+                assert [why in line for line in lines if line.startswith(f"{name}: ")]
+    for name, (_, values, refused) in SETTINGS.items():
         for (text, said), other in product(refused, SETTINGS):
             environ = {name: text}
             if other != name:
                 environ[other] = SETTINGS[other][1][0][0]
-            with pytest.raises(ValueError, match=f"^{name}.*{re.escape(said)}"):
-                load_env(environ)
+            told = _load(environ)
+            assert isinstance(told, ValueError)
+            assert str(told).startswith(f"{name}: ")
+            assert said in str(told)
 
 
-def test_a_setting_under_its_old_name_stops_the_start_naming_the_new_one():
+def test_a_setting_under_its_old_name_is_told_of_with_the_new_one():
     renamed = {
         "LITELLM_CALLBACK_MODULE_NAME": "LLM_CALLBACK_MODULE_NAME",
         "LITELLM_DROP_PARAMS": "LLM_DROP_PARAMS",
@@ -172,10 +187,11 @@ def test_a_setting_under_its_old_name_stops_the_start_naming_the_new_one():
     for (old, new), text, given in product(
         renamed.items(), ["examples.x", "top_p", "true"], [{}, {"LLM_MODEL": "m"}]
     ):
-        assert load_env({**given, old: ""}) == load_env(given)
+        assert _load({**given, old: ""}) == _load(given)
         for both in ({}, {new: text}):
-            with pytest.raises(ValueError, match=f"{old} is now {new}"):
-                load_env({**given, **both, old: text})
+            told = _load({**given, **both, old: text})
+            assert isinstance(told, ValueError)
+            assert f"{old} is now {new}" in str(told)
 
 
 def test_a_required_variable_is_given_or_named_as_missing():
@@ -185,125 +201,133 @@ def test_a_required_variable_is_given_or_named_as_missing():
         environ.pop(name, None)
         if value is not None:
             environ[name] = value
+        read = require_env(environ, name)
         if value:
-            assert require_env(environ, name) == value
+            assert read == value
         else:
-            with pytest.raises(ValueError, match=f"{name} must be set"):
-                require_env(environ, name)
+            assert isinstance(read, ValueError)
+            assert str(read) == f"{name} must be set"
 
 
 # --- reading one value --------------------------------------------------------------
 
-NAMES = ("ONE", "OTHER_SETTING")
+UNSET = (None, "")
 
 
-def _unset(name: str) -> list[dict[str, str]]:
-    """The environments in which a setting has no value."""
-    return [{}, {name: ""}, {"UNRELATED": "7"}]
+def _refused(read: object, said: str) -> bool:
+    return isinstance(read, ValueError) and str(read).startswith(said)
 
 
-def test_only_a_setting_with_a_value_under_its_old_name_is_refused():
+def test_only_a_setting_with_a_value_under_its_old_name_is_told_of():
     old_names = ("LITELLM_CALLBACK_MODULE_NAME", "LITELLM_DROP_PARAMS")
-    _refuse_renamed_settings({})
-    _refuse_renamed_settings(dict.fromkeys(SETTINGS, "x"))
-    _refuse_renamed_settings(dict.fromkeys(old_names, ""))
-    for old in old_names:
-        new = old.replace("LITELLM_", "LLM_")
-        assert new in SETTINGS
-        with pytest.raises(ValueError, match=f"^{old} is now {new}"):
-            _refuse_renamed_settings({old: "x"})
+    assert _renamed_settings(dict.fromkeys(SETTINGS, "x")) == []
+    for values in product((None, "", "x"), repeat=2):
+        given = dict(zip(old_names, values, strict=True))
+        told = _renamed_settings({k: v for k, v in given.items() if v is not None})
+        assert [line.split(" ")[0] for line in told] == [
+            name for name in old_names if given[name]
+        ]
+        for line in told:
+            named = re.fullmatch(r"(\w+) is now (\w+): set \2 instead", line)
+            assert named is not None
+            old, new = named.groups()
+            assert new == old.replace("LITELLM_", "LLM_")
+            assert new in SETTINGS
+
+
+def test_the_mistakes_are_told_one_a_line_and_what_was_read_is_left_out():
+    reads = {"A": 1, "B": ValueError("is odd"), "C": None, "D": ValueError("is so")}
+    for renamed, names in product(([], ["X is now Y"]), (["A"], ["B", "C"], [*reads])):
+        told = _all_mistakes(renamed, {name: reads[name] for name in names})
+        assert str(told).splitlines() == [
+            *renamed,
+            *(f"{n}: {reads[n]}" for n in names if isinstance(reads[n], ValueError)),
+        ]
 
 
 def test_names_are_read_in_order_whatever_space_and_empty_ones_are_between():
     pieces = ["", " ", "top_p", "tools[*].strict", "a b"]
-    for name, before, after in product(NAMES, ("", " ", "\n"), ("", "  ")):
-        for environ in _unset(name):
-            assert _get_names(environ, name) == ()
+    for text in UNSET:
+        assert _names(text) == ()
+    for before, after in product(("", " ", "\n"), ("", "  ")):
         for given in product(pieces, repeat=3):
             text = ",".join(before + piece + after for piece in given)
-            expected = tuple(piece for piece in given if piece.strip())
-            assert _get_names({name: text}, name) == expected, text
-
-
-def test_text_is_read_as_it_is_and_the_default_stands_in_for_none():
-    for name, default in product(NAMES, ("", "gpt")):
-        for text in ("a", " ", " 日本 ", "false", "0"):
-            assert _get_str({name: text}, name, default) == text
-        for environ in _unset(name):
-            assert _get_str(environ, name, default) == default
+            assert _names(text) == tuple(piece for piece in given if piece.strip())
 
 
 def test_a_queue_url_is_read_as_it_is_or_refused():
-    for name in NAMES:
-        assert _get_queue_url({name: QUEUE_URL}, name) == QUEUE_URL
-        for environ in _unset(name):
-            assert _get_queue_url(environ, name) is None
-        for text in ("<queue-url>", "collmbo.fifo", "https://example.com/q"):
-            with pytest.raises(ValueError, match=f"^{name}: "):
-                _get_queue_url({name: text}, name)
+    assert _queue_url(QUEUE_URL) == QUEUE_URL
+    for text in UNSET:
+        assert _queue_url(text) is None
+    for text in ("<queue-url>", "collmbo.fifo", "https://example.com/q", " "):
+        assert _refused(_queue_url(text), "not an SQS queue URL"), text
 
 
 def test_a_count_is_a_whole_number_from_one_up():
-    for name, default in product(NAMES, (1, 256)):
+    for default in (1, 256):
         for number in (1, 2, 10**20):
-            assert _get_positive_int({name: str(number)}, name, default) == number
-        for environ in _unset(name):
-            assert _get_positive_int(environ, name, default) == default
-        for text in ("0", "-1", "-100", "1.5", "1e3", "lots", " "):
-            with pytest.raises(ValueError, match=f"^{name} must be "):
-                _get_positive_int({name: text}, name, default)
+            assert _count(str(number), default) == number
+        for text in UNSET:
+            assert _count(text, default) == default
+        # Python reads no whole number of more than 4,300 digits.
+        for text in ("0", "-1", "-100", "1.5", "1e3", "lots", " ", "9" * 5000):
+            assert _refused(_count(text, default), "must be "), text
 
 
 def test_a_number_is_read_as_written():
-    for name in NAMES:
-        for number in (-1.5, 0.0, 0.7, 2.0, 1e-9):
-            assert _get_float({name: repr(number)}, name) == number
-        for environ in _unset(name):
-            assert _get_float(environ, name) is None
-        for text in ("warm", "1,5", "0x1", " "):
-            with pytest.raises(ValueError, match=f"^{name} must be a number"):
-                _get_float({name: text}, name)
+    for number in (-1.5, 0.0, 0.7, 2.0, 1e-9):
+        assert _number(repr(number)) == number
+    for text in UNSET:
+        assert _number(text) is None
+    for text in ("warm", "1,5", "0x1", " "):
+        assert _refused(_number(text), "must be a number"), text
 
 
 def test_a_duration_is_a_number_above_zero():
-    for name, default in product(NAMES, (0.5, 30.0)):
+    for default in (0.5, 30.0):
         for number in (1e-9, 0.5, 90.0):
-            assert _get_positive_float({name: repr(number)}, name, default) == number
-        for environ in _unset(name):
-            assert _get_positive_float(environ, name, default) == default
+            assert _positive_number(repr(number), default) == number
+        for text in UNSET:
+            assert _positive_number(text, default) == default
         for text in ("0", "-0.0", "-1e-9", "nan", "-inf", "soon"):
-            with pytest.raises(ValueError, match=f"^{name} must be "):
-                _get_positive_float({name: text}, name, default)
+            assert _refused(_positive_number(text, default), "must be "), text
 
 
 def test_a_switch_is_on_or_off_in_any_case():
-    for name, default in product(NAMES, (True, False)):
+    for default in (True, False):
         for value, written in product((True, False), (str.lower, str.upper, str.title)):
-            assert _get_bool({name: written(str(value))}, name, default) is value
-        for environ in _unset(name):
-            assert _get_bool(environ, name, default) is default
+            assert _switch(written(str(value)), default) is value
+        for text in UNSET:
+            assert _switch(text, default) is default
         for text in ("yes", "1", "0", "on", "true ", " "):
-            with pytest.raises(ValueError, match=f"^{name} must be 'true' or 'false'"):
-                _get_bool({name: text}, name, default)
+            refused = _switch(text, default)
+            assert _refused(refused, "must be 'true' or 'false'"), text
 
 
-def test_a_log_level_is_one_logging_takes():
-    for name in NAMES:
-        for level in logging.getLevelNamesMapping():
-            assert _get_log_level({name: level}, name) == level
-        for environ in _unset(name):
-            assert _get_log_level(environ, name) == "INFO"
+def test_a_log_level_is_one_of_those_logging_takes():
+    for levels in (LOG_LEVELS, ("INFO", "NOTICE")):
+        for level in levels:
+            assert _log_level(level, levels) == level
+        for text in UNSET:
+            assert _log_level(text, levels) == "INFO"
         for text in ("debug", "VERBOSE", "10", " INFO"):
-            with pytest.raises(ValueError, match=f"^{name} must be a logging level"):
-                _get_log_level({name: text}, name)
+            refused = _log_level(text, levels)
+            assert _refused(refused, "must be a logging level"), text
 
 
 def test_a_pattern_is_read_as_written_when_it_compiles():
-    for name, default in product(NAMES, DEFAULT_REDACT_PATTERNS.values()):
+    for default in DEFAULT_REDACT_PATTERNS.values():
         for pattern in (r"\d+", "日本", "(?i)secret", " "):
-            assert _get_pattern({name: pattern}, name, default) == pattern
-        for environ in _unset(name):
-            assert _get_pattern(environ, name, default) == default
-        for text in ("(", "[a", "*", "(?P<x"):
-            with pytest.raises(ValueError, match=f"^{name} is not a valid regular"):
-                _get_pattern({name: text}, name, default)
+            assert _pattern(pattern, default) == re.compile(pattern)
+        for text in UNSET:
+            assert _pattern(text, default) == re.compile(default)
+        for text in (
+            "(",
+            "[a",
+            "*",
+            "(?P<x",
+            "a{99999999999}",
+            "(" * 9999 + ")" * 9999,
+        ):
+            refused = _pattern(text, default)
+            assert _refused(refused, "is not a valid regular"), text[:20]

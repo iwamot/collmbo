@@ -7,13 +7,10 @@ from collections.abc import Awaitable, Callable
 
 from app.attempt import attempt
 from app.mcp.agentcore_service import get_sign_in_token
-from app.mcp.config_logic import agentcore_provider
+from app.mcp.config_logic import OAuthServer, agentcore_provider
 from app.mcp.config_service import (
-    get_agentcore_region,
-    get_auth_session_duration_minutes,
-    get_oauth_callback_url,
+    get_mcp_config,
     get_oauth_server,
-    get_workload_name,
 )
 from app.mcp.oauth_session_service import start_session
 from app.mcp.oauth_sessions import oauth_sessions
@@ -31,7 +28,7 @@ async def ask_to_sign_in(
     sign_in: SignIn,
     *,
     user_id: str,
-    server: dict,
+    server: OAuthServer,
     on_update: Callable[[], Awaitable[None]],
 ) -> str:
     """
@@ -40,25 +37,30 @@ async def ask_to_sign_in(
     Args:
         sign_in (SignIn): The sign-in, which shows the link and the code.
         user_id (str): User ID.
-        server (dict): The server as configured.
+        server (OAuthServer): The server.
         on_update: Shows the person how far the sign-in has got.
 
     Returns:
         str: The token the person's session is to hold.
     """
 
+    provider = agentcore_provider(server)
+    if isinstance(provider, ValueError):
+        raise provider
+
     async def on_auth_url(auth_url: str, oauth_verification_code: str) -> None:
         sign_in.show(SignInPrompt(auth_url, oauth_verification_code))
         await on_update()
 
+    config = get_mcp_config()
     return await get_sign_in_token(
         sign_in=sign_in,
-        region=get_agentcore_region(),
-        workload_name=get_workload_name(),
+        region=config["agentcore_region"],
+        workload_name=config["workload_name"],
         user_id=user_id,
-        provider_name=agentcore_provider(server),
-        scopes=server.get("scopes", []),
-        callback_url=get_oauth_callback_url(),
+        provider_name=provider,
+        scopes=server["scopes"],
+        callback_url=config["oauth_callback_url"],
         on_auth_url=on_auth_url,
     )
 
@@ -86,8 +88,8 @@ async def enable_user_oauth_session(
             sign_in, user_id=user_id, server=server, on_update=on_update
         )
         expires_at = session_expiry(
-            timestamp=time.time(),
-            duration_minutes=get_auth_session_duration_minutes(),
+            timestamp=int(time.time()),
+            duration_minutes=get_mcp_config()["auth_session_duration_minutes"],
         )
         sign_in.show(SignInPrompt(OAUTH_URL_FETCHING))
         # The person has signed in, whether or not the progress shows.

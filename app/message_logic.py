@@ -2,12 +2,11 @@
 This module contains functions to handle message logic.
 """
 
-import re
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import cobito
-from cobito import CONVERSE_FORMATS, FileToFetch, Modality, is_bot_reply
+from cobito import CONVERSE_FORMATS, FileToFetch, Masks, Modality, is_bot_reply
 from slack_as_markdown import mrkdwn_as_markdown
 
 # The MIME type a content item's data URL declares, where it is not the
@@ -51,6 +50,14 @@ class FileBlock:
     item: dict
 
 
+def _filled_in(template: str, bot_user_id: str | None) -> str:
+    """Put the bot's user ID in the template; other braces stay as written."""
+    try:
+        return template.format(bot_user_id=bot_user_id)
+    except ValueError, LookupError, AttributeError:
+        return template.replace("{bot_user_id}", str(bot_user_id))
+
+
 def build_system_message(
     system_prompt_template: str,
     bot_user_id: str | None,
@@ -69,7 +76,7 @@ def build_system_message(
     Returns:
         - dict: The system message as a dictionary with "role" and "content" keys.
     """
-    system_text = system_prompt_template.format(bot_user_id=bot_user_id)
+    system_text = _filled_in(system_prompt_template, bot_user_id)
     # The template is written in Slack's mrkdwn, as messages are. Replies are
     # posted as Markdown, so it is read as Markdown: the formatting it asks
     # for is the formatting Slack renders.
@@ -137,52 +144,25 @@ def build_tool_message(*, tool_call_id: str, name: str, content: str) -> dict:
     }
 
 
-def maybe_redact_string(
-    *,
-    input_string: str,
-    patterns: list[tuple[str, str]],
-    redaction_enabled: bool,
-) -> str:
-    """
-    Optionally redact sensitive information from a string (inspired by @quangnhut123)
-
-    Args:
-        - input_string (str): The string to potentially redact
-        - patterns (list[tuple]): A list of (regex pattern, replacement string)
-        - redaction_enabled (bool): Whether redaction should be applied
-
-    Returns:
-        - str: The redacted string (or original if disabled)
-    """
-    if not redaction_enabled:
-        return input_string
-    output_string = input_string
-    for pattern, replacement in patterns:
-        output_string = re.sub(pattern, replacement, output_string)
-    return output_string
-
-
 def build_reply_text(
     reply: dict,
     bot_user_id: str | None,
     *,
-    redact_patterns: list[tuple[str, str]],
-    redaction_enabled: bool,
+    masks: Masks,
     display_names: Mapping[str, str],
 ) -> str:
     """
     Read a reply in the thread as the text the model receives.
 
     The reply is read as cobito reads it (`cobito.build_reply_text`), with
-    the redaction patterns applied to its words and file names before its
+    the masks applied to its words and file names before its
     speaker and names are put in, so that they reach everything the model
     reads.
 
     Args:
         reply (dict): A message from the thread.
         bot_user_id (str | None): The bot's user ID.
-        redact_patterns (list[tuple[str, str]]): (regex, replacement) pairs.
-        redaction_enabled (bool): Whether to apply the patterns.
+        masks (Masks): What is masked, each pattern with what stands in for it.
         display_names (Mapping[str, str]): Names by Slack ID.
 
     Returns:
@@ -193,31 +173,23 @@ def build_reply_text(
         reply,
         bot_user_id=bot_user_id,
         display_names=display_names,
-        rewrite=redaction(redact_patterns, enabled=redaction_enabled),
+        masks=masks,
     )
 
 
-def redaction(
-    patterns: list[tuple[str, str]], *, enabled: bool
-) -> Callable[[str], str]:
+def masks_to_apply(patterns: Masks, *, enabled: bool) -> Masks:
     """
-    Make the function that masks a reply's words, for cobito's `rewrite`.
+    Tell what is masked in what the model reads.
 
     Args:
-        patterns (list[tuple[str, str]]): (regex, replacement) pairs.
-        enabled (bool): Whether to apply the patterns.
+        patterns (Masks): The patterns, each with what stands in for what it
+            finds.
+        enabled (bool): Whether redaction is on.
 
     Returns:
-        Callable[[str], str]: The text with the patterns applied, or as it
-            came when redaction is off.
+        Masks: The patterns, or none when redaction is off.
     """
-
-    def redact(text: str) -> str:
-        return maybe_redact_string(
-            input_string=text, patterns=patterns, redaction_enabled=enabled
-        )
-
-    return redact
+    return patterns if enabled else ()
 
 
 def build_reply_messages(
@@ -225,8 +197,7 @@ def build_reply_messages(
     bot_user_id: str | None,
     *,
     file_blocks_by_id: Mapping[str, FileBlock],
-    redact_patterns: list[tuple[str, str]],
-    redaction_enabled: bool,
+    masks: Masks,
     display_names: Mapping[str, str],
 ) -> list[dict]:
     """
@@ -251,8 +222,7 @@ def build_reply_messages(
         bot_user_id (str | None): The bot's user ID.
         file_blocks_by_id (Mapping[str, FileBlock]): Downloaded files by
             Slack file ID.
-        redact_patterns (list[tuple[str, str]]): (regex, replacement) pairs.
-        redaction_enabled (bool): Whether to apply the patterns.
+        masks (Masks): What is masked, each pattern with what stands in for it.
         display_names (Mapping[str, str]): Names by Slack ID.
 
     Returns:
@@ -267,8 +237,7 @@ def build_reply_messages(
         text = build_reply_text(
             reply,
             bot_user_id,
-            redact_patterns=redact_patterns,
-            redaction_enabled=redaction_enabled,
+            masks=masks,
             display_names=display_names,
         )
         if is_bot_reply(reply, bot_user_id):
@@ -333,9 +302,10 @@ def build_file_block(selection: FileToFetch, data_base64: str) -> FileBlock:
     Returns:
         FileBlock: The content item, with the file's modality.
     """
-    mime_type = _DATA_URL_MIME_TYPES.get(
-        selection.format, CONVERSE_FORMATS[selection.format][1][0]
+    _, (own_type, *_) = CONVERSE_FORMATS.get(
+        selection.format, (None, ("application/octet-stream",))
     )
+    mime_type = _DATA_URL_MIME_TYPES.get(selection.format, own_type)
     data_url = f"data:{mime_type};base64,{data_base64}"
     if selection.modality == "image":
         item: dict = {"type": "image_url", "image_url": {"url": data_url}}
@@ -391,8 +361,7 @@ def build_conversation_messages(
     file_blocks: Mapping[str, FileBlock],
     display_names: Mapping[str, str],
     system_prompt_template: str,
-    redact_patterns: list[tuple[str, str]],
-    redaction_enabled: bool,
+    masks: Masks,
     prompt_caching_enabled: bool,
     prompt_caching_ttl: str | None,
 ) -> list[dict]:
@@ -405,8 +374,7 @@ def build_conversation_messages(
         file_blocks (Mapping[str, FileBlock]): Downloaded files by Slack file ID.
         display_names (Mapping[str, str]): Names by Slack ID.
         system_prompt_template (str): The template for the system prompt.
-        redact_patterns (list[tuple[str, str]]): (regex, replacement) pairs.
-        redaction_enabled (bool): Whether to apply the patterns.
+        masks (Masks): What is masked, each pattern with what stands in for it.
         prompt_caching_enabled (bool): Whether prompt caching is enabled.
         prompt_caching_ttl (str | None): TTL for prompt caching (e.g., "5m", "1h").
 
@@ -423,8 +391,7 @@ def build_conversation_messages(
         replies,
         bot_user_id,
         file_blocks_by_id=file_blocks,
-        redact_patterns=redact_patterns,
-        redaction_enabled=redaction_enabled,
+        masks=masks,
         display_names=display_names,
     )
     return with_cache_points(

@@ -22,6 +22,7 @@ def test_the_ids_are_what_stands_between_the_commas():
         ("\tk b\n", "k b"),
         ("日本", "日本"),
     ]
+    assert parse_vector_store_ids(None) == []
     for size in range(1, 5):
         for picked in product(items, repeat=size):
             raw = ",".join(text for text, _ in picked)

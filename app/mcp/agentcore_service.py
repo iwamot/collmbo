@@ -13,13 +13,14 @@ from dataclasses import dataclass
 from bedrock_agentcore.services.identity import IdentityClient, TokenPoller
 
 from app.mcp.agentcore_logic import (
-    OAuthPollingCancelled,
+    OAuthPollingTimedOut,
     create_agentcore_user_id,
-    out_of_time,
-    poll_outcome,
+    read_access_token,
+    read_workload_token,
     return_urls,
     says_workload_exists,
     split_agentcore_user_id,
+    token_request,
 )
 from app.mcp.sign_in_service import SignIn
 
@@ -59,68 +60,74 @@ class CancellableTokenPoller(TokenPoller):
         """
         try:
             async with asyncio.timeout(OAUTH_POLLING_TIMEOUT_SECONDS):
-                outcome = None
-                while outcome is None:
-                    await self.sign_in.wait_for_cancel(OAUTH_POLLING_INTERVAL_SECONDS)
-                    outcome = poll_outcome(None, cancelled=self.sign_in.cancelled)
-                    if outcome is None:
-                        token = await self.polling_func()
-                        outcome = poll_outcome(token, cancelled=self.sign_in.cancelled)
-        except TimeoutError:
-            outcome = out_of_time(cancelled=self.sign_in.cancelled)
-        if isinstance(outcome, Exception):
-            raise outcome
-        return outcome
+                while (token := await self._poll_once()) is None:
+                    pass
+                return token
+        except TimeoutError as error:
+            self.sign_in.raise_if_cancelled()
+            raise OAuthPollingTimedOut("The authorization timed out") from error
+
+    async def _poll_once(self) -> str | None:
+        """Wait a while and ask for the token, unless the sign-in is cancelled."""
+        await self.sign_in.wait_for_cancel(OAUTH_POLLING_INTERVAL_SECONDS)
+        self.sign_in.raise_if_cancelled()
+        token = await self.polling_func()
+        self.sign_in.raise_if_cancelled()
+        return token
 
 
-async def create_workload_identity_token(
-    client: IdentityClient,
-    workload_name: str,
-    agentcore_user_id: str,
-    callback_urls: list[str],
+async def set_up_workload(
+    client: IdentityClient, workload_name: str, callback_urls: list[str]
+) -> None:
+    """
+    Have a workload identity that allows the callback URLs.
+
+    Args:
+        client (IdentityClient): AgentCore Identity client.
+        workload_name (str): Workload name for AgentCore.
+        callback_urls (list[str]): List of allowed OAuth callback URLs.
+    """
+    try:
+        await asyncio.to_thread(
+            client.create_workload_identity,
+            name=workload_name,
+            allowed_resource_oauth_2_return_urls=callback_urls,
+        )
+    except Exception as error:
+        if not says_workload_exists(error):
+            raise
+        if callback_urls:
+            await asyncio.to_thread(
+                client.update_workload_identity,
+                name=workload_name,
+                allowed_resource_oauth_2_return_urls=callback_urls,
+            )
+
+
+async def get_workload_token(
+    client: IdentityClient, workload_name: str, agentcore_user_id: str
 ) -> str:
     """
-    Get workload identity token from AgentCore.
-
-    A token is given only for a workload that allows the callback URLs.
+    Get the token a workload identity acts for a person with.
 
     Args:
         client (IdentityClient): AgentCore Identity client.
         workload_name (str): Workload name for AgentCore.
         agentcore_user_id (str): Salted user identifier for AgentCore.
-        callback_urls (list[str]): List of allowed OAuth callback URLs.
 
     Returns:
         str: Workload identity token.
 
     Raises:
-        Exception: If token creation fails.
+        ValueError: If AgentCore Identity gave none.
     """
-    try:
-        created = await asyncio.to_thread(
-            client.create_workload_identity,
-            name=workload_name,
-            allowed_resource_oauth_2_return_urls=callback_urls,
-        )
-        workload_identity_name = created["name"]
-    except Exception as e:
-        if says_workload_exists(e):
-            workload_identity_name = workload_name
-            # Update existing workload with callback URLs
-            if callback_urls:
-                await asyncio.to_thread(
-                    client.update_workload_identity,
-                    name=workload_name,
-                    allowed_resource_oauth_2_return_urls=callback_urls,
-                )
-        else:
-            raise
     response = await asyncio.to_thread(
-        client.get_workload_access_token,
-        workload_identity_name,
-        user_id=agentcore_user_id,
+        client.get_workload_access_token, workload_name, user_id=agentcore_user_id
     )
-    return response["workloadAccessToken"]
+    token = read_workload_token(response)
+    if isinstance(token, ValueError):
+        raise token
+    return token
 
 
 async def get_sign_in_token(
@@ -159,33 +166,28 @@ async def get_sign_in_token(
     agentcore_user_id = create_agentcore_user_id(user_id, random_suffix)
     client = IdentityClient(region=region)
 
-    # Create or update workload identity with callback URL
-    callback_urls = return_urls(callback_url)
-    identity_token = await create_workload_identity_token(
-        client=client,
-        workload_name=workload_name,
-        agentcore_user_id=agentcore_user_id,
-        callback_urls=callback_urls,
-    )
-    if sign_in.cancelled:
-        raise OAuthPollingCancelled("The sign-in was cancelled")
+    # A token is given only for a workload that allows the callback URL.
+    await set_up_workload(client, workload_name, return_urls(callback_url))
+    identity_token = await get_workload_token(client, workload_name, agentcore_user_id)
+    sign_in.raise_if_cancelled()
 
     # The prefix binds the session, and the code is what the person types
     agentcore_user_id_without_last8, oauth_verification_code = split_agentcore_user_id(
         agentcore_user_id
     )
+    request = token_request(
+        provider_name=provider_name,
+        scopes=scopes,
+        identity_token=identity_token,
+        state=agentcore_user_id_without_last8,
+        callback_url=callback_url,
+    )
 
     async def ask_for_token() -> str | None:
         response = await asyncio.to_thread(
-            client.dp_client.get_resource_oauth2_token,
-            resourceCredentialProviderName=provider_name,
-            scopes=scopes,
-            oauth2Flow="USER_FEDERATION",
-            workloadIdentityToken=identity_token,
-            customState=agentcore_user_id_without_last8,
-            resourceOauth2ReturnUrl=callback_url,
+            client.dp_client.get_resource_oauth2_token, **request
         )
-        return response.get("accessToken")
+        return read_access_token(response)
 
     # The client awaits only what is itself an async function, so not a lambda.
     async def show_link(auth_url: str) -> None:

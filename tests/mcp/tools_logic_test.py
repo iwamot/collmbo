@@ -31,6 +31,7 @@ from app.mcp.tools_logic import (
     _block_text,
     _decode,
     _file_name,
+    _last_segment,
     _link_text,
     _own_text,
     _rename_for_model,
@@ -78,6 +79,9 @@ def test_a_name_says_whose_tool_it_is_and_no_two_tools_share_one():
 # take.
 PREFIXES = ["n", "u", "b", "x", "N", "", "unknown"]
 INDEX_TEXTS = [
+    "999999999",
+    "1000000000",
+    "9" * 5000,
     "0",
     "1",
     "3",
@@ -119,7 +123,7 @@ WRITTEN = {abbreviation: auth_type for auth_type, abbreviation in AUTH_TYPES.ite
 
 def read_by_hand(name: str) -> tuple[str, str, int] | None:
     """The tool, auth type, and server index a name is written for, if any."""
-    match = re.fullmatch(r"([nub])_(0|[1-9][0-9]*)_(.*)", name, re.DOTALL)
+    match = re.fullmatch(r"([nub])_(0|[1-9][0-9]{0,8})_(.*)", name, re.DOTALL)
     if match is None:
         return None
     return match[3], WRITTEN[match[1]], int(match[2])
@@ -193,6 +197,9 @@ def test_every_tool_of_a_server_has_its_own_name_that_every_provider_takes():
             assert assign_model_tool_names([given]) == {given: assigned[given]}
         assert assign_model_tool_names(reversed(built)) == assigned
     assert assign_model_tool_names([]) == {}
+    # Half of a surrogate pair, which UTF-8 does not write.
+    (renamed,) = assign_model_tool_names(["n_0_\ud800"]).values()
+    assert EVERY_PROVIDER.fullmatch(renamed)
 
 
 def test_a_name_made_for_one_tool_is_not_taken_from_another_that_has_it():
@@ -304,6 +311,13 @@ def _resource(text: str, uri: str = "file:///a") -> EmbeddedResource:
     return EmbeddedResource(
         type="resource", resource=TextResourceContents(uri=uri, text=text)
     )
+
+
+def test_text_that_utf_8_cannot_hold_still_makes_a_file():
+    for text, written in (("a\ud800b", b"a?b"), ("日本", "日本".encode())):
+        file = _block_file(_resource(text))
+        assert file is not None
+        assert file.data == written
 
 
 # Each block a tool result may carry, with the text it contributes when the
@@ -617,6 +631,17 @@ def test_a_file_is_named_by_its_uri_or_else_by_its_kind():
         extensions.items(), (None, *folders, "https://host"), ("image", "resource")
     ):
         assert _file_name(uri, mime_type, fallback) == f"{fallback}{extension}"
+
+
+def test_the_last_segment_is_what_follows_the_last_slash_of_the_path():
+    for before, name, after in itertools.product(
+        ("https://a.example/", "file:///x/y/", ""),
+        ("a.png", "", "日本"),
+        ("", "?q=/z", "#/z"),
+    ):
+        assert _last_segment(f"{before}{name}{after}") == name
+    for uri in ("https://[", "https://[x]/a.png", "https://a.example"):
+        assert _last_segment(uri) == ""
 
 
 def test_a_block_holds_the_text_it_carries_and_no_note():

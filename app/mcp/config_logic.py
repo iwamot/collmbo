@@ -2,7 +2,8 @@
 This module provides pure logic functions for MCP configuration.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from datetime import date
 from typing import TypedDict
 
 DEFAULT_AUTH_SESSION_DURATION_MINUTES = 30
@@ -26,6 +27,32 @@ class BearerServer(SharedServer):
     token_env: str
 
 
+class OAuthServer(SharedServer):
+    """An MCP server each user signs in to."""
+
+    # The AgentCore Identity provider the sign-in goes through; empty when
+    # none is named.
+    agentcore_provider: str
+    # The OAuth scopes the sign-in asks for.
+    scopes: list[str]
+    # What the server's requests carry besides the token.
+    additional_headers: dict[str, str]
+
+
+class McpConfig(TypedDict):
+    """What the MCP configuration says."""
+
+    no_auth_servers: list[SharedServer]
+    bearer_servers: list[BearerServer]
+    oauth_servers: list[OAuthServer]
+    auth_session_duration_minutes: int
+    workload_name: str
+    agentcore_region: str
+    oauth_callback_url: str
+    # What of it cannot be used, for the operator to fix.
+    problems: list[str]
+
+
 def uploads_files(server: dict) -> bool:
     """
     Tell whether the files in a server's tool results go to the thread.
@@ -39,135 +66,223 @@ def uploads_files(server: dict) -> bool:
     return server.get("upload_files") is True
 
 
-def agentcore_provider(server: dict) -> str:
+def agentcore_provider(server: OAuthServer) -> str | ValueError:
     """
     Read the AgentCore Identity provider a server's sign-in goes through.
+
+    Args:
+        server (OAuthServer): The server.
+
+    Returns:
+        str | ValueError: The provider's name; or the error, returned rather
+            than raised, when the server names none.
+    """
+    if not server["agentcore_provider"]:
+        return ValueError(f"Invalid AgentCore provider for server: {server['name']}")
+    return server["agentcore_provider"]
+
+
+def scopes_of(server: dict) -> list[str]:
+    """
+    Read the OAuth scopes a server's sign-in asks for.
 
     Args:
         server (dict): The server, as configured.
 
     Returns:
-        str: The provider's name.
-
-    Raises:
-        ValueError: If the server names none.
+        list[str]: The scopes, in order; empty when it names none.
     """
-    provider = server.get("agentcore_provider")
-    if not provider:
-        raise ValueError(f"Invalid AgentCore provider for server: {server['name']}")
-    return provider
+    scopes = server.get("scopes")
+    if not isinstance(scopes, list):
+        return []
+    return [scope for scope in scopes if isinstance(scope, str)]
 
 
-def get_oauth_servers_from_config(mcp_config: dict) -> list[dict]:
+def headers_of(server: dict) -> dict[str, str]:
     """
-    Extract servers requiring authentication from configuration.
+    Read what the requests to a server carry besides the token.
 
     Args:
-        mcp_config (dict): MCP configuration dictionary.
+        server (dict): The server, as configured.
 
     Returns:
-        list[dict]: List of servers requiring authentication.
+        dict[str, str]: The headers. YAML reads a value such as 2022-06-28 or
+            1.5 as a date or a number, which is written back as text; a header
+            with any other value is left out.
     """
-    oauth_servers = []
-    for server in mcp_config.get("servers", []):
-        if server.get("auth_type") == "user_federation":
-            oauth_servers.append(server)
-    return oauth_servers
+    headers = server.get("additional_headers")
+    if not isinstance(headers, Mapping):
+        return {}
+    return {
+        name: str(value)
+        for name, value in headers.items()
+        if isinstance(name, str)
+        and isinstance(value, str | int | float | date)
+        and not isinstance(value, bool)
+    }
 
 
-def get_oauth_server_from_config(mcp_config: dict, server_index: int) -> dict:
+def text_of(keys: Mapping, key: str, default: str = "") -> str:
     """
-    Get OAuth server configuration by index from config.
+    Read a text of the configuration.
 
     Args:
-        mcp_config (dict): MCP configuration dictionary.
-        server_index (int): Server index.
+        keys (Mapping): The configuration, or a server in it.
+        key (str): The text's key.
+        default (str): What stands for one that is not given.
 
     Returns:
-        dict: Server configuration, or empty dict if index out of range.
+        str: The text, or the default when there is none.
     """
-    oauth_servers = get_oauth_servers_from_config(mcp_config)
-    if 0 <= server_index < len(oauth_servers):
-        return oauth_servers[server_index]
-    return {}
+    value = keys.get(key)
+    return value if isinstance(value, str) and value else default
 
 
-def get_oauth_server_index_from_config(
-    mcp_config: dict,
-    server_name: str,
-) -> int | None:
+def server_problem(server: object) -> str | None:
     """
-    Get OAuth server index by name from config.
+    Say what keeps a server from being used.
 
     Args:
-        mcp_config (dict): MCP configuration dictionary.
-        server_name (str): Server name.
+        server (object): An entry of the configuration's servers.
 
     Returns:
-        Optional[int]: Server index, or None if not found.
+        str | None: What is wrong with it; None for one that can be used.
     """
-    oauth_servers = get_oauth_servers_from_config(mcp_config)
-    for i, server in enumerate(oauth_servers):
-        if server.get("name") == server_name:
-            return i
+    if not isinstance(server, dict):
+        return "it is not a mapping"
+    for key in ("name", "url"):
+        if not text_of(server, key):
+            return f"it has no {key}"
+    if server.get("auth_type") not in ("none", "bearer", "user_federation"):
+        return "its auth_type is not none, bearer or user_federation"
     return None
 
 
-def get_no_auth_servers_from_config(
-    mcp_config: dict,
-) -> list[SharedServer]:
+def session_minutes(config: Mapping) -> int | None:
     """
-    Get servers with auth_type="none" from configuration.
+    Read how long a session with an OAuth server lasts.
 
     Args:
-        mcp_config (dict): MCP configuration dictionary.
+        config (Mapping): The configuration.
 
     Returns:
-        list[SharedServer]: List of no-auth servers with 'name',
-        'url' and 'upload_files' keys.
+        int | None: The minutes, the default when none are given; None when
+            what is given is not a whole number above zero.
     """
-    servers: list[SharedServer] = []
-    for server in mcp_config.get("servers", []):
-        if server.get("auth_type") == "none":
-            servers.append(
-                {
-                    "name": server["name"],
-                    "url": server["url"],
-                    "upload_files": uploads_files(server),
-                }
-            )
-    return servers
+    minutes = config.get("auth_session_duration_minutes")
+    if minutes is None:
+        return DEFAULT_AUTH_SESSION_DURATION_MINUTES
+    if isinstance(minutes, bool) or not isinstance(minutes, int) or minutes < 1:
+        return None
+    return minutes
 
 
-def get_bearer_servers_from_config(
-    mcp_config: dict,
-) -> list[BearerServer]:
+def read_config(raw: object) -> McpConfig:
     """
-    Get servers with auth_type="bearer" from configuration.
+    Read the MCP configuration.
 
-    Bearer servers authenticate with a static token that Collmbo holds. The
-    token itself is never stored in the config file: each server names the
-    environment variable that holds it via "token_env".
+    A key written without a value (`servers:`), which YAML reads as null,
+    means the same as a key left out, whether of the file or of a server.
 
     Args:
-        mcp_config (dict): MCP configuration dictionary.
+        raw (object): What the file holds, as YAML reads it; None without a
+            file.
 
     Returns:
-        list[BearerServer]: List of bearer servers with 'name',
-        'url', 'token_env' and 'upload_files' keys.
+        McpConfig: The configuration, with defaults for what is not given.
+            What cannot be used is left out and told of.
     """
-    servers: list[BearerServer] = []
-    for server in mcp_config.get("servers", []):
-        if server.get("auth_type") == "bearer":
-            servers.append(
-                {
-                    "name": server["name"],
-                    "url": server["url"],
-                    "token_env": server.get("token_env", ""),
-                    "upload_files": uploads_files(server),
-                }
-            )
-    return servers
+    config = raw if isinstance(raw, Mapping) else {}
+    given = config.get("servers")
+    entries = given if isinstance(given, list) else []
+    problems = [
+        *([] if raw is None or isinstance(raw, Mapping) else ["It is not a mapping"]),
+        *([] if given is None or isinstance(given, list) else ["servers is no list"]),
+        *(
+            f"Server {place} is left out: {problem}"
+            for place, entry in enumerate(entries, 1)
+            if (problem := server_problem(entry)) is not None
+        ),
+    ]
+    minutes = session_minutes(config)
+    if minutes is None:
+        minutes = DEFAULT_AUTH_SESSION_DURATION_MINUTES
+        problems.append(
+            "auth_session_duration_minutes is not a whole number above zero, so "
+            f"it is {minutes}"
+        )
+    servers = [entry for entry in entries if server_problem(entry) is None]
+    return {
+        "no_auth_servers": [
+            _shared_server(server)
+            for server in servers
+            if server["auth_type"] == "none"
+        ],
+        "bearer_servers": [
+            {**_shared_server(server), "token_env": text_of(server, "token_env")}
+            for server in servers
+            if server["auth_type"] == "bearer"
+        ],
+        "oauth_servers": [
+            {
+                **_shared_server(server),
+                "agentcore_provider": text_of(server, "agentcore_provider"),
+                "scopes": scopes_of(server),
+                "additional_headers": headers_of(server),
+            }
+            for server in servers
+            if server["auth_type"] == "user_federation"
+        ],
+        "auth_session_duration_minutes": minutes,
+        "workload_name": text_of(config, "workload_name", DEFAULT_WORKLOAD_NAME),
+        "agentcore_region": text_of(
+            config, "agentcore_region", DEFAULT_AGENTCORE_REGION
+        ),
+        "oauth_callback_url": text_of(config, "oauth_callback_url"),
+        "problems": problems,
+    }
+
+
+def _shared_server(server: dict) -> SharedServer:
+    return {
+        "name": text_of(server, "name"),
+        "url": text_of(server, "url"),
+        "upload_files": uploads_files(server),
+    }
+
+
+def oauth_server_at(
+    servers: Sequence[OAuthServer], index: int
+) -> OAuthServer | ValueError:
+    """
+    Find an OAuth server by its place.
+
+    Args:
+        servers (Sequence[OAuthServer]): The OAuth servers.
+        index (int): The place, from 0.
+
+    Returns:
+        OAuthServer | ValueError: The server; or the error, returned rather
+            than raised, when there is none there.
+    """
+    if not 0 <= index < len(servers):
+        return ValueError(f"There is no MCP server to sign in to at {index}")
+    return servers[index]
+
+
+def oauth_server_place(servers: Sequence[OAuthServer], name: str) -> int | None:
+    """
+    Find the place of an OAuth server by its name.
+
+    Args:
+        servers (Sequence[OAuthServer]): The OAuth servers.
+        name (str): The name.
+
+    Returns:
+        int | None: The place of the first of that name, from 0; None when
+            there is none.
+    """
+    return next((i for i, s in enumerate(servers) if s["name"] == name), None)
 
 
 def build_bearer_headers(
@@ -193,33 +308,3 @@ def build_bearer_headers(
     if not token:
         return None
     return {"Authorization": f"Bearer {token}"}
-
-
-def normalize_mcp_config(raw_mcp_config: dict | None) -> dict:
-    """
-    Normalize MCP configuration data with default values.
-
-    A key written without a value (`servers:`), which YAML reads as null,
-    means the same as a key left out, whether of the file or of a server.
-
-    Args:
-        raw_mcp_config (Optional[dict]): Raw configuration data from YAML, or None.
-
-    Returns:
-        dict: Normalized configuration with required keys and default values.
-            Every key it has, and every key of its servers, has a value.
-    """
-    config = _with_values(raw_mcp_config or {})
-    return {
-        "servers": [_with_values(server) for server in config.get("servers", [])],
-        "auth_session_duration_minutes": config.get(
-            "auth_session_duration_minutes", DEFAULT_AUTH_SESSION_DURATION_MINUTES
-        ),
-        "workload_name": config.get("workload_name", DEFAULT_WORKLOAD_NAME),
-        "agentcore_region": config.get("agentcore_region", DEFAULT_AGENTCORE_REGION),
-        "oauth_callback_url": config.get("oauth_callback_url", ""),
-    }
-
-
-def _with_values(keys: dict) -> dict:
-    return {key: value for key, value in keys.items() if value is not None}

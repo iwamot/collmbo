@@ -5,60 +5,63 @@ The questions MCP servers ask in Slack.
 import asyncio
 import itertools
 import logging
-from collections.abc import AsyncIterator, Generator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
+from datetime import tzinfo
+from weakref import WeakValueDictionary
 
-from cobito import ReplyEvent
+from cobito import ReplyEvent, find_time_zone
 from slack_sdk.web.async_client import AsyncWebClient
 
 from app.elicitation_logic import (
-    BUTTON_ACTIONS,
     Paused,
+    Press,
     Problems,
+    Question,
     answered_blocks,
     needs_time_zone,
     pause_before_showing_again,
     read_answers,
     show_problems,
 )
-from app.paused_run_logic import IgnoredPress, questions_of, read_pressed_question
+from app.home_tab_logic import read_time_zone
+from app.paused_run_logic import (
+    IgnoredPress,
+    PausedRun,
+    PressedQuestion,
+    messages_in,
+    read_pressed_question,
+)
 from app.paused_run_service import load_paused_run
 
 logger = logging.getLogger(__name__)
 
-# The asking messages whose press is being handled.
-_answering: set[str] = set()
+# The lock of each asking message whose press is being handled.
+_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
-@contextmanager
-def only_press(message_ts: str) -> Generator[bool]:
+def one_press_at_a_time(message_ts: str) -> asyncio.Lock:
     """
-    Handle one press of a question at a time.
+    Handle the presses of a question one after another.
+
+    A press that waited finds the question as the one before left it: answered,
+    or still to be answered.
 
     Args:
         message_ts (str): The asking message.
 
-    Yields:
-        bool: Whether this is the only press being handled. Another one, made
-            while the body runs, is told it is not.
+    Returns:
+        asyncio.Lock: The message's lock, to hold while a press is handled.
     """
-    if message_ts in _answering:
-        yield False
-        return
-    _answering.add(message_ts)
-    try:
-        yield True
-    finally:
-        _answering.discard(message_ts)
+    return _locks.setdefault(message_ts, asyncio.Lock())
 
 
 @dataclass(frozen=True)
 class Answer:
     """A paused reply, and what it was answered."""
 
-    run: dict
-    responses: dict
+    run: PausedRun
+    responses: dict[str, dict]
 
 
 async def show_answer(
@@ -99,7 +102,55 @@ async def show_answer(
             await asyncio.sleep(pause)
 
 
-async def take_answer(client: AsyncWebClient, body: dict) -> Answer | None:
+async def find_question(client: AsyncWebClient, press: Press) -> PressedQuestion | None:
+    """
+    Find the question a button was pressed on, if it still waits.
+
+    Args:
+        client (AsyncWebClient): The Slack AsyncWebClient instance.
+        press (Press): The press.
+
+    Returns:
+        PressedQuestion | None: The question.
+    """
+    asking = await client.conversations_replies(
+        channel=press.channel_id,
+        ts=press.message_ts,
+        latest=press.message_ts,
+        inclusive=True,
+        limit=1,
+        include_all_metadata=True,
+    )
+    pressed = read_pressed_question(
+        messages_in(asking.data), message_ts=press.message_ts
+    )
+    if isinstance(pressed, IgnoredPress):
+        logger.log(pressed.level, pressed.reason)
+        return None
+    return pressed
+
+
+async def time_zone_to_read_with(
+    client: AsyncWebClient, press: Press, questions: Sequence[Question]
+) -> tzinfo:
+    """
+    Look up the presser's time zone, when reading the answer needs it.
+
+    Args:
+        client (AsyncWebClient): The Slack AsyncWebClient instance.
+        press (Press): The press.
+        questions (Sequence[Question]): The questions.
+
+    Returns:
+        tzinfo: The time zone; UTC when it is not needed or not known.
+    """
+    if not needs_time_zone(questions, press.action):
+        return find_time_zone(None)
+    user = (await client.users_info(user=press.user_id)).get("user")
+    return find_time_zone(read_time_zone(user))
+
+
+async def take_answer(client: AsyncWebClient, press: Press) -> Answer | None:
     """
     Take the answer of a press, which can be taken once.
 
@@ -109,52 +160,43 @@ async def take_answer(client: AsyncWebClient, body: dict) -> Answer | None:
 
     Args:
         client (AsyncWebClient): The Slack AsyncWebClient instance.
-        body (dict): The block_actions payload.
+        press (Press): The press.
 
     Returns:
         Answer | None: The answer; None when the question no longer waits, or
             the form was not filled in as asked, which the message then shows
             how to fix.
     """
-    channel_id = body["container"]["channel_id"]
-    message_ts = body["container"]["message_ts"]
-    presser = body["user"]["id"]
-    action = BUTTON_ACTIONS[body["actions"][0]["action_id"]]
-    asking = await client.conversations_replies(
-        channel=channel_id,
-        ts=message_ts,
-        latest=message_ts,
-        inclusive=True,
-        limit=1,
-        include_all_metadata=True,
-    )
-    pressed = read_pressed_question(asking.get("messages", []), message_ts=message_ts)
-    if isinstance(pressed, IgnoredPress):
-        logger.log(pressed.level, pressed.reason)
+    pressed = await find_question(client, press)
+    if pressed is None:
         return None
     run = await load_paused_run(pressed.payload)
-    questions = questions_of(run)
-    time_zone = None
-    if needs_time_zone(questions, action):
-        time_zone = (await client.users_info(user=presser))["user"].get("tz")
+    questions = run.questions
     responses = read_answers(
-        questions, action, state=body.get("state"), time_zone=time_zone
+        questions,
+        press.action,
+        state=press.state,
+        time_zone=await time_zone_to_read_with(client, press, questions),
     )
     if isinstance(responses, Problems):
         await client.chat_update(
-            channel=channel_id,
-            ts=message_ts,
+            channel=press.channel_id,
+            ts=press.message_ts,
             text=pressed.text,
             blocks=show_problems(pressed.blocks, questions, responses),
         )
         return None
     await show_answer(
         client,
-        channel_id=channel_id,
-        message_ts=message_ts,
+        channel_id=press.channel_id,
+        message_ts=press.message_ts,
         text=pressed.text,
         blocks=answered_blocks(
-            pressed.blocks, questions, responses, action=action, user_id=presser
+            pressed.blocks,
+            questions,
+            responses,
+            action=press.action,
+            user_id=press.user_id,
         ),
     )
     return Answer(run, responses)

@@ -6,11 +6,15 @@ All environment variables are read and validated in one place, at startup
 the module is imported.
 """
 
+import logging
 import os
 
 from app.env_logic import load_env
 
-ENV = load_env(os.environ)
+_read = load_env(os.environ, log_levels=logging.getLevelNamesMapping())
+if isinstance(_read, ValueError):
+    raise _read
+ENV = _read
 
 SYSTEM_PROMPT_TEMPLATE = ENV.system_prompt_template
 LLM_MODEL = ENV.llm_model

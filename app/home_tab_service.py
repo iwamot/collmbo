@@ -4,20 +4,23 @@ What the Home tab shows, and what is done on it.
 
 import logging
 from collections.abc import Awaitable, Callable
+from datetime import tzinfo
 
+from cobito import find_time_zone
 from slack_sdk.models.views import View
 from slack_sdk.web.async_client import AsyncWebClient
 
 from app.attempt import attempt
-from app.home_tab_logic import SYSTEM_ERROR_TEXT, build_home_tab_view, read_time_zone
+from app.home_tab_logic import build_home_tab_view, error_to_show, read_time_zone
 from app.mcp.config_service import get_mcp_config
+from app.mcp.oauth_session_service import expire_old_oauth_sessions
 from app.mcp.oauth_sessions import oauth_sessions
 from app.mcp.sign_in_service import sign_in_prompts
 
 logger = logging.getLogger(__name__)
 
 
-async def get_user_timezone(client: AsyncWebClient, user_id: str) -> str:
+async def get_user_timezone(client: AsyncWebClient, user_id: str) -> tzinfo:
     """
     Get user's timezone from Slack API.
 
@@ -26,14 +29,14 @@ async def get_user_timezone(client: AsyncWebClient, user_id: str) -> str:
         user_id (str): User ID.
 
     Returns:
-        str: User's timezone string (defaults to UTC if unavailable).
+        tzinfo: The person's time zone (UTC if unavailable).
     """
     try:
-        user = (await client.users_info(user=user_id))["user"]
+        user = (await client.users_info(user=user_id)).get("user")
     except Exception:
         logger.debug("Failed to get user timezone", exc_info=True)
         user = None
-    return read_time_zone(user)
+    return find_time_zone(read_time_zone(user))
 
 
 async def publish_home_tab(client: AsyncWebClient, user_id: str, view: View) -> None:
@@ -67,6 +70,7 @@ async def show_home_tab(
         error_message (str | None): What went wrong, if anything did.
     """
     user_tz = await get_user_timezone(client, user_id)
+    expire_old_oauth_sessions(user_id)
     view = build_home_tab_view(
         mcp_config=get_mcp_config(),
         user_sign_ins=sign_in_prompts(user_id),
@@ -96,6 +100,4 @@ async def act_on_home_tab(
         failure="Failed to do what was asked for on the Home tab",
         level=logging.ERROR,
     )
-    await show_home_tab(
-        client, user_id, SYSTEM_ERROR_TEXT if isinstance(done, Exception) else None
-    )
+    await show_home_tab(client, user_id, error_to_show(done))

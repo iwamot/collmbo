@@ -4,8 +4,10 @@ Logic functions for OAuth session management.
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import TypedDict
 
-from app.mcp.cache_logic import ToolListing, cache_partition, retry_at
+from app.mcp.cache_logic import ToolListing, cache_partition, due_at, retry_at
+from app.mcp.config_logic import OAuthServer
 from app.mcp.tools_logic import transform_mcp_listing_to_classic_tools
 from app.tools_logic import UserFacingError
 
@@ -15,42 +17,65 @@ OAUTH_URL_PROCESSING = "processing"
 OAUTH_URL_FETCHING = "fetching"
 
 
-def session_expiry(*, timestamp: float, duration_minutes: int) -> int:
+class Session(TypedDict):
+    """A person's session with an OAuth server."""
+
+    token: str
+    # The Unix timestamp it expires at.
+    expires_at: int
+    # The server's tools in classic format.
+    tools: list[dict]
+    # The time on the clock at which they are to be fetched again.
+    tools_due_at: float
+
+
+def session_expiry(*, timestamp: int, duration_minutes: int) -> int:
     """
     Say when a session started now expires.
 
     Args:
-        timestamp (float): The Unix time now.
+        timestamp (int): The Unix time now.
         duration_minutes (int): How long a session lasts.
 
     Returns:
         int: The Unix timestamp it expires at.
     """
-    return int(timestamp) + duration_minutes * 60
+    return timestamp + duration_minutes * 60
 
 
-def is_session_not_expired(session: dict | None, timestamp: int) -> bool:
+def is_session_not_expired(session: Session | None, timestamp: int) -> bool:
     """
     Check if authentication session has not expired.
 
     Args:
-        session (Optional[dict]): Session data.
+        session (Session | None): The session.
         timestamp (int): Unix timestamp to compare against expiration.
 
     Returns:
         bool: True if session exists and has not expired, False otherwise.
     """
-    if not session or "expires_at" not in session:
-        return False
-    return timestamp < session["expires_at"]
+    return session is not None and timestamp < session["expires_at"]
 
 
-def expired_servers(sessions: dict[str, dict], timestamp: int) -> list[str]:
+def ended(session: Session) -> Session:
+    """
+    End a session, whose token its server refused.
+
+    Args:
+        session (Session): The session.
+
+    Returns:
+        Session: The session, expired at any time.
+    """
+    return {**session, "expires_at": 0}
+
+
+def expired_servers(sessions: Mapping[str, Session], timestamp: int) -> list[str]:
     """
     Name the servers a user's session has expired with.
 
     Args:
-        sessions (dict[str, dict]): The user's sessions by server name.
+        sessions (Mapping[str, Session]): The user's sessions by server name.
         timestamp (int): Unix timestamp to compare against expiration.
 
     Returns:
@@ -63,31 +88,27 @@ def expired_servers(sessions: dict[str, dict], timestamp: int) -> list[str]:
     ]
 
 
-def needs_tool_refresh(session: dict, *, timestamp: int, now: float) -> bool:
+def needs_tool_refresh(session: Session, *, timestamp: int, now: float) -> bool:
     """
     Tell whether a session's tools are to be fetched again.
 
     Args:
-        session (dict): Session data. One that does not say when its tools
-            are due has them fetched.
+        session (Session): The session.
         timestamp (int): Unix timestamp to compare against expiration.
         now (float): The time on the clock the tools are due by.
 
     Returns:
         bool: True for a live session whose tools are due.
     """
-    return (
-        is_session_not_expired(session, timestamp)
-        and session.get("tools_due_at", now) <= now
-    )
+    return is_session_not_expired(session, timestamp) and session["tools_due_at"] <= now
 
 
-def flatten_session_tools(sessions: dict[str, dict]) -> list[dict]:
+def flatten_session_tools(sessions: Mapping[str, Session]) -> list[dict]:
     """
     List the tools a user's sessions hold, server after server.
 
     Args:
-        sessions (dict[str, dict]): The user's sessions by server name.
+        sessions (Mapping[str, Session]): The user's sessions by server name.
 
     Returns:
         list[dict]: The tools in classic format.
@@ -96,29 +117,24 @@ def flatten_session_tools(sessions: dict[str, dict]) -> list[dict]:
 
 
 def create_bearer_auth_headers(
-    token: str,
-    additional_headers: dict[str, str] | None = None,
+    token: str, additional_headers: Mapping[str, str]
 ) -> dict[str, str]:
     """
     Create authorization headers for Bearer token authentication.
 
     Args:
         token (str): OAuth access token.
-        additional_headers (Optional[dict[str, str]]): Additional headers from server config.
+        additional_headers (Mapping[str, str]): Additional headers from server
+            config.
 
     Returns:
         dict[str, str]: HTTP headers with Bearer authorization and additional headers.
     """
-    headers = {
+    return {
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/json",
+        **additional_headers,
     }
-
-    # Add additional headers if provided
-    if additional_headers:
-        headers.update(additional_headers)
-
-    return headers
 
 
 @dataclass(frozen=True)
@@ -132,12 +148,12 @@ class ServerAccess:
     partition: str
 
 
-def access_to_server(server: dict, *, user_id: str, token: str) -> ServerAccess:
+def access_to_server(server: OAuthServer, *, user_id: str, token: str) -> ServerAccess:
     """
     Say how a person's requests reach an OAuth server.
 
     Args:
-        server (dict): The server as configured.
+        server (OAuthServer): The server.
         user_id (str): The user ID.
         token (str): The token of the person's session.
 
@@ -146,35 +162,69 @@ def access_to_server(server: dict, *, user_id: str, token: str) -> ServerAccess:
     """
     return ServerAccess(
         url=server["url"],
-        headers=create_bearer_auth_headers(token, server.get("additional_headers")),
+        headers=create_bearer_auth_headers(token, server["additional_headers"]),
         partition=cache_partition("user_federation", server["name"], user_id),
     )
 
 
-def held_tools(listing: ToolListing | None, *, server_index: int, now: float) -> dict:
+def new_session(
+    listing: ToolListing, *, token: str, expires_at: int, server_index: int, now: float
+) -> Session:
     """
-    Say what a session is to hold of the tools just asked for.
+    Build a person's session with a server.
 
     Args:
-        listing (ToolListing | None): The tools; None when they were not
-            listed.
+        listing (ToolListing): The tools the server gives them.
+        token (str): OAuth token.
+        expires_at (int): The Unix timestamp the session expires at.
         server_index (int): The OAuth server index.
         now (float): The time on the clock the tools are due by.
 
     Returns:
-        dict: The tools and when they are due again. Without a listing only
-            the latter, for the session to keep the tools it had.
+        Session: The session.
     """
-    if listing is None:
-        return {"tools_due_at": retry_at(now)}
     return {
+        "token": token,
+        "expires_at": expires_at,
         "tools": transform_mcp_listing_to_classic_tools(
             mcp_specs=listing.tools,
             auth_type="user_federation",
             server_index=server_index,
         ),
-        "tools_due_at": now + listing.lifetime_seconds,
+        "tools_due_at": due_at(listing, now),
     }
+
+
+def refreshed(
+    session: Session,
+    listing: ToolListing | Exception,
+    *,
+    server_index: int,
+    now: float,
+) -> Session:
+    """
+    Put the tools just asked for in a session.
+
+    Args:
+        session (Session): The session.
+        listing (ToolListing | Exception): The tools, or why they were not
+            listed.
+        server_index (int): The OAuth server index.
+        now (float): The time on the clock the tools are due by.
+
+    Returns:
+        Session: The session with the tools and when they are due again.
+            Without a listing it keeps the tools it had.
+    """
+    if isinstance(listing, Exception):
+        return {**session, "tools_due_at": retry_at(now)}
+    return new_session(
+        listing,
+        token=session["token"],
+        expires_at=session["expires_at"],
+        server_index=server_index,
+        now=now,
+    )
 
 
 def reauthorization_required_error(server_name: str) -> UserFacingError:
@@ -193,22 +243,40 @@ def reauthorization_required_error(server_name: str) -> UserFacingError:
     )
 
 
+def sessions_of(
+    sessions: Mapping[str, dict[str, Session]], user_id: str
+) -> dict[str, Session]:
+    """
+    Find a person's sessions.
+
+    Args:
+        sessions (Mapping[str, dict[str, Session]]): Everyone's sessions, by
+            user ID and server name.
+        user_id (str): The user ID.
+
+    Returns:
+        dict[str, Session]: The sessions themselves, by server name; empty if
+            there are none.
+    """
+    return sessions.get(user_id, {})
+
+
 def find_session(
-    sessions: Mapping[str, Mapping[str, dict]], user_id: str, server_name: str
-) -> dict:
+    sessions: Mapping[str, Mapping[str, Session]], user_id: str, server_name: str
+) -> Session | None:
     """
     Find a person's session with a server.
 
     Args:
-        sessions (Mapping[str, Mapping[str, dict]]): Everyone's sessions, by
+        sessions (Mapping[str, Mapping[str, Session]]): Everyone's sessions, by
             user ID and server name.
         user_id (str): The user ID.
         server_name (str): The MCP server name.
 
     Returns:
-        dict: The session itself, or an empty dict if there is none.
+        Session | None: The session itself, or None if there is none.
     """
-    return sessions.get(user_id, {}).get(server_name, {})
+    return sessions.get(user_id, {}).get(server_name)
 
 
 @dataclass(frozen=True)
@@ -218,17 +286,17 @@ class SessionDue:
     user_id: str
     server_name: str
     # It holds a token, which is not to be shown.
-    session: dict = field(repr=False)
+    session: Session = field(repr=False)
 
 
 def sessions_to_refresh(
-    sessions: Mapping[str, Mapping[str, dict]], *, timestamp: int, now: float
+    sessions: Mapping[str, Mapping[str, Session]], *, timestamp: int, now: float
 ) -> list[SessionDue]:
     """
     Say which sessions' tools are to be fetched again.
 
     Args:
-        sessions (Mapping[str, Mapping[str, dict]]): The sessions of every
+        sessions (Mapping[str, Mapping[str, Session]]): The sessions of every
             user, by user and server.
         timestamp (int): Unix timestamp to compare against expiration.
         now (float): The time on the clock the tools are due by.

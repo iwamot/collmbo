@@ -2,147 +2,93 @@
 A reply in a Slack thread, from its start to its end.
 """
 
-import asyncio
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 
 from cobito import (
-    SHUTDOWN_TEXT,
     Arrival,
+    FileCache,
     ReplyEvent,
     ReplyRenderer,
     RotatingChatStream,
-    WaitingReaction,
-    report_reply_failure,
+    streamed_reply,
+    waiting_reaction,
 )
 from slack_sdk.web.async_client import AsyncWebClient
 
-from app.attempt import attempt
 from app.bolt_logic import read_reply_failure
 from app.elicitation_logic import Paused
 from app.elicitation_service import set_aside_pause
+from app.env import SLACK_STREAM_BUFFER_SIZE
+from app.s3_service import open_file_cache
 
 logger = logging.getLogger(__name__)
 
 
-@dataclass
-class ReplyUnderWay:
-    """What a reply has opened so far."""
+@dataclass(frozen=True)
+class OpenReply:
+    """What a reply is made with while it is open."""
 
-    # Where a failure is told, once the reply has a message.
-    streamer: RotatingChatStream | None = None
-
-
-@asynccontextmanager
-async def marked_as_waiting(
-    client: AsyncWebClient, *, channel_id: str, message_ts: str
-) -> AsyncGenerator[None]:
-    """
-    Have a post marked as being worked on while the body runs.
-
-    A mark that cannot be put is left off.
-
-    Args:
-        client (AsyncWebClient): The Slack AsyncWebClient instance.
-        channel_id (str): The channel of the post.
-        message_ts (str): The post.
-    """
-    waiting = WaitingReaction(client, channel_id=channel_id, message_ts=message_ts)
-    try:
-        await waiting.add()
-        yield
-    finally:
-        # Not handled when it fails: `clear` does not raise then, and the mark
-        # stays, which is only a marker on a post already replied to.
-        await waiting.clear()
+    streamer: RotatingChatStream
+    # The copies of files to look in before downloading them.
+    file_cache: FileCache | None
 
 
 @asynccontextmanager
-async def failure_told(
-    client: AsyncWebClient, reply: ReplyUnderWay, *, channel_id: str, thread_ts: str
-) -> AsyncGenerator[None]:
-    """
-    Have a failure of the body told in the thread, and raised only as one of
-    telling it.
-
-    Args:
-        client (AsyncWebClient): The Slack AsyncWebClient instance.
-        reply (ReplyUnderWay): The reply, for its stream once it has one.
-        channel_id (str): The channel of the reply.
-        thread_ts (str): The thread of the reply.
-    """
+async def failure_logged() -> AsyncGenerator[None]:
+    """Have a failure of the body end in the log."""
     try:
         yield
     except Exception as error:
         failure = read_reply_failure(error)
         logger.log(failure.level, failure.reason, exc_info=True)
-        await report_reply_failure(
-            client,
-            channel_id=channel_id,
-            thread_ts=thread_ts,
-            streamer=reply.streamer,
-            text=failure.text,
-        )
 
 
 @asynccontextmanager
-async def stop_told(
-    client: AsyncWebClient, reply: ReplyUnderWay, *, channel_id: str, thread_ts: str
-) -> AsyncGenerator[None]:
+async def open_reply(
+    client: AsyncWebClient,
+    *,
+    channel_id: str,
+    thread_ts: str,
+    team_id: str | None,
+    recipient_user_id: str,
+    waiting_ts: str,
+) -> AsyncGenerator[OpenReply]:
     """
-    Tell in a thread that the app stopped before the body showed anything.
+    Have a reply open in a thread while the body makes it.
 
-    A reply that shows already is closed with the same words by
-    `cobito.close_open_streams`.
-
-    Args:
-        client (AsyncWebClient): The Slack AsyncWebClient instance.
-        reply (ReplyUnderWay): What the reply has opened so far.
-        channel_id (str): The channel of the thread.
-        thread_ts (str): The thread.
-    """
-    try:
-        yield
-    except asyncio.CancelledError:
-        if reply.streamer is None or reply.streamer.ts is None:
-            await attempt(
-                lambda: client.chat_postMessage(
-                    channel=channel_id, thread_ts=thread_ts, text=SHUTDOWN_TEXT
-                ),
-                failure="Could not tell a thread that its reply was stopped",
-            )
-        raise
-
-
-@asynccontextmanager
-async def reply_under_way(
-    client: AsyncWebClient, *, channel_id: str, thread_ts: str, waiting_ts: str
-) -> AsyncGenerator[ReplyUnderWay]:
-    """
-    Have a post marked as being worked on while the body replies to it.
-
-    However the body ends, the mark goes. A failure is told in the thread, and
-    is raised only as one of telling it. So is the app stopping, when nothing
-    of the reply shows yet.
+    A post is marked as being worked on meanwhile. A failure of the body, and
+    the app stopping, are told in the thread, and a failure goes no further
+    than the log.
 
     Args:
         client (AsyncWebClient): The Slack AsyncWebClient instance.
         channel_id (str): The channel of the reply.
         thread_ts (str): The thread of the reply.
+        team_id (str | None): The workspace's team ID.
+        recipient_user_id (str): Who the reply streams live for.
         waiting_ts (str): The post to mark.
 
     Yields:
-        ReplyUnderWay: For the body to note what it opens.
+        OpenReply: What to make the reply with.
     """
-    reply = ReplyUnderWay()
     async with (
-        marked_as_waiting(client, channel_id=channel_id, message_ts=waiting_ts),
-        failure_told(client, reply, channel_id=channel_id, thread_ts=thread_ts),
-        stop_told(client, reply, channel_id=channel_id, thread_ts=thread_ts),
+        failure_logged(),
+        open_file_cache(team_id) as file_cache,
+        streamed_reply(
+            client,
+            channel=channel_id,
+            thread_ts=thread_ts,
+            recipient_team_id=team_id,
+            recipient_user_id=recipient_user_id,
+            buffer_size=SLACK_STREAM_BUFFER_SIZE,
+            note_for=lambda error: read_reply_failure(error).text,
+        ) as streamer,
+        waiting_reaction(client, channel_id=channel_id, message_ts=waiting_ts),
     ):
-        yield reply
+        yield OpenReply(streamer, file_cache)
 
 
 async def show_reply(

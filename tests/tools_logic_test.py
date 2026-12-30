@@ -14,10 +14,11 @@ from litellm.types.utils import (
 from mcp.types import InputRequiredResult
 
 from app.elicitation_logic import Paused, read_input_request, unanswerable_text
-from app.mcp.config_logic import BearerServer, SharedServer
+from app.mcp.config_logic import BearerServer, OAuthServer, SharedServer
 from app.mcp.tools_logic import OWN_NAME_KEY, build_mcp_tool_name
 from app.tools_logic import (
     AbandonReply,
+    CallEnd,
     ClassicCall,
     ContinueReply,
     DecodedToolCall,
@@ -35,6 +36,9 @@ from app.tools_logic import (
     end_paused_call,
     format_rejected_tool_calls,
     is_mcp_tool_name,
+    name_of,
+    offered_name,
+    own_name,
     route_tool_call,
     split_tool_calls,
     tool_display_name,
@@ -92,21 +96,51 @@ def test_only_the_classic_tools_that_would_be_misrouted_are_skipped():
         for reserved in ("reserved", "get_weather", "n_0_get_weather"):
             usable, skipped = usable_classic_tools(tools, reserved_name=reserved)
             fits = [
-                not collide and name != reserved
+                name != "" and not collide and name != reserved
                 for name, collide in zip(names, collides, strict=True)
             ]
             assert usable == [t for t, fit in zip(given, fits, strict=True) if fit]
             # The operator is told of each other one, by its name and why.
             told = [
-                (name, "MCP" if collide else "reserved")
-                for name, collide, fit in zip(names, collides, fits, strict=True)
+                (repr(name), "MCP" if collide else "reserved")
+                if name
+                else (f"tool {place}", "no name")
+                for place, (name, collide, fit) in enumerate(
+                    zip(names, collides, fits, strict=True), 1
+                )
                 if not fit
             ]
             assert len(skipped) == len(told)
             for reason, (name, why) in zip(skipped, told, strict=True):
-                assert f"{name!r}:" in reason
+                assert f"{name}:" in reason
                 assert why in reason.partition(":")[2]
         assert tools == given
+
+
+def test_what_is_no_tool_is_skipped_and_the_rest_stay():
+    tool = {"type": "function", "function": {"name": "get_weather"}}
+    odd: list = [None, "x", 1, [], {}, {"function": None}, {"function": {"name": 1}}]
+    for one in odd:
+        for tools in ([one, tool], [tool, one], (one, tool)):
+            usable, [reason] = usable_classic_tools(tools, reserved_name="reserved")
+            assert usable == [tool]
+            assert f"tool {list(tools).index(one) + 1}:" in reason
+        if not isinstance(one, list):
+            usable, skipped = usable_classic_tools(one, reserved_name="reserved")
+            assert (usable, len(skipped)) == ([], 1)
+
+
+def test_the_names_of_a_tool_are_read_where_there_are_any():
+    for name in [*NAMES, ""]:
+        assert offered_name({"type": "function", "function": {"name": name}}) == name
+        for own in ("a.b", "", "日本"):
+            assert own_name({OWN_NAME_KEY: own}, name) == own
+        for none in ({}, {OWN_NAME_KEY: None}, {OWN_NAME_KEY: 1}):
+            assert own_name(none, name) == tool_display_name(name)
+    odd: list = [None, "x", 1, [], {}, {"name": None}, {"name": 1}]
+    assert offered_name({}) == ""
+    for function in odd:
+        assert offered_name({"function": function}) == ""
 
 
 def test_a_tool_is_shown_by_its_own_name_when_offered_or_as_it_reads():
@@ -189,6 +223,11 @@ def test_a_call_is_decoded_only_when_offered_and_given_an_object():
     others = [
         json.dumps(value) for value in [*VALUES, ["Tokyo"]] if value != VALUES[-1]
     ]
+    # JSON that Python does not read: a number too long, and lists too deep.
+    for name, arguments in product(TOOL_NAMES, ("9" * 5000, "[" * 100_000)):
+        result = decode_tool_call(name=name, arguments=arguments, tool_names=TOOL_NAMES)
+        assert isinstance(result, RejectedToolCall)
+        assert result.reason.startswith(f"Invalid arguments for {name}: ")
     for name in TOOL_NAMES:
         for arguments in broken:
             result = decode_tool_call(
@@ -225,6 +264,17 @@ BEARERS: list[BearerServer] = [
     }
     for name, token_env in (("held", "T0"), ("open1", "T1"), ("bare", "T2"))
 ]
+OAUTH: list[OAuthServer] = [
+    {
+        "name": f"own{i}",
+        "url": f"https://own{i}.example",
+        "upload_files": False,
+        "agentcore_provider": "github",
+        "scopes": [],
+        "additional_headers": {},
+    }
+    for i in range(3)
+]
 ENV = {"T0": "secret0", "T1": "secret1", "OTHER": "secret2"}
 CLASSIC_NAMES = ["get_weather", "n_x_search", "none_0_search"]
 MCP_NAMES = {
@@ -252,13 +302,15 @@ def _route(
     module: str | None = "tools",
     user: str | None = "U1",
     paused_before: bool = False,
+    configured: int = 3,
 ):
     return route_tool_call(
         name=name,
         arguments=arguments,
         tool_names={own: MCP_NAMES.get(own, (own,))[0] for own in offered},
-        no_auth_servers=NO_AUTH,
-        bearer_servers=BEARERS,
+        no_auth_servers=NO_AUTH[:configured],
+        bearer_servers=BEARERS[:configured],
+        oauth_servers=OAUTH[:configured],
         tools_module_name=module,
         user_id=user,
         env=ENV,
@@ -278,14 +330,14 @@ def test_a_call_goes_where_its_name_says_with_the_arguments_given():
         assert route.arguments == arguments
         if name in CLASSIC_NAMES:
             assert isinstance(route, ClassicCall)
-            assert route.module_name == "tools"
+            assert (route.module_name, route.function_name) == ("tools", name)
             continue
         spec, auth_type, index = MCP_NAMES[name]
         assert not isinstance(route, ClassicCall)
         assert route.tool_name == spec
         if auth_type == "user_federation":
             assert isinstance(route, UserServerCall)
-            assert (route.server_index, route.user_id) == (index, "U1")
+            assert (route.server, route.user_id) == (OAUTH[index], "U1")
         else:
             assert isinstance(route, SharedServerCall)
             servers = NO_AUTH if auth_type == "none" else BEARERS
@@ -333,6 +385,16 @@ def test_a_call_that_cannot_be_made_is_rejected_and_goes_nowhere():
             assert (_route(name, user=user) == unknown) is owned
 
 
+def test_a_call_to_a_server_no_longer_configured_goes_nowhere():
+    # A reply can pause under one configuration and go on under another.
+    for (name, (_, _, index)), configured, paused_before in product(
+        MCP_NAMES.items(), range(4), (False, True)
+    ):
+        route = _route(name, configured=configured, paused_before=paused_before)
+        gone = route == RejectedToolCall(reason=f"Unknown tool: {name}")
+        assert gone is (index >= configured), (name, configured)
+
+
 def test_a_paused_call_to_a_persons_own_server_goes_on_though_they_signed_out():
     # Their tools are offered only while they are signed in.
     others = [name for name in ROUTED if name not in MCP_NAMES]
@@ -357,6 +419,9 @@ def test_a_search_is_for_the_query_given_or_for_nothing():
         for other, user in product(({}, {"limit": 3}), ("U1", None)):
             route = _route(VECTOR_STORE_TOOL_NAME, json.dumps(given | other), user=user)
             assert route == SearchCall(query=given.get("query", "")), given
+    for query in (None, 1, True, ["hours"], {"a": "hours"}):
+        route = _route(VECTOR_STORE_TOOL_NAME, json.dumps({"query": query}))
+        assert route == SearchCall(query=""), query
 
 
 CALL = ChatCompletionMessageToolCall(
@@ -429,9 +494,14 @@ def test_an_abandoned_reply_gives_every_reason_in_order():
 def test_a_reply_is_abandoned_at_the_second_round_with_a_rejected_call():
     for size, rounds in product(range(3), range(4)):
         for reasons in product(REASONS, repeat=size):
-            given = list(reasons)
-            result = decide_after_tool_calls(given, rounds)
-            assert given == list(reasons)
+            answered = CallEnd(events=(), message={"role": "tool"})
+            # Calls that were answered stand between those that were rejected.
+            ends = [answered]
+            for reason in reasons:
+                ends += [replace(answered, rejection=reason), answered]
+            given = list(ends)
+            result = decide_after_tool_calls(ends, rounds)
+            assert ends == given
             if not reasons:
                 # A clean round keeps the count, so a later rejection still
                 # ends the reply.
@@ -472,7 +542,8 @@ def test_arguments_go_back_as_a_json_object_that_keeps_what_the_model_wrote():
     cut = [whole.strip()[:size] for whole in objects for size in range(1, 6)]
     for arguments in objects:
         assert arguments_to_send_back(arguments) == arguments
-    for arguments in others + [text for text in cut if text != "{}"]:
+    unread = ["9" * 5000, "[" * 100_000]
+    for arguments in others + unread + [text for text in cut if text != "{}"]:
         sent = json.loads(arguments_to_send_back(arguments))
         assert isinstance(sent, dict)
         assert list(sent.values()) == [arguments]
@@ -497,6 +568,7 @@ def test_an_answered_call_gives_its_files_and_then_ends():
             *FILES[:count],
             ToolResult(tool_use_id=call_id, error=rejected),
         ]
+        assert end.rejection == (text if rejected else None)
         # Every tool call is to be answered by its ID.
         assert end.message == {
             "tool_call_id": call_id,
@@ -534,3 +606,11 @@ def test_a_paused_call_waits_or_is_answered_with_why_nobody_was_asked():
                 "content": unanswerable_text("the paused reply could not be kept"),
             }
         assert tool_call.model_dump() == given
+
+
+def test_the_name_of_a_call_is_the_one_the_model_wrote():
+    for name in [*NAMES, "", None]:
+        call = ChatCompletionMessageToolCall(
+            id="c0", function=Function(name=name, arguments="{}")
+        )
+        assert name_of(call) == (name or "")

@@ -4,15 +4,17 @@ This module contains logic for handling Slack events and interactions.
 
 import logging
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from cobito import (
     REPLY_FAILURE_TEXT,
     TIMEOUT_TEXT,
+    determine_thread_ts_to_reply,
     is_post_in_dm,
     is_post_mentioned,
     is_retried_request,
 )
+from slack_bolt.authorization import AuthorizeResult
 from slack_bolt.context.base_context import BaseContext
 from slack_bolt.request.payload_utils import is_event
 
@@ -86,7 +88,7 @@ def read_reply_failure(error: Exception) -> ReplyFailure:
     return ReplyFailure(text, "Failed to reply", logging.ERROR)
 
 
-def is_asked_directly(payload: dict, *, bot_user_id: str | None) -> bool:
+def is_asked_directly(payload: dict, *, bot_user_id: str) -> bool:
     """
     Tell whether a post turns to the bot itself.
 
@@ -96,7 +98,7 @@ def is_asked_directly(payload: dict, *, bot_user_id: str | None) -> bool:
 
     Args:
         payload (dict): The Slack post payload.
-        bot_user_id (str | None): The bot's own user ID.
+        bot_user_id (str): The bot's own user ID.
 
     Returns:
         bool: True if the post mentions the bot or is in a DM with it.
@@ -104,29 +106,107 @@ def is_asked_directly(payload: dict, *, bot_user_id: str | None) -> bool:
     return is_post_mentioned(bot_user_id, payload) or is_post_in_dm(payload)
 
 
-def extract_user_id_from_context(context: BaseContext) -> str | None:
+def acting_user(context: BaseContext) -> str | None:
     """
-    Extract the user ID from a Bolt context object.
+    Tell who made the post or pressed the button Bolt hands over.
 
     Args:
         context (BaseContext): The Bolt context object.
 
     Returns:
-        Optional[str]: The user ID if available, None otherwise.
+        str | None: Their user ID; None when Bolt names nobody, as for some
+            bots' posts.
     """
-    return context.actor_user_id or context.user_id
+    return context.actor_user_id or context.user_id or None
 
 
-def extract_bot_scopes_from_context(context: BaseContext) -> Collection[str] | None:
+@dataclass(frozen=True)
+class Post:
+    """A post someone made, and the thread its answer goes into."""
+
+    channel_id: str
+    ts: str
+    thread_ts: str
+    user_id: str
+
+
+def read_post(payload: dict, *, user_id: str | None) -> Post | None:
     """
-    Extract the bot token's scopes from a Bolt context object.
+    Read a post as one to answer.
 
     Args:
-        context (BaseContext): The Bolt context object.
+        payload (dict): The Slack post payload.
+        user_id (str | None): Who made it, if anybody.
 
     Returns:
-        Collection[str] | None: The scopes, or None when they are not known.
+        Post | None: The post; None when it does not say where it was made, or
+            nobody made it, so there is nobody to answer.
     """
-    if context.authorize_result is None:
+    channel_id, ts = payload.get("channel"), payload.get("ts")
+    thread_ts = determine_thread_ts_to_reply(payload)
+    if not (isinstance(channel_id, str) and isinstance(ts, str)):
         return None
-    return context.authorize_result.bot_scopes
+    if thread_ts is None or user_id is None:
+        return None
+    return Post(channel_id=channel_id, ts=ts, thread_ts=thread_ts, user_id=user_id)
+
+
+@dataclass(frozen=True)
+class Bot:
+    """Collmbo as Slack knows it."""
+
+    user_id: str
+    # It is not to be shown.
+    token: str = field(repr=False)
+    # What the token may do; None when Slack does not say.
+    scopes: Collection[str] | None
+
+
+def read_bot(authorized: AuthorizeResult | None) -> Bot | ValueError:
+    """
+    Read whose the bot token is.
+
+    Args:
+        authorized (AuthorizeResult | None): What Slack said of the token.
+
+    Returns:
+        Bot | ValueError: Collmbo; or the error, returned rather than raised,
+            when Slack did not name a bot and its token.
+    """
+    if authorized is None or not authorized.bot_user_id or not authorized.bot_token:
+        return ValueError("Slack did not say which bot Collmbo is")
+    return Bot(
+        user_id=authorized.bot_user_id,
+        token=authorized.bot_token,
+        scopes=authorized.bot_scopes,
+    )
+
+
+def bot_of(context: BaseContext) -> Bot | ValueError:
+    """
+    Read from a Bolt context who Collmbo is.
+
+    Args:
+        context (BaseContext): The Bolt context object.
+
+    Returns:
+        Bot | ValueError: Collmbo; or the error, returned rather than raised,
+            when the context was not authorized as a bot.
+    """
+    return read_bot(context.authorize_result)
+
+
+def is_to_be_answered(told: bool | Exception) -> bool:
+    """
+    Tell whether to answer a post by what was told of whom it is for.
+
+    Args:
+        told (bool | Exception): Whether it is for the bot, or what telling
+            that failed with.
+
+    Returns:
+        bool: True only when it was told to be for the bot. A post nothing
+            could be told of may well be among people, where an answer would
+            be noise.
+    """
+    return told is True

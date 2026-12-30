@@ -9,6 +9,7 @@ stale.
 """
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from mcp.types import ListToolsResult, Tool
@@ -16,6 +17,7 @@ from mcp.types import ListToolsResult, Tool
 # How long a listing is kept when the server gives no lifetime: a server on
 # an older protocol has no way to give one.
 UNHINTED_LISTING_SECONDS = 3600
+UNHINTED_LISTING_MS = UNHINTED_LISTING_SECONDS * 1000
 
 # Bounds on how often a listing is fetched again. A lifetime of 0 means stale
 # at once, which would have the listing fetched on every check; the SDK keeps
@@ -30,6 +32,25 @@ class ToolListing:
 
     tools: list[Tool]
     lifetime_seconds: int
+
+
+def listing_of(pages: Sequence[ListToolsResult]) -> ToolListing:
+    """
+    Put the pages of a server's tool listing together.
+
+    Args:
+        pages (Sequence[ListToolsResult]): Every page, from the first.
+
+    Returns:
+        ToolListing: The tools from all pages, in the server's order, and how
+            long the first page says they stay fresh.
+    """
+    return ToolListing(
+        tools=[tool for page in pages for tool in page.tools],
+        lifetime_seconds=listing_lifetime_seconds(
+            stated_ttl_ms(pages[0]) if pages else None
+        ),
+    )
 
 
 def cache_partition(auth_type: str, server_name: str, user_id: str | None) -> str:
@@ -81,6 +102,20 @@ def listing_lifetime_seconds(ttl_ms: int | None) -> int:
     if ttl_ms is None:
         return UNHINTED_LISTING_SECONDS
     return min(max(ttl_ms // 1000, SHORTEST_LISTING_SECONDS), LONGEST_LISTING_SECONDS)
+
+
+def due_at(listing: ToolListing, now: float) -> float:
+    """
+    Say when a server whose tools were listed is asked again.
+
+    Args:
+        listing (ToolListing): Its tools.
+        now (float): The time on the clock the tools are due by.
+
+    Returns:
+        float: The time the listing goes stale, a day off at most.
+    """
+    return now + min(listing.lifetime_seconds, LONGEST_LISTING_SECONDS)
 
 
 def retry_at(now: float) -> float:

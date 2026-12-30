@@ -9,6 +9,7 @@ from app.mcp.cache_logic import (
     SHORTEST_LISTING_SECONDS,
     UNHINTED_LISTING_SECONDS,
     ToolListing,
+    cache_partition,
 )
 from app.mcp.config_logic import BearerServer, SharedServer
 from app.mcp.shared_tools_logic import (
@@ -19,6 +20,7 @@ from app.mcp.shared_tools_logic import (
     _is_due,
     list_loaded_tools,
     loaded_tools,
+    no_tools_without_token,
     servers_to_load,
 )
 from app.mcp.tools_logic import transform_mcp_listing_to_classic_tools
@@ -73,7 +75,13 @@ def test_the_servers_due_are_loaded_in_order_with_their_own_token():
             if due_at is not None:
                 loaded["none", i] = LoadedTools([], due_at)
             if due:
-                expected.append(ServerToLoad(("none", i), _no_auth(i)))
+                expected.append(
+                    ServerToLoad(
+                        ("none", i),
+                        _no_auth(i),
+                        cache_partition("none", f"open {i}", None),
+                    )
+                )
         for i, ((due_at, due), token) in enumerate(bearer):
             if due_at is not None:
                 loaded["bearer", i] = LoadedTools([], due_at)
@@ -81,7 +89,14 @@ def test_the_servers_due_are_loaded_in_order_with_their_own_token():
                 env[f"TOKEN_{i}"] = f"{token}{i}" if token else ""
             if due and token:
                 headers = {"Authorization": f"Bearer {token}{i}"}
-                expected.append(ServerToLoad(("bearer", i), _bearer(i), headers))
+                expected.append(
+                    ServerToLoad(
+                        ("bearer", i),
+                        _bearer(i),
+                        cache_partition("bearer", f"keyed {i}", None),
+                        headers,
+                    )
+                )
             elif due:
                 expected.append(ServerWithoutToken(("bearer", i), _bearer(i)))
         given = deepcopy((loaded, env))
@@ -100,7 +115,7 @@ def test_the_servers_due_are_loaded_in_order_with_their_own_token():
 
 def test_a_token_is_not_shown_with_the_server():
     for token in ("s-1", "日本"):
-        due = ServerToLoad(("bearer", 0), _bearer(0), {"Authorization": token})
+        due = ServerToLoad(("bearer", 0), _bearer(0), "p", {"Authorization": token})
         assert token not in repr(due)
 
 
@@ -128,23 +143,36 @@ def test_the_tools_are_listed_in_configuration_order_however_they_were_loaded():
             assert loaded == given
 
 
-def test_a_server_gives_its_tools_until_they_go_stale_or_none_for_a_while():
-    dues: list[ServerToLoad | ServerWithoutToken] = [
-        ServerToLoad(("none", 2), _no_auth(2)),
-        ServerToLoad(("bearer", 0), _bearer(0), {"Authorization": "Bearer s"}),
-        ServerWithoutToken(("bearer", 1), _bearer(1)),
+def test_servers_of_any_other_kind_come_last():
+    keys: list[ServerKey] = [("", 0), ("bearer", 1), ("none", 0), ("bearer", 0)]
+    loaded = {key: LoadedTools([{"of": key}], NOW) for key in keys}
+    assert [tool["of"] for tool in list_loaded_tools(loaded)] == [
+        ("none", 0),
+        ("bearer", 0),
+        ("bearer", 1),
+        ("", 0),
     ]
+
+
+def test_a_server_gives_its_tools_until_they_go_stale_or_none_for_a_while():
+    keys: list[ServerKey] = [("none", 2), ("bearer", 0)]
     tools = [Tool(name=name, input_schema={}) for name in ("run", "find")]
-    for due, size, lifetime in product(dues, [None, 0, 1, 2], [30, 3600]):
-        listing = None if size is None else ToolListing(tools[:size], lifetime)
-        loaded = loaded_tools(due, listing, now=NOW)
-        if isinstance(due, ServerWithoutToken):
-            # Its token does not come while Collmbo runs.
-            assert loaded == LoadedTools([], NOW + UNHINTED_LISTING_SECONDS)
-        elif size is None:
-            assert loaded == LoadedTools([], NOW + SHORTEST_LISTING_SECONDS)
-        else:
-            assert loaded.due_at == NOW + lifetime
-            assert loaded.tools == transform_mcp_listing_to_classic_tools(
-                mcp_specs=tools[:size], auth_type=due.key[0], server_index=due.key[1]
-            )
+    for key, size, lifetime in product(keys, range(3), [30, 3600]):
+        loaded = loaded_tools(key, ToolListing(tools[:size], lifetime), now=NOW)
+        assert loaded.due_at == NOW + lifetime
+        assert loaded.tools == transform_mcp_listing_to_classic_tools(
+            mcp_specs=tools[:size], auth_type=key[0], server_index=key[1]
+        )
+    for key, error in product(keys, [RuntimeError("down"), TimeoutError()]):
+        # Not listed: asked again at the next check.
+        assert loaded_tools(key, error, now=NOW) == LoadedTools(
+            [], NOW + SHORTEST_LISTING_SECONDS
+        )
+
+
+def test_a_server_without_its_token_gives_nothing_for_long():
+    for now in (0.0, NOW, 1e6):
+        # The token does not come while Collmbo runs.
+        assert no_tools_without_token(now) == LoadedTools(
+            [], now + UNHINTED_LISTING_SECONDS
+        )

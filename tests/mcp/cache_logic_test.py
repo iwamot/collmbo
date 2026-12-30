@@ -10,8 +10,11 @@ from app.mcp.cache_logic import (
     LONGEST_LISTING_SECONDS,
     SHORTEST_LISTING_SECONDS,
     UNHINTED_LISTING_SECONDS,
+    ToolListing,
     cache_partition,
+    due_at,
     listing_lifetime_seconds,
+    listing_of,
     retry_at,
     stated_ttl_ms,
 )
@@ -83,3 +86,29 @@ def test_a_server_that_failed_is_asked_again_as_soon_as_any_is():
     for now in (0.0, 0.5, 1e6):
         soonest = min(listing_lifetime_seconds(ttl_ms) for ttl_ms in TTLS)
         assert retry_at(now) == now + soonest
+        for lifetime in (soonest, 3600, 86400, 86401, 10**400):
+            due = due_at(ToolListing([], lifetime), now)
+            assert due == now + min(lifetime, 86400)
+
+
+def test_a_listing_is_every_page_in_order_fresh_as_the_first_says():
+    pages = [
+        ListToolsResult.model_validate(
+            {
+                "tools": [{"name": name, "inputSchema": {}} for name in names],
+                "ttlMs": ttl_ms,
+            }
+        )
+        for names, ttl_ms in (([], 60_000), (["a"], 120_000), (["b", "a"], 180_000))
+    ]
+    for size in range(1, 4):
+        for picked in itertools.permutations(pages, size):
+            given = [page.model_copy(deep=True) for page in picked]
+            listing = listing_of(picked)
+            assert [tool.name for tool in listing.tools] == [
+                tool.name for page in given for tool in page.tools
+            ]
+            assert listing.lifetime_seconds * 1000 == given[0].ttl_ms
+            assert list(picked) == given
+    # A listing of no page has no tools, and says nothing of how long.
+    assert listing_of([]) == ToolListing([], listing_lifetime_seconds(None))

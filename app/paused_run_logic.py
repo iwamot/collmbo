@@ -9,12 +9,20 @@ server asked. `paused_run_service` says where it is kept.
 
 from __future__ import annotations
 
+import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
-from typing import cast
 
-from cobito import METADATA_MAX_BYTES, QueuedRequest, add_request, metadata_bytes
+from cobito import (
+    METADATA_MAX_BYTES,
+    NotARequestError,
+    QueuedRequest,
+    add_request,
+    metadata_bytes,
+    parse_queued_request,
+)
+from litellm.types.utils import ChatCompletionMessageToolCall
 
 from app.elicitation_logic import (
     Paused,
@@ -43,7 +51,35 @@ def ts_of(reply: dict, *, waiting_ts: str) -> str:
     Returns:
         str: The reply's ts.
     """
-    return reply.get("ts", waiting_ts)
+    ts = reply.get("ts")
+    return ts if isinstance(ts, str) else waiting_ts
+
+
+@dataclass(frozen=True)
+class PausedRun:
+    """A paused reply, read back."""
+
+    channel: str
+    thread_ts: str
+    # Who the reply is for; None for nobody.
+    user_id: str | None
+    # The first reply the model was sent; None when the run does not say.
+    from_ts: str | None
+    # The last reply being answered.
+    until_ts: str
+    # The request from outside Slack the reply answers, if any.
+    request: QueuedRequest | None
+    # The reply's messages so far.
+    turn: tuple[dict, ...]
+    # The paused call first, then the ones after it.
+    tool_calls: tuple[ChatCompletionMessageToolCall, ...]
+    # What the server asked, in its order, and the state it gave.
+    questions: tuple[Question, ...]
+    request_state: str | None
+
+
+class UnreadableRunError(ValueError):
+    """What was kept does not read as a paused reply."""
 
 
 def build_paused_run(
@@ -52,8 +88,9 @@ def build_paused_run(
     channel: str,
     thread_ts: str,
     user_id: str | None,
-    from_ts: str,
-    until_ts: str,
+    waiting_ts: str,
+    read: Sequence[dict],
+    sent: Sequence[dict],
     request: QueuedRequest | None,
     turn: list[dict],
 ) -> dict:
@@ -65,8 +102,11 @@ def build_paused_run(
         channel (str): The channel the reply is in.
         thread_ts (str): The thread the reply is in.
         user_id (str | None): Who the reply is for; None for nobody.
-        from_ts (str): The ts of the first reply the model was sent.
-        until_ts (str): The ts of the last reply of the conversation.
+        waiting_ts (str): The ts of the post being answered.
+        read (Sequence[dict]): The replies of the conversation.
+        sent (Sequence[dict]): The replies the model was sent. The reply goes
+            on with these, not with what was left out for the model to take
+            it.
         request (QueuedRequest | None): The request from outside Slack the
             reply answers, if any.
         turn (list[dict]): The reply's messages so far.
@@ -78,8 +118,8 @@ def build_paused_run(
         "channel": channel,
         "thread_ts": thread_ts,
         "user_id": user_id,
-        "from_ts": from_ts,
-        "until_ts": until_ts,
+        "from_ts": ts_of(sent[0], waiting_ts=waiting_ts) if sent else None,
+        "until_ts": ts_of(read[-1], waiting_ts=waiting_ts) if read else waiting_ts,
         "request": None if request is None else asdict(request),
         "turn": without_thinking(turn),
         "tool_calls": list(call.tool_calls),
@@ -101,6 +141,19 @@ def metadata_holding(run: dict) -> dict | None:
     """
     metadata = paused_metadata({"run": run})
     return metadata if metadata_bytes(metadata) <= METADATA_MAX_BYTES else None
+
+
+def metadata_pointing_to(key: str) -> dict:
+    """
+    Say in the asking message where its paused reply is kept.
+
+    Args:
+        key (str): The key in the bucket.
+
+    Returns:
+        dict: The message's metadata.
+    """
+    return paused_metadata({"run_key": key})
 
 
 def build_question(call: PausedCall, *, metadata: dict) -> Paused:
@@ -140,6 +193,22 @@ class IgnoredPress:
     level: int
 
 
+def messages_in(data: object) -> list[dict]:
+    """
+    List the messages of what Slack answered.
+
+    Args:
+        data (object): The answer's body.
+
+    Returns:
+        list[dict]: The messages, in order; empty when it holds none.
+    """
+    messages = data.get("messages") if isinstance(data, Mapping) else None
+    if not isinstance(messages, list):
+        return []
+    return [message for message in messages if isinstance(message, dict)]
+
+
 def read_pressed_question(
     messages: Sequence[dict], *, message_ts: str
 ) -> PressedQuestion | IgnoredPress:
@@ -160,52 +229,122 @@ def read_pressed_question(
         return IgnoredPress(
             "Pressed a question that keeps no paused reply", logging.WARNING
         )
-    if not awaits_answer(message["blocks"]):
+    blocks = message.get("blocks")
+    blocks = blocks if isinstance(blocks, list) else []
+    blocks = [block for block in blocks if isinstance(block, dict)]
+    if not awaits_answer(blocks):
         return IgnoredPress(
             "Pressed a question that was answered already", logging.INFO
         )
+    text = message.get("text")
     return PressedQuestion(
-        text=message.get("text", ""), blocks=message["blocks"], payload=payload
+        text=text if isinstance(text, str) else "", blocks=blocks, payload=payload
     )
 
 
-def questions_of(run: dict) -> list[Question]:
+def read_tool_call(kept: object) -> ChatCompletionMessageToolCall | None:
     """
-    Read what a paused reply waits for.
+    Read back a tool call.
 
     Args:
-        run (dict): The paused reply. Only questions that could be read were
-            asked and kept.
+        kept (object): The call, as JSON.
 
     Returns:
-        list[Question]: The questions, in the server's order.
+        ChatCompletionMessageToolCall | None: The call; None when what is kept
+            is no call that can be answered.
     """
-    return cast("list[Question]", read_questions(run["result"]["inputRequests"]))
+    function = kept.get("function") if isinstance(kept, dict) else None
+    if (
+        not isinstance(kept, dict)
+        or not isinstance(function, dict)
+        or not isinstance(kept.get("id"), str)
+        or not isinstance(function.get("arguments"), str)
+    ):
+        return None
+    try:
+        return ChatCompletionMessageToolCall(**kept)
+    except TypeError, ValueError:
+        return None
 
 
-def request_of(run: dict) -> QueuedRequest | None:
+def read_request(kept: object) -> QueuedRequest | NotARequestError | None:
     """
-    Read the request from outside Slack a paused reply answers.
+    Read back the request from outside Slack a paused reply answers.
 
     Args:
-        run (dict): The paused reply.
+        kept (object): The request, as JSON; None when the reply answers a
+            post.
 
     Returns:
-        QueuedRequest | None: The request, or None when it answers a post.
+        QueuedRequest | NotARequestError | None: The request, or None when
+            there is none; or the error, returned rather than raised, when
+            what is kept is no request.
     """
-    request = run.get("request")
-    return None if request is None else QueuedRequest(**request)
+    return None if kept is None else parse_queued_request(json.dumps(kept))
+
+
+def read_run(kept: object) -> PausedRun | UnreadableRunError:
+    """
+    Read back a paused reply.
+
+    Args:
+        kept (object): What `build_paused_run` built, back from JSON. One
+            paused by a version that did not keep "from_ts" has none.
+
+    Returns:
+        PausedRun | UnreadableRunError: The reply; or the error, returned
+            rather than raised, that says what of it cannot be read.
+    """
+    if not isinstance(kept, dict):
+        return UnreadableRunError("The paused reply is no JSON object")
+    channel, thread_ts = kept.get("channel"), kept.get("thread_ts")
+    until_ts = kept.get("until_ts")
+    if not (
+        isinstance(channel, str)
+        and isinstance(thread_ts, str)
+        and isinstance(until_ts, str)
+    ):
+        return UnreadableRunError("The paused reply does not say where it goes on")
+    request = read_request(kept.get("request"))
+    if isinstance(request, NotARequestError):
+        return UnreadableRunError(f"The paused reply's request: {request}")
+    turn, calls = kept.get("turn"), kept.get("tool_calls")
+    if not isinstance(turn, list) or not all(isinstance(m, dict) for m in turn):
+        return UnreadableRunError("The paused reply's messages are no list of objects")
+    calls = calls if isinstance(calls, list) else []
+    tool_calls = [read_tool_call(call) for call in calls]
+    readable = tuple(call for call in tool_calls if call is not None)
+    if not readable or len(readable) < len(tool_calls):
+        return UnreadableRunError("The paused reply has no tool calls to go on with")
+    result = kept.get("result")
+    result = result if isinstance(result, dict) else {}
+    questions = read_questions(result.get("inputRequests"))
+    if isinstance(questions, str):
+        return UnreadableRunError(f"The paused reply's question: {questions}")
+    user_id, from_ts = kept.get("user_id"), kept.get("from_ts")
+    request_state = result.get("requestState")
+    return PausedRun(
+        channel=channel,
+        thread_ts=thread_ts,
+        user_id=user_id if isinstance(user_id, str) else None,
+        from_ts=from_ts if isinstance(from_ts, str) else None,
+        until_ts=until_ts,
+        request=request,
+        turn=tuple(turn),
+        tool_calls=readable,
+        questions=tuple(questions),
+        request_state=request_state if isinstance(request_state, str) else None,
+    )
 
 
 def conversation_of(
-    run: dict, replies: list[dict], *, bot_user_id: str | None
+    run: PausedRun, replies: list[dict], *, bot_user_id: str | None
 ) -> list[dict]:
     """
     Cut a thread down to the conversation a paused reply was answering.
 
     Args:
-        run (dict): The paused reply. One paused by a version that did not
-            keep "from_ts" has none.
+        run (PausedRun): The paused reply.
         replies (list[dict]): The thread's replies, as they are now.
         bot_user_id (str | None): Collmbo's own user ID.
 
@@ -213,50 +352,62 @@ def conversation_of(
         list[dict]: The replies, ending on the request when the reply answers
             one from outside Slack.
     """
-    kept = replies_between(
-        replies, from_ts=run.get("from_ts"), until_ts=run["until_ts"]
-    )
-    request = request_of(run)
-    if request is None:
+    kept = replies_between(replies, from_ts=run.from_ts, until_ts=run.until_ts)
+    if run.request is None:
         return kept
-    return add_request(kept, request, bot_user_id=bot_user_id)
+    return add_request(kept, run.request, bot_user_id=bot_user_id)
 
 
-def resume(run: dict, responses: dict[str, dict]) -> Resumed:
+def resume(run: PausedRun, responses: dict[str, dict]) -> Resumed:
     """
     Put an answer to the calls a paused reply goes on with.
 
     Args:
-        run (dict): The paused reply.
+        run (PausedRun): The paused reply.
         responses (dict[str, dict]): The answer to each question by its key.
 
     Returns:
         Resumed: The answer the reply goes on with.
     """
     return Resumed(
-        tool_calls=tuple(run["tool_calls"]),
+        tool_calls=run.tool_calls,
+        turn=list(run.turn),
         input_responses=responses,
-        request_state=run["result"].get("requestState"),
+        request_state=run.request_state,
     )
 
 
 @dataclass(frozen=True)
 class RunInBucket:
-    """The key a paused reply is kept under in the bucket."""
+    """Where a paused reply is kept in S3."""
 
+    bucket: str
     key: str
 
 
-def find_run(payload: dict) -> dict | RunInBucket:
+def find_run(
+    payload: dict, *, bucket: str | None
+) -> PausedRun | RunInBucket | UnreadableRunError:
     """
     Find the paused reply an asking message is about.
 
     Args:
         payload (dict): What the message's metadata keeps.
+        bucket (str | None): The bucket paused replies are kept in, if any.
 
     Returns:
-        dict | RunInBucket: The paused reply, or where it is.
+        PausedRun | RunInBucket | UnreadableRunError: The paused reply, or
+            where it is; or the error, returned rather than raised, when it
+            cannot be read or got at.
     """
     if "run" in payload:
-        return payload["run"]
-    return RunInBucket(payload["run_key"])
+        return read_run(payload["run"])
+    key = payload.get("run_key")
+    if not isinstance(key, str):
+        return UnreadableRunError("The message keeps no paused reply")
+    if bucket is None:
+        return UnreadableRunError(
+            f"The paused reply is in a bucket, as {key}, and PAUSED_RUN_BUCKET is "
+            "not set"
+        )
+    return RunInBucket(bucket, key)
