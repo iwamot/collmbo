@@ -385,15 +385,19 @@ def _structured_text(result: CallToolResult) -> str | None:
         result (CallToolResult): The tool result from the MCP server.
 
     Returns:
-        str | None: The structured content as JSON, or None when the result
-            has none or its blocks hold text.
+        str | None: The structured content as JSON, or a note that it was
+            there when it cannot be written so; None when the result has none
+            or its blocks hold text.
     """
     # The server may give null, which is a value too.
     if "structured_content" not in result.model_fields_set:
         return None
     if any((_own_text(block) or "").strip() for block in result.content):
         return None
-    return json.dumps(result.structured_content, ensure_ascii=False)
+    try:
+        return json.dumps(result.structured_content, ensure_ascii=False)
+    except TypeError, ValueError, RecursionError:
+        return "[structured content omitted]"
 
 
 def render_tool_result(

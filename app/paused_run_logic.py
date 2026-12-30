@@ -305,7 +305,13 @@ def read_request(kept: object) -> QueuedRequest | NotARequestError | None:
             there is none; or the error, returned rather than raised, when
             what is kept is no request.
     """
-    return None if kept is None else parse_queued_request(json.dumps(kept))
+    if kept is None:
+        return None
+    try:
+        text = json.dumps(kept)
+    except TypeError, ValueError, RecursionError:
+        return NotARequestError("What is kept is no JSON value")
+    return parse_queued_request(text)
 
 
 def read_run(kept: object) -> PausedRun | UnreadableRunError:

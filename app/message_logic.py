@@ -54,7 +54,7 @@ def _filled_in(template: str, bot_user_id: str | None) -> str:
     """Put the bot's user ID in the template; other braces stay as written."""
     try:
         return template.format(bot_user_id=bot_user_id)
-    except ValueError, LookupError, AttributeError:
+    except ValueError, LookupError, AttributeError, TypeError:
         return template.replace("{bot_user_id}", str(bot_user_id))
 
 
@@ -336,7 +336,7 @@ def with_cache_points(
 
     Returns:
         list[dict]: The messages, the last content item of each of the two
-            marked.
+            marked; one without such an item is left as it is.
     """
     user_indexes = [i for i, m in enumerate(messages) if m.get("role") == "user"]
     if not (prompt_caching_enabled and len(user_indexes) >= 2):
@@ -346,11 +346,12 @@ def with_cache_points(
         cache_control["ttl"] = prompt_caching_ttl
     marked = list(messages)
     for i in user_indexes[-2:]:
-        *others, last = messages[i]["content"]
-        marked[i] = {
-            **messages[i],
-            "content": [*others, {**last, "cache_control": cache_control}],
-        }
+        match messages[i].get("content"):
+            case [*others, dict(last)]:
+                marked[i] = {
+                    **messages[i],
+                    "content": [*others, {**last, "cache_control": cache_control}],
+                }
     return marked
 
 

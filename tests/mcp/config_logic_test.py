@@ -12,6 +12,7 @@ from app.mcp.config_logic import (
     _shared_server,
     agentcore_provider,
     build_bearer_headers,
+    header_text,
     headers_of,
     oauth_server_at,
     oauth_server_place,
@@ -355,6 +356,26 @@ def test_text_of_without_default(keys: dict, expected: str):
 )
 def test_headers_of(server: dict, expected: dict[str, str]):
     assert headers_of(server) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("x", "x"),
+        ("", ""),
+        (2, "2"),
+        (1.5, "1.5"),
+        (date(2022, 6, 28), "2022-06-28"),
+        (datetime(2022, 6, 28, 1, 2), "2022-06-28 01:02:00"),
+        pytest.param(10**5000, None, id="more digits than Python writes"),
+        (True, None),
+        (None, None),
+        (["x"], None),
+        ({}, None),
+    ],
+)
+def test_header_text(value: object, expected: str | None):
+    assert header_text(value) == expected
 
 
 @pytest.mark.parametrize(

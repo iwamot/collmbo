@@ -652,6 +652,9 @@ def _structured(value: object, *content: ContentBlock) -> CallToolResult:
         (_structured(1, IMAGE, LINK, PDF), "1"),
         (_structured(1, _text(""), _text(" \n"), _resource("")), "1"),
         (_structured(1, _blob("", "text/plain")), "1"),
+        # What JSON cannot hold, or Python cannot write as it.
+        (_structured({"a": {1}}), "[structured content omitted]"),
+        (_structured({"a": 10**5000}), "[structured content omitted]"),
         # A result with text has told it already.
         (_structured(1, _text("1")), None),
         (_structured(1, IMAGE, _text("One.")), None),

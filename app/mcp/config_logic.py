@@ -113,13 +113,31 @@ def headers_of(server: dict) -> dict[str, str]:
     headers = server.get("additional_headers")
     if not isinstance(headers, Mapping):
         return {}
+    texts = {name: header_text(value) for name, value in headers.items()}
     return {
-        name: str(value)
-        for name, value in headers.items()
-        if isinstance(name, str)
-        and isinstance(value, str | int | float | date)
-        and not isinstance(value, bool)
+        name: text
+        for name, text in texts.items()
+        if isinstance(name, str) and text is not None
     }
+
+
+def header_text(value: object) -> str | None:
+    """
+    Write a header's value as text.
+
+    Args:
+        value (object): The value, as YAML read it.
+
+    Returns:
+        str | None: The text; None for a value no header can hold, and for a
+            whole number longer than Python writes out.
+    """
+    if isinstance(value, bool) or not isinstance(value, str | int | float | date):
+        return None
+    try:
+        return str(value)
+    except ValueError:
+        return None
 
 
 def text_of(keys: Mapping, key: str, default: str = "") -> str:
