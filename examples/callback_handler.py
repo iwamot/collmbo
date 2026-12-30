@@ -13,7 +13,8 @@ class CallbackHandler(CustomLogger):
         if not messages or messages[-1].get("role") != "user":
             return
 
-        messages = [messages[-1]]
+        # A copy: Collmbo sends the same messages again after a tool call.
+        messages = [copy.deepcopy(messages[-1])]
         content = messages[0].get("content")
         if isinstance(content, list):
             for c in content:
