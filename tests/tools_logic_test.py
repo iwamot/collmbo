@@ -1,9 +1,10 @@
+import itertools
 import json
 from copy import deepcopy
 from dataclasses import replace
 from itertools import product
 
-from cobito import FileOutput
+from cobito import FileOutput, ToolResult
 from litellm.types.utils import (
     ChatCompletionMessageCustomToolCall,
     ChatCompletionMessageToolCall,
@@ -12,7 +13,7 @@ from litellm.types.utils import (
 )
 from mcp.types import InputRequiredResult
 
-from app.elicitation_logic import read_input_request, unanswerable_text
+from app.elicitation_logic import Paused, read_input_request, unanswerable_text
 from app.mcp.config_logic import BearerServer, SharedServer
 from app.mcp.tools_logic import OWN_NAME_KEY, build_mcp_tool_name
 from app.tools_logic import (
@@ -30,14 +31,17 @@ from app.tools_logic import (
     collect_tool_names,
     decide_after_tool_calls,
     decode_tool_call,
+    end_answered_call,
+    end_paused_call,
     format_rejected_tool_calls,
     is_mcp_tool_name,
     route_tool_call,
-    split_classic_tools_by_mcp_collision,
-    split_classic_tools_by_reserved_name,
     split_tool_calls,
     tool_display_name,
+    tool_shown,
     tools_for_model,
+    tools_owner,
+    usable_classic_tools,
 )
 from app.vector_store_logic import VECTOR_STORE_TOOL_NAME
 from tests.mcp.tools_logic_test import NAMES, read_by_hand
@@ -82,29 +86,44 @@ def _toolsets():
             yield tools, names, [collides for *_, collides in picked]
 
 
-def _parted(tools: list[dict], apart: list[bool]) -> tuple[list[dict], list[dict]]:
-    return (
-        [tool for tool, is_apart in zip(tools, apart, strict=True) if not is_apart],
-        [tool for tool, is_apart in zip(tools, apart, strict=True) if is_apart],
-    )
-
-
-def test_the_tools_named_as_an_mcp_tool_are_set_apart_in_order():
-    for tools, _, collides in _toolsets():
-        given = deepcopy(tools)
-        assert split_classic_tools_by_mcp_collision(tools) == _parted(tools, collides)
-        assert tools == given
-
-
-def test_the_tools_of_the_reserved_name_are_set_apart_in_order():
-    for tools, names, _ in _toolsets():
+def test_only_the_classic_tools_that_would_be_misrouted_are_skipped():
+    for tools, names, collides in _toolsets():
         given = deepcopy(tools)
         for reserved in ("reserved", "get_weather", "n_0_get_weather"):
-            apart = [name == reserved for name in names]
-            assert split_classic_tools_by_reserved_name(tools, reserved) == _parted(
-                tools, apart
-            )
+            usable, skipped = usable_classic_tools(tools, reserved_name=reserved)
+            fits = [
+                not collide and name != reserved
+                for name, collide in zip(names, collides, strict=True)
+            ]
+            assert usable == [t for t, fit in zip(given, fits, strict=True) if fit]
+            # The operator is told of each other one, by its name and why.
+            told = [
+                (name, "MCP" if collide else "reserved")
+                for name, collide, fit in zip(names, collides, fits, strict=True)
+                if not fit
+            ]
+            assert len(skipped) == len(told)
+            for reason, (name, why) in zip(skipped, told, strict=True):
+                assert f"{name!r}:" in reason
+                assert why in reason.partition(":")[2]
         assert tools == given
+
+
+def test_a_tool_is_shown_by_its_own_name_when_offered_or_as_it_reads():
+    for name in NAMES:
+        read = read_by_hand(name)
+        assert tool_shown(name, {"other": "x"}) == (name if read is None else read[0])
+        # A renamed tool does not read as the name its server gave it.
+        for own in ("a.b", "", "日本"):
+            assert tool_shown(name, {"other": "x", name: own}) == own
+
+
+def test_only_a_users_own_dm_offers_their_tools():
+    # A channel, a DM, and a private channel or group DM.
+    channels = {"C0AAA0001": False, "D0AAA0001": True, "G0AAA0001": False}
+    for channel, user_id in product([None, "", *channels], [None, "", "U1", "W1"]):
+        owner = user_id if channels.get(channel or "", False) and user_id else None
+        assert tools_owner(channel, user_id) == owner, (channel, user_id)
 
 
 def test_each_name_offered_is_collected_with_the_tools_own():
@@ -333,8 +352,11 @@ def test_a_paused_call_to_a_persons_own_server_goes_on_though_they_signed_out():
             assert route == RejectedToolCall(reason=f"Unknown tool: {name}")
 
 
-def test_a_search_without_a_query_searches_for_nothing():
-    assert _route(VECTOR_STORE_TOOL_NAME) == SearchCall(query="")
+def test_a_search_is_for_the_query_given_or_for_nothing():
+    for given in ({}, *({"query": query} for query in ("", " ", "hours", "日本\n"))):
+        for other, user in product(({}, {"limit": 3}), ("U1", None)):
+            route = _route(VECTOR_STORE_TOOL_NAME, json.dumps(given | other), user=user)
+            assert route == SearchCall(query=given.get("query", "")), given
 
 
 CALL = ChatCompletionMessageToolCall(
@@ -454,3 +476,61 @@ def test_arguments_go_back_as_a_json_object_that_keeps_what_the_model_wrote():
         sent = json.loads(arguments_to_send_back(arguments))
         assert isinstance(sent, dict)
         assert list(sent.values()) == [arguments]
+
+
+def test_an_answered_call_gives_its_files_and_then_ends():
+    for call_id, name, text, count, rejected in itertools.product(
+        ["c1", "toolu_日本"],
+        ["none_0_run", None],
+        ["", "sunny", "日本\n"],
+        range(3),
+        [False, True],
+    ):
+        tool_call = ChatCompletionMessageToolCall(
+            id=call_id, function=Function(name=name, arguments="{}")
+        )
+        given = tool_call.model_dump()
+        answer = ToolAnswer(content=text, files=FILES[:count], rejected=rejected)
+        end = end_answered_call(tool_call, answer)
+        # Shown as an error only when no tool was called.
+        assert list(end.events) == [
+            *FILES[:count],
+            ToolResult(tool_use_id=call_id, error=rejected),
+        ]
+        # Every tool call is to be answered by its ID.
+        assert end.message == {
+            "tool_call_id": call_id,
+            "role": "tool",
+            "name": name or "",
+            "content": text,
+        }
+        assert tool_call.model_dump() == given
+
+
+def test_a_paused_call_waits_or_is_answered_with_why_nobody_was_asked():
+    question = Paused(text="May I?", blocks=[{"type": "divider"}], metadata={"a": 1})
+    for call_id, name, paused in itertools.product(
+        ["c1", "toolu_日本"], ["none_0_run", None], [question, None]
+    ):
+        tool_call = ChatCompletionMessageToolCall(
+            id=call_id, function=Function(name=name, arguments="{}")
+        )
+        given = tool_call.model_dump()
+        end = end_paused_call(tool_call, paused)
+        # The call ends in Slack's timeline either way, and first.
+        shown, *rest = end.events
+        assert isinstance(shown, ToolResult)
+        assert shown.tool_use_id == call_id
+        assert shown.error is (paused is None)
+        # Either someone is asked or the model is told, never both.
+        assert rest == ([] if paused is None else [paused])
+        assert (end.message is None) is (paused is not None)
+        if end.message is not None:
+            # Every tool call is to be answered by its ID.
+            assert end.message == {
+                "tool_call_id": call_id,
+                "role": "tool",
+                "name": name or "",
+                "content": unanswerable_text("the paused reply could not be kept"),
+            }
+        assert tool_call.model_dump() == given

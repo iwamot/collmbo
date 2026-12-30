@@ -24,7 +24,6 @@ dependencies = [
 # excluded from the container by `uv sync --no-dev`.
 [dependency-groups]
 dev = [
-    "footfault==0.19.2",
     "pip-licenses==6.0.2",
     "pytest==9.2.0",
     "pytest-cov==7.1.0",
@@ -35,7 +34,7 @@ dev = [
 exclude-newer = "1 day"
 # iwamot's own packages are taken as soon as they are released, as Renovate
 # proposes them (no minimum release age for them in iwamot/renovate-config).
-exclude-newer-package = { cobito = "0 days", footfault = "0 days", slack-as-markdown = "0 days" }
+exclude-newer-package = { cobito = "0 days", slack-as-markdown = "0 days" }
 override-dependencies = [
 ]
 
@@ -74,13 +73,19 @@ ignore = [
 ]
 
 [tool.ty.src]
-include = [".", "app", "tests"]
+include = [".", "app", "oauth-callback-app", "tests"]
+
+[tool.ty.environment]
+# The callback app is deployed on its own, so its modules import each other from
+# the top.
+root = [".", "oauth-callback-app"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["oauth-callback-app"]
 
 [tool.coverage.run]
-source = ["main", "app"]
+source = ["main", "app", "oauth-callback-app"]
 branch = true
 
 [tool.coverage.report]

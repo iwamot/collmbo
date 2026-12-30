@@ -3,9 +3,10 @@ This module contains logic related to LiteLLM.
 """
 
 from dataclasses import dataclass, field
+from typing import cast
 
 import litellm
-from cobito import TextDelta, Thinking
+from cobito import FileOutput, TextDelta, Thinking
 from litellm.exceptions import MidStreamFallbackError, Timeout
 from litellm.types.utils import (
     ChatCompletionMessageCustomToolCall,
@@ -148,7 +149,7 @@ def read_turn(text: str, chunks: list) -> Turn:
     response_message = extract_message_from_chunks(chunks)
     # LiteLLM gives an empty list when the chunks carried one, and None when
     # they carried nothing; the turn calls no tool either way.
-    if response_message is None or not response_message.tool_calls:
+    if not response_message.tool_calls:
         return Turn(message=message)
     message["tool_calls"] = response_message.model_dump()["tool_calls"]
     for call in message["tool_calls"]:
@@ -231,6 +232,93 @@ def needs_empty_reply_note(
     return not wrote and not sent_file and (asked or finish_reason != "stop")
 
 
+@dataclass(frozen=True)
+class RunTools:
+    """The reply goes on with the tools the model called."""
+
+    tool_calls: list[ChatCompletionMessageToolCall]
+
+
+@dataclass(frozen=True)
+class EndReply:
+    """The reply ends with the turn."""
+
+    # The note the thread is given, when the model wrote nothing.
+    note: str | None
+    finish_reason: str | None
+
+
+@dataclass(frozen=True)
+class NoAnswer:
+    """The model never answered."""
+
+
+def is_finished(*, received_any: bool, received: str | None) -> bool:
+    """
+    Tell whether the provider said why a turn ended.
+
+    Args:
+        received_any (bool): The stream's `received_any_finish_reason`.
+        received (str | None): The stream's `received_finish_reason`. LiteLLM
+            keeps the reason in either of the two.
+
+    Returns:
+        bool: True if it did.
+    """
+    return received_any or received is not None
+
+
+def is_file_sent(event: object) -> bool:
+    """
+    Tell whether what a tool call yields shows in the thread as a file.
+
+    Args:
+        event (object): What it yields.
+
+    Returns:
+        bool: True for a file, which answers as text does.
+    """
+    return isinstance(event, FileOutput)
+
+
+def decide_after_turn(
+    turn: Turn,
+    *,
+    earlier: list[dict],
+    finish_reason: str | None,
+    finished: bool,
+    sent_file: bool,
+    asked: bool,
+) -> RunTools | EndReply | NoAnswer:
+    """
+    Decide what a reply does after a turn of the model.
+
+    Args:
+        turn (Turn): The turn.
+        earlier (list[dict]): The reply's messages before the turn.
+        finish_reason (str | None): Why the turn ended, as its chunks say.
+        finished (bool): Whether the provider said why the turn ended.
+        sent_file (bool): Whether the reply sent a file to the thread.
+        asked (bool): Whether someone asked the bot itself.
+
+    Returns:
+        RunTools | EndReply | NoAnswer: What the reply does next.
+    """
+    if is_unanswered(turn, finished=finished):
+        return NoAnswer()
+    if turn.tool_calls:
+        return RunTools(turn.tool_calls)
+    noted = needs_empty_reply_note(
+        [*earlier, turn.message],
+        sent_file=sent_file,
+        finish_reason=finish_reason,
+        asked=asked,
+    )
+    return EndReply(
+        note=EMPTY_REPLY_TEXT if noted else None, finish_reason=finish_reason
+    )
+
+
 def without_thinking(messages: list[dict]) -> list[dict]:
     """
     Leave the model's thinking out of a turn kept for later.
@@ -268,7 +356,21 @@ def is_model_timeout(error: BaseException) -> bool:
     return isinstance(error, Timeout)
 
 
-def extract_message_from_chunks(chunks: list) -> Message | None:
+def is_resendable(error: BaseException) -> bool:
+    """
+    Tell whether a conversation the model failed on may be sent again.
+
+    Args:
+        error (BaseException): The error a reply failed with.
+
+    Returns:
+        bool: False when the model did not answer in time, which sending less
+            does not help.
+    """
+    return not is_model_timeout(error)
+
+
+def extract_message_from_chunks(chunks: list) -> Message:
     """
     Extracts the message from the chunks of the model response.
 
@@ -276,7 +378,10 @@ def extract_message_from_chunks(chunks: list) -> Message | None:
         chunks (list): The list of chunks from the model response.
 
     Returns:
-        Optional[Message]: The extracted message, or None if not found.
+        Message: The extracted message.
+
+    Raises:
+        RuntimeError: When there are no chunks.
     """
     response = litellm.stream_chunk_builder(chunks)
     if response is None:
@@ -284,6 +389,5 @@ def extract_message_from_chunks(chunks: list) -> Message | None:
             "litellm.stream_chunk_builder returned None. "
             "Check the stream data or API behavior."
         )
-    if isinstance(response.choices[0], Choices):
-        return response.choices[0].message
-    return None
+    # Put together from its chunks, a reply holds whole choices.
+    return cast("Choices", response.choices[0]).message

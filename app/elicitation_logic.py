@@ -16,7 +16,7 @@ input other than elicitation) is not asked at all: the model is told why instead
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Literal
 from urllib.parse import urlsplit
@@ -292,18 +292,19 @@ def question_text(server_name: str, questions: Sequence[Question]) -> str:
     return "\n".join(line for line in lines if line)
 
 
-def needs_time_zone(questions: Sequence[Question]) -> bool:
+def needs_time_zone(questions: Sequence[Question], action: Action) -> bool:
     """
     Tell whether reading the answer needs the presser's time zone.
 
     Args:
         questions (Sequence[Question]): The questions.
+        action (Action): The answer the button gives.
 
     Returns:
-        bool: True when a form asks for a date-time, which Slack's picker
+        bool: True when what is sent has a date-time, which Slack's picker
             shows in the viewer's own time zone.
     """
-    return any(
+    return action == "accept" and any(
         field.kind == "date_time"
         for question in questions
         if question.form is not None
@@ -489,6 +490,23 @@ def _only_urls(questions: Sequence[Question]) -> bool:
     return all(question.url is not None for question in questions)
 
 
+def with_calls_left(
+    call: PausedCall, calls: Sequence[ChatCompletionMessageToolCall]
+) -> PausedCall:
+    """
+    Have a paused call hold the calls the reply goes on with.
+
+    Args:
+        call (PausedCall): The call that paused.
+        calls (Sequence[ChatCompletionMessageToolCall]): The call, and the ones
+            the model made after it.
+
+    Returns:
+        PausedCall: The call, holding them all.
+    """
+    return replace(call, tool_calls=tuple(left.model_dump() for left in calls))
+
+
 def resumed_tool_calls(resumed: Resumed | None) -> list[ChatCompletionMessageToolCall]:
     """
     List the tool calls a paused reply goes on with.
@@ -504,6 +522,25 @@ def resumed_tool_calls(resumed: Resumed | None) -> list[ChatCompletionMessageToo
     if resumed is None:
         return []
     return [ChatCompletionMessageToolCall(**call) for call in resumed.tool_calls]
+
+
+def with_answers(
+    tool_calls: Sequence[ChatCompletionMessageToolCall], resumed: Resumed | None
+) -> list[tuple[ChatCompletionMessageToolCall, Resumed | None]]:
+    """
+    Pair the tool calls to run with the answer each goes on with.
+
+    Args:
+        tool_calls (Sequence[ChatCompletionMessageToolCall]): The calls.
+        resumed (Resumed | None): The answer, or None when none paused.
+
+    Returns:
+        list[tuple[ChatCompletionMessageToolCall, Resumed | None]]: The calls.
+            The first one is the one that paused, so it alone has the answer.
+    """
+    return [
+        (call, resumed if index == 0 else None) for index, call in enumerate(tool_calls)
+    ]
 
 
 def resumed_inputs(

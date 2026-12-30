@@ -8,7 +8,6 @@ exclude-newer-span = "P1D"
 
 [options.exclude-newer-package]
 cobito = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-footfault = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 slack-as-markdown = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 
 [[package]]
@@ -319,7 +318,6 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "footfault" },
     { name = "pip-licenses" },
     { name = "pytest" },
     { name = "pytest-cov" },
@@ -341,7 +339,6 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "footfault", specifier = "==0.19.2" },
     { name = "pip-licenses", specifier = "==6.0.2" },
     { name = "pytest", specifier = "==9.2.0" },
     { name = "pytest-cov", specifier = "==7.1.0" },
@@ -475,15 +472,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/6c/bf/a895b0b8e83d0a64d134f658e393e83998abfc22bbb8b58181ce55268706/filelock-4.3.0.tar.gz", hash = "sha256:143407310acf479e82d88068e3b9a6486f45fb410c0ed8729fe7359eaabeb6f1", size = 742199, upload-time = "2026-11-22T02:15:03.187Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/68/66/870b527908a06c7ec0e91239bd2c4d0bb22921efd4f915428b4e47d461a6/filelock-4.3.0-py3-none-any.whl", hash = "sha256:f933f39f7e01249a4a49b9abab30edc6d4b874624c3de5dd0b0d137aa8adb979", size = 244553, upload-time = "2026-11-22T02:15:01.667Z" },
-]
-
-[[package]]
-name = "footfault"
-version = "0.19.2"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/43/e6/37066979a360aec98c34a83f667455f9707676aa8641b922c804ac96098f/footfault-0.19.2.tar.gz", hash = "sha256:f387abf29127681ef697bcc2eeb8f8948f58d19e1f459c1c4b2a3212be88f54e", size = 195488, upload-time = "2026-12-29T13:19:13.5Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/07/17/c720e97af8f00aa8793ca26dbe29fe99681d2dd6ac6b2bda8bd7220d8134/footfault-0.19.2-py3-none-any.whl", hash = "sha256:0f0b06b4176de1cc66eca62a1f17d3db44113f40d1b1675d6a57e782991eb6c9", size = 76892, upload-time = "2026-12-29T13:19:12.052Z" },
 ]
 
 [[package]]

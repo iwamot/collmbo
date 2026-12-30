@@ -6,7 +6,7 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
-from cobito import FileOutput
+from cobito import FileOutput, ToolResult
 from litellm.types.utils import (
     ChatCompletionMessageCustomToolCall,
     ChatCompletionMessageToolCall,
@@ -14,10 +14,16 @@ from litellm.types.utils import (
 )
 from mcp.types import InputRequiredResult
 
-from app.elicitation_logic import PausedCall, read_input_request, unanswerable_text
+from app.elicitation_logic import (
+    Paused,
+    PausedCall,
+    read_input_request,
+    unanswerable_text,
+)
 from app.mcp.cache_logic import cache_partition
 from app.mcp.config_logic import BearerServer, SharedServer, build_bearer_headers
 from app.mcp.tools_logic import OWN_NAME_KEY, parse_mcp_tool_name
+from app.message_logic import build_tool_message
 from app.vector_store_logic import VECTOR_STORE_TOOL_NAME
 
 
@@ -53,59 +59,72 @@ def tool_display_name(name: str) -> str:
     return parse_mcp_tool_name(name)[0] if is_mcp_tool_name(name) else name
 
 
-def split_classic_tools_by_mcp_collision(
-    tools: list[dict],
-) -> tuple[list[dict], list[dict]]:
+def tool_shown(name: str, tool_names: Mapping[str, str]) -> str:
     """
-    Partition classic tools by whether their name collides with the MCP tool
-    naming scheme.
+    Name a tool the model called, for the reader.
 
-    A classic tool whose name is shaped like an MCP tool name would be
-    misrouted to an MCP server instead of being called as a classic tool.
+    Args:
+        name (str): The name the model called the tool by.
+        tool_names (Mapping[str, str]): The own name of each tool offered to the
+            model, by the name it is offered under.
+
+    Returns:
+        str: The tool's own name; for a tool that was not offered, the one its
+            name reads as.
+    """
+    return tool_names.get(name, tool_display_name(name))
+
+
+def usable_classic_tools(
+    tools: list[dict], *, reserved_name: str
+) -> tuple[list[dict], list[str]]:
+    """
+    Leave out the classic tools that would never be called.
+
+    A classic tool whose name is shaped like an MCP tool's would be misrouted to
+    an MCP server, and one that reuses a built-in tool's name to that tool.
 
     Args:
         tools (list[dict]): Classic tools in OpenAI tool format.
+        reserved_name (str): The built-in tool's name.
 
     Returns:
-        tuple[list[dict], list[dict]]: (usable tools, colliding tools).
+        tuple[list[dict], list[str]]: The usable tools in order, and what to
+            tell the operator of each of the others.
     """
     usable: list[dict] = []
-    colliding: list[dict] = []
+    skipped: list[str] = []
     for tool in tools:
         name = tool.get("function", {}).get("name", "")
         if is_mcp_tool_name(name):
-            colliding.append(tool)
+            skipped.append(
+                f"Skipping classic tool {name!r}: its name collides with the MCP "
+                "tool naming scheme and would be misrouted to an MCP server."
+            )
+        elif name == reserved_name:
+            skipped.append(
+                f"Skipping classic tool {name!r}: its name is reserved for the "
+                "vector store search tool."
+            )
         else:
             usable.append(tool)
-    return usable, colliding
+    return usable, skipped
 
 
-def split_classic_tools_by_reserved_name(
-    tools: list[dict],
-    reserved_name: str,
-) -> tuple[list[dict], list[dict]]:
+def tools_owner(channel: str | None, user_id: str | None) -> str | None:
     """
-    Partition classic tools by whether their name matches a reserved tool name.
-
-    A classic tool that reuses a reserved name would be misrouted to the built-in
-    tool that owns that name instead of being called as a classic tool.
+    Name the user whose own tools a reply offers: those of the servers they
+    signed in to.
 
     Args:
-        tools (list[dict]): Classic tools in OpenAI tool format.
-        reserved_name (str): The reserved tool name.
+        channel (str | None): The Slack channel ID.
+        user_id (str | None): Who the reply is for; None for nobody.
 
     Returns:
-        tuple[list[dict], list[dict]]: (usable tools, colliding tools).
+        str | None: The user the reply is for, in a DM, where nobody else reads
+            it; None anywhere else. A DM's channel ID starts with "D".
     """
-    usable: list[dict] = []
-    colliding: list[dict] = []
-    for tool in tools:
-        name = tool.get("function", {}).get("name", "")
-        if name == reserved_name:
-            colliding.append(tool)
-        else:
-            usable.append(tool)
-    return usable, colliding
+    return user_id if channel and channel.startswith("D") and user_id else None
 
 
 @dataclass(frozen=True)
@@ -346,6 +365,8 @@ class ToolAnswer:
     files: Sequence[FileOutput] = ()
     # Whose request for the user's input was not asked, and why.
     not_asked: str | None = None
+    # Whether no tool was called, for the reason the content gives.
+    rejected: bool = False
 
 
 def answer_from_server(
@@ -458,3 +479,71 @@ def split_tool_calls(
         else:
             others.append(tool_call)
     return functions, others
+
+
+# What the model is told when a request for input could not be asked.
+_NOT_KEPT = "the paused reply could not be kept"
+
+
+@dataclass(frozen=True)
+class CallEnd:
+    """How a tool call ends, or ends for now when it waits for the user."""
+
+    events: Sequence[FileOutput | ToolResult | Paused]
+    # What answers the call, for the reply to go on with; None when it waits.
+    message: dict | None
+
+
+def end_answered_call(
+    tool_call: ChatCompletionMessageToolCall, answer: ToolAnswer
+) -> CallEnd:
+    """
+    Say how a call that was answered ends.
+
+    Args:
+        tool_call (ChatCompletionMessageToolCall): The call.
+        answer (ToolAnswer): What it is answered with.
+
+    Returns:
+        CallEnd: Its files and then its end, which shows as an error when no
+            tool was called, and the message with the answer.
+    """
+    return CallEnd(
+        events=[
+            *answer.files,
+            ToolResult(tool_use_id=tool_call.id, error=answer.rejected),
+        ],
+        message=build_tool_message(
+            tool_call_id=tool_call.id,
+            name=tool_call.function.name or "",
+            content=answer.content,
+        ),
+    )
+
+
+def end_paused_call(
+    tool_call: ChatCompletionMessageToolCall, paused: Paused | None
+) -> CallEnd:
+    """
+    End a call that stopped for the user's input, once its reply was kept.
+
+    Args:
+        tool_call (ChatCompletionMessageToolCall): The call.
+        paused (Paused | None): The message that asks; None when the reply
+            could not be kept.
+
+    Returns:
+        CallEnd: The pause, or the call failed and the model told why.
+    """
+    if paused is not None:
+        return CallEnd(
+            (ToolResult(tool_use_id=tool_call.id, error=False), paused), None
+        )
+    return CallEnd(
+        (ToolResult(tool_use_id=tool_call.id, error=True),),
+        build_tool_message(
+            tool_call_id=tool_call.id,
+            name=tool_call.function.name or "",
+            content=unanswerable_text(_NOT_KEPT),
+        ),
+    )

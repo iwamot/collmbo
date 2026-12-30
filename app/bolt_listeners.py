@@ -2,36 +2,21 @@
 This module contains the logic for responding to new Slack posts.
 """
 
-import asyncio
-import itertools
-import logging
-from collections.abc import AsyncIterator, Awaitable, Callable, Collection
-from contextlib import aclosing
-from dataclasses import asdict
-from typing import cast
+from collections.abc import Awaitable, Callable, Collection
 
 from cobito import (
-    REPLY_FAILURE_TEXT,
-    TIMEOUT_TEXT,
     Arrival,
     DisplayNames,
     FileCache,
-    FileToFetch,
-    ParentMentions,
     QueuedRequest,
-    ReplyEvent,
     RotatingChatStream,
-    WaitingReaction,
     add_request,
     apply_history_cut,
     collect_user_ids,
     compact_to_payload_budget,
     determine_thread_ts_to_reply,
-    fetch_files,
     get_replies,
-    is_addressed_to_bot,
     is_post_from_bot,
-    report_reply_failure,
     select_files,
     send_with_resend,
 )
@@ -43,23 +28,17 @@ from app.bolt_logic import (
     extract_user_id_from_context,
     is_asked_directly,
 )
+from app.conversation_service import fetch_file_blocks_for_selections, is_for_bot
 from app.elicitation_logic import (
-    BUTTON_ACTIONS,
     Paused,
     PausedCall,
-    Problems,
-    Question,
     Resumed,
-    answered_blocks,
-    awaits_answer,
-    needs_time_zone,
-    pause_before_showing_again,
-    question_text,
-    read_answers,
-    read_paused_metadata,
-    read_questions,
-    replies_between,
-    show_problems,
+)
+from app.elicitation_service import (
+    Answer,
+    ask,
+    only_press,
+    take_answer,
 )
 from app.env import (
     FILE_INPUT_MODALITIES,
@@ -74,39 +53,47 @@ from app.env import (
     SLACK_STREAM_BUFFER_SIZE,
     SYSTEM_PROMPT_TEMPLATE,
 )
-from app.file_cache_service import open_file_cache
 from app.home_tab_logic import (
     extract_cancel_server_index,
     extract_disable_server_index,
     extract_enable_server_index,
 )
-from app.home_tab_service import update_home_tab
-from app.litellm_logic import is_model_timeout, without_thinking
+from app.home_tab_service import act_on_home_tab, show_home_tab
+from app.litellm_logic import is_resendable
 from app.litellm_service import stream_reply_events
 from app.mcp.oauth_control_service import (
     cancel_user_oauth_polling,
     disable_user_oauth_session,
     enable_user_oauth_session,
 )
-from app.mcp.oauth_tools_service import expire_old_oauth_sessions
+from app.mcp.oauth_session_service import expire_old_oauth_sessions
 from app.message_logic import (
     FILE_BLOCK_OVERHEAD_BYTES,
     FileBlock,
     build_conversation_messages,
-    build_file_block,
     redaction,
 )
-from app.paused_run_service import keep_paused_run, load_paused_run
-from app.slack_reply_service import render_reply_to_slack
-from app.tools_logic import UserFacingError
+from app.paused_run_logic import (
+    build_paused_run,
+    conversation_of,
+    request_of,
+    resume,
+    ts_of,
+)
+from app.paused_run_service import pause_run
+from app.reply_service import (
+    ReplyUnderWay,
+    failure_told,
+    marked_as_waiting,
+    reply_under_way,
+    show_reply,
+    stop_told,
+)
+from app.s3_service import open_file_cache
 
-logger = logging.getLogger(__name__)
-
-# What the bot has looked up about its threads, kept for the life of the
-# process: the names of the people and apps they mention, and whether each
-# thread's parent post mentions the bot.
+# The names of the people and apps that threads mention, each looked up once
+# and kept for the life of the process.
 _names = DisplayNames()
-_parent_mentions = ParentMentions()
 
 # The message metadata event Collmbo records where a conversation was cut.
 HISTORY_EVENT_TYPE = "collmbo_history"
@@ -150,26 +137,9 @@ async def respond_to_new_post(
 
     channel_id = context.channel_id
     reply_thread_ts = determine_thread_ts_to_reply(payload)
-    try:
-        addressed = await is_addressed_to_bot(
-            client,
-            payload,
-            channel_id=channel_id,
-            bot_user_id=context.bot_user_id,
-            parent_mentions=_parent_mentions,
-        )
-    except Exception:
-        # Only a post that neither mentions the bot nor is in a DM gets
-        # here, so it may well be in a thread among people, where a note
-        # would be noise. In the bot's own thread, a person can mention the
-        # bot to be answered.
-        logger.exception(
-            "Could not tell whether a post is meant for the bot, so it is "
-            "left unanswered (channel: %s, thread: %s)",
-            channel_id,
-            reply_thread_ts,
-        )
-        return
+    addressed = await is_for_bot(
+        client, payload, channel_id=channel_id, bot_user_id=context.bot_user_id
+    )
     if not addressed:
         return
 
@@ -306,26 +276,24 @@ async def answer_in_thread(
     Returns:
         None
     """
-    waiting = None
-    streamer = None
-    file_cache = None
-    try:
-        file_cache = open_file_cache(team_id)
-        waiting = WaitingReaction(client, channel_id=channel_id, message_ts=waiting_ts)
-        await waiting.add()
+    async with reply_under_way(
+        client,
+        channel_id=channel_id,
+        thread_ts=reply_thread_ts,
+        waiting_ts=waiting_ts,
+    ) as reply:
         read = await read_replies()
-        # Where a paused reply's conversation ends. A post outside a thread
-        # is read as a reply of its own without a ts; it is the waiting post.
-        until_ts = read[-1].get("ts", waiting_ts)
+        # Where a paused reply's conversation ends.
+        until_ts = ts_of(read[-1], waiting_ts=waiting_ts)
         replies, file_blocks, display_names = await gather_conversation(
             client=client,
-            file_cache=file_cache,
+            file_cache=open_file_cache(team_id),
             replies=read,
             bot_user_id=bot_user_id,
             bot_token=bot_token,
             bot_scopes=bot_scopes,
         )
-        streamer = RotatingChatStream(
+        reply.streamer = streamer = RotatingChatStream(
             client,
             channel=channel_id,
             thread_ts=reply_thread_ts,
@@ -344,28 +312,20 @@ async def answer_in_thread(
             sent: list[dict], metadata: dict | None, arrival: Arrival
         ) -> None:
             async def pause(call: PausedCall, turn_so_far: list[dict]) -> Paused | None:
-                metadata = await keep_paused_run(
-                    {
-                        "channel": channel_id,
-                        "thread_ts": reply_thread_ts,
-                        "user_id": user_id,
+                return await pause_run(
+                    call,
+                    build_paused_run(
+                        call,
+                        channel=channel_id,
+                        thread_ts=reply_thread_ts,
+                        user_id=user_id,
                         # The reply goes on with what this try sent, not
                         # with what was left out for the model to take it.
-                        "from_ts": sent[0].get("ts", waiting_ts),
-                        "until_ts": until_ts,
-                        "request": None if request is None else asdict(request),
-                        "turn": without_thinking(turn_so_far),
-                        "tool_calls": list(call.tool_calls),
-                        "server": call.server_name,
-                        "result": call.result,
-                    }
-                )
-                if metadata is None:
-                    return None
-                return Paused(
-                    blocks=call.blocks,
-                    text=question_text(call.server_name, call.questions),
-                    metadata=metadata,
+                        from_ts=ts_of(sent[0], waiting_ts=waiting_ts),
+                        until_ts=until_ts,
+                        request=request,
+                        turn=turn_so_far,
+                    ),
                 )
 
             messages = build_conversation_messages(
@@ -381,32 +341,23 @@ async def answer_in_thread(
             )
             turn_start = len(messages)
             messages.extend(turn or [])
-            paused: list[Paused] = []
-            # A failed Slack call stops the reading here, so the reply is
-            # closed here too, and the model's stream with it.
-            async with aclosing(
-                stream_reply_events(
-                    channel=channel_id,
-                    user_id=user_id,
-                    messages=messages,
-                    pause=pause,
-                    asked=asked,
-                    resumed=resumed,
-                    turn_start=turn_start,
-                )
-            ) as reply:
-                await render_reply_to_slack(
-                    streamer=streamer,
-                    events=arrival.watch(_set_aside_pause(reply, paused)),
-                    metadata=metadata,
-                )
-            for question in paused:
-                await client.chat_postMessage(
-                    channel=channel_id,
+            events = stream_reply_events(
+                channel=channel_id,
+                user_id=user_id,
+                messages=messages,
+                pause=pause,
+                asked=asked,
+                resumed=resumed,
+                turn_start=turn_start,
+            )
+            for question in await show_reply(
+                streamer, events, arrival=arrival, metadata=metadata
+            ):
+                await ask(
+                    client,
+                    question,
+                    channel_id=channel_id,
                     thread_ts=reply_thread_ts,
-                    text=question.text,
-                    blocks=question.blocks,
-                    metadata=question.metadata,
                 )
 
         await send_with_resend(
@@ -414,41 +365,8 @@ async def answer_in_thread(
             send,
             bot_user_id=bot_user_id,
             event_type=HISTORY_EVENT_TYPE,
-            resendable=lambda error: not is_model_timeout(error),
+            resendable=is_resendable,
         )
-    except Exception as e:
-        if is_model_timeout(e):
-            logger.warning("The model went quiet", exc_info=True)
-            text = TIMEOUT_TEXT
-        else:
-            logger.exception("Failed to reply")
-            # An error meant for the user says what they can do about it;
-            # any other stays in the log.
-            text = str(e) if isinstance(e, UserFacingError) else REPLY_FAILURE_TEXT
-        await report_reply_failure(
-            client,
-            channel_id=channel_id,
-            thread_ts=reply_thread_ts,
-            streamer=streamer,
-            text=text,
-        )
-    finally:
-        if waiting is not None:
-            await waiting.clear()
-        if file_cache is not None:
-            await file_cache.settle()
-
-
-async def _set_aside_pause(
-    events: AsyncIterator[ReplyEvent | Paused], paused: list[Paused]
-) -> AsyncIterator[ReplyEvent]:
-    # The pause is not part of the reply: its question is posted once the
-    # reply is done.
-    async for event in events:
-        if isinstance(event, Paused):
-            paused.append(event)
-        else:
-            yield event
 
 
 async def answer_elicitation(
@@ -476,94 +394,43 @@ async def answer_elicitation(
     """
     channel_id = body["container"]["channel_id"]
     message_ts = body["container"]["message_ts"]
-    if message_ts in _answering:
-        return
-    _answering.add(message_ts)
-    # Marking the message right away shows the press was taken; the resumed
-    # reply finds it marked and leaves the mark to this.
-    waiting = WaitingReaction(client, channel_id=channel_id, message_ts=message_ts)
-    try:
-        await waiting.add()
-        await _answer_elicitation(
-            context=context,
-            body=body,
-            client=client,
-            channel_id=channel_id,
-            message_ts=message_ts,
-        )
-    except Exception:
-        logger.exception("Failed to answer a question")
-        await report_reply_failure(
-            client,
-            channel_id=channel_id,
-            thread_ts=body["message"]["thread_ts"],
-            streamer=None,
-        )
-    finally:
-        await waiting.clear()
-        _answering.discard(message_ts)
+    with only_press(message_ts) as only:
+        if not only:
+            return
+        thread_ts = body["message"]["thread_ts"]
+        nothing_shown = ReplyUnderWay()
+        # Marking the message right away shows the press was taken; the
+        # resumed reply finds it marked and leaves the mark to this.
+        async with (
+            marked_as_waiting(client, channel_id=channel_id, message_ts=message_ts),
+            failure_told(
+                client, nothing_shown, channel_id=channel_id, thread_ts=thread_ts
+            ),
+        ):
+            # Only while the answer is taken, as the resumed reply tells its
+            # thread of the app stopping itself.
+            async with stop_told(
+                client, nothing_shown, channel_id=channel_id, thread_ts=thread_ts
+            ):
+                answer = await take_answer(client, body)
+            if answer is not None:
+                await go_on_with_reply(context, body, client, answer)
 
 
-# The asking messages whose press is being handled, so that two presses at
-# once do not both answer.
-_answering: set[str] = set()
-
-
-async def _answer_elicitation(
-    *,
-    context: AsyncBoltContext,
-    body: dict,
-    client: AsyncWebClient,
-    channel_id: str,
-    message_ts: str,
+async def go_on_with_reply(
+    context: AsyncBoltContext, body: dict, client: AsyncWebClient, answer: Answer
 ) -> None:
+    """
+    Go on with the reply that waited for an answer.
+
+    Args:
+        context (AsyncBoltContext): The Bolt context object.
+        body (dict): The block_actions payload.
+        client (AsyncWebClient): The Slack AsyncWebClient instance.
+        answer (Answer): The paused reply, and what it was answered.
+    """
+    run = answer.run
     presser = body["user"]["id"]
-    action = BUTTON_ACTIONS[body["actions"][0]["action_id"]]
-    response = await client.conversations_replies(
-        channel=channel_id,
-        ts=message_ts,
-        latest=message_ts,
-        inclusive=True,
-        limit=1,
-        include_all_metadata=True,
-    )
-    message = next(
-        (m for m in response.get("messages", []) if m.get("ts") == message_ts), None
-    )
-    payload = read_paused_metadata(message)
-    if message is None or payload is None:
-        logger.warning("Pressed a question that keeps no paused reply")
-        return
-    if not awaits_answer(message["blocks"]):
-        logger.info("Pressed a question that was answered already")
-        return
-    run = await load_paused_run(payload)
-    # Only questions that could be read were asked and kept.
-    questions = cast("list[Question]", read_questions(run["result"]["inputRequests"]))
-    time_zone = None
-    if action == "accept" and needs_time_zone(questions):
-        time_zone = (await client.users_info(user=presser))["user"].get("tz")
-    responses = read_answers(
-        questions, action, state=body.get("state"), time_zone=time_zone
-    )
-    if isinstance(responses, Problems):
-        await client.chat_update(
-            channel=channel_id,
-            ts=message_ts,
-            text=message.get("text", ""),
-            blocks=show_problems(message["blocks"], questions, responses),
-        )
-        return
-    await _show_answer(
-        client,
-        channel_id=channel_id,
-        message_ts=message_ts,
-        text=message.get("text", ""),
-        blocks=answered_blocks(
-            message["blocks"], questions, responses, action=action, user_id=presser
-        ),
-    )
-    request = None if run.get("request") is None else QueuedRequest(**run["request"])
     bot_user_id = context.bot_user_id
 
     async def read_replies() -> list[dict]:
@@ -573,13 +440,7 @@ async def _answer_elicitation(
             channel_id=run["channel"],
             user_id=presser,
         )
-        # A reply paused by a version that did not keep "from_ts" has none.
-        kept = replies_between(
-            replies, from_ts=run.get("from_ts"), until_ts=run["until_ts"]
-        )
-        if request is None:
-            return kept
-        return add_request(kept, request, bot_user_id=bot_user_id)
+        return conversation_of(run, replies, bot_user_id=bot_user_id)
 
     await answer_in_thread(
         client=client,
@@ -592,45 +453,14 @@ async def _answer_elicitation(
         user_id=run["user_id"],
         recipient_user_id=presser,
         reply_thread_ts=run["thread_ts"],
-        waiting_ts=message_ts,
+        waiting_ts=body["container"]["message_ts"],
         read_replies=read_replies,
         # Whoever pressed the button waits for what comes of it.
         asked=True,
-        request=request,
+        request=request_of(run),
         turn=run["turn"],
-        resumed=Resumed(
-            tool_calls=tuple(run["tool_calls"]),
-            input_responses=responses,
-            request_state=run["result"].get("requestState"),
-        ),
+        resumed=resume(run, answer.responses),
     )
-
-
-async def _show_answer(
-    client: AsyncWebClient,
-    *,
-    channel_id: str,
-    message_ts: str,
-    text: str,
-    blocks: list[dict],
-) -> None:
-    # The buttons may be gone though Slack did not say so, and with them the
-    # way to press again, so the same update is sent until Slack answers.
-    for tries in itertools.count(1):
-        try:
-            await client.chat_update(
-                channel=channel_id, ts=message_ts, text=text, blocks=blocks
-            )
-            return
-        except Exception as error:
-            pause = pause_before_showing_again(error, tries=tries)
-            if pause is None:
-                raise
-            logger.warning(
-                "No answer to showing what was answered; sending it again",
-                exc_info=True,
-            )
-            await asyncio.sleep(pause)
 
 
 async def gather_conversation(
@@ -693,32 +523,6 @@ async def gather_conversation(
     return kept_replies, file_blocks, display_names
 
 
-async def fetch_file_blocks_for_selections(
-    bot_token: str | None,
-    selections: list[FileToFetch],
-    file_cache: FileCache | None,
-) -> dict[str, FileBlock]:
-    """
-    Download the selected files.
-
-    Args:
-        bot_token (str | None): The bot token, for downloading files.
-        selections (list[FileToFetch]): The files that survived the trim.
-        file_cache (FileCache | None): The copies of files to look in before
-            downloading them.
-
-    Returns:
-        dict[str, FileBlock]: Content items keyed by Slack file ID.
-    """
-    if not selections:
-        return {}
-    if bot_token is None:
-        raise ValueError("bot_token cannot be None")
-    return await fetch_files(
-        selections, bot_token=bot_token, build=build_file_block, cache=file_cache
-    )
-
-
 async def handle_app_home_opened(client: AsyncWebClient, event: dict) -> None:
     """
     Handle app_home_opened event to display MCP server information.
@@ -733,15 +537,7 @@ async def handle_app_home_opened(client: AsyncWebClient, event: dict) -> None:
     """
     user_id = event["user"]
     expire_old_oauth_sessions(user_id)
-    try:
-        await update_home_tab(client=client, user_id=user_id)
-    except Exception:
-        logger.exception("Failed to update home tab")
-        await update_home_tab(
-            client=client,
-            user_id=user_id,
-            error_message="A system error occurred. Please contact your administrator.",
-        )
+    await show_home_tab(client, user_id)
 
 
 async def handle_enable_mcp_oauth_action(body: dict, client: AsyncWebClient) -> None:
@@ -755,27 +551,19 @@ async def handle_enable_mcp_oauth_action(body: dict, client: AsyncWebClient) -> 
     Returns:
         None
     """
-    try:
-        server_index = extract_enable_server_index(body["actions"][0]["action_id"])
-        await enable_user_oauth_session(
-            client=client,
-            user_id=body["user"]["id"],
-            server_index=server_index,
-            on_update=update_home_tab,
-        )
-    except Exception:
-        logger.exception("Failed to handle enable auth action")
-        await update_home_tab(
-            client=client,
-            user_id=body["user"]["id"],
-            error_message="A system error occurred. Please contact your administrator.",
-        )
+    user_id = body["user"]["id"]
+    await act_on_home_tab(
+        client,
+        user_id,
+        lambda: enable_user_oauth_session(
+            user_id,
+            extract_enable_server_index(body["actions"][0]["action_id"]),
+            on_update=lambda: show_home_tab(client, user_id),
+        ),
+    )
 
 
-async def handle_disable_mcp_oauth_action(
-    body: dict,
-    client: AsyncWebClient,
-) -> None:
+async def handle_disable_mcp_oauth_action(body: dict, client: AsyncWebClient) -> None:
     """
     Handle disable authentication action from home tab.
 
@@ -786,27 +574,17 @@ async def handle_disable_mcp_oauth_action(
     Returns:
         None
     """
-    try:
-        server_index = extract_disable_server_index(body["actions"][0]["action_id"])
-        await disable_user_oauth_session(
-            client=client,
-            user_id=body["user"]["id"],
-            server_index=server_index,
-            on_update=update_home_tab,
-        )
-    except Exception:
-        logger.exception("Failed to handle disable auth action")
-        await update_home_tab(
-            client=client,
-            user_id=body["user"]["id"],
-            error_message="A system error occurred. Please contact your administrator.",
-        )
+    user_id = body["user"]["id"]
+    await act_on_home_tab(
+        client,
+        user_id,
+        lambda: disable_user_oauth_session(
+            user_id, extract_disable_server_index(body["actions"][0]["action_id"])
+        ),
+    )
 
 
-async def handle_cancel_mcp_oauth_action(
-    body: dict,
-    client: AsyncWebClient,
-) -> None:
+async def handle_cancel_mcp_oauth_action(body: dict, client: AsyncWebClient) -> None:
     """
     Handle cancel OAuth polling action from home tab.
 
@@ -817,18 +595,11 @@ async def handle_cancel_mcp_oauth_action(
     Returns:
         None
     """
-    try:
-        server_index = extract_cancel_server_index(body["actions"][0]["action_id"])
-        await cancel_user_oauth_polling(
-            client=client,
-            user_id=body["user"]["id"],
-            server_index=server_index,
-            on_update=update_home_tab,
-        )
-    except Exception:
-        logger.exception("Failed to handle cancel auth action")
-        await update_home_tab(
-            client=client,
-            user_id=body["user"]["id"],
-            error_message="A system error occurred. Please contact your administrator.",
-        )
+    user_id = body["user"]["id"]
+    await act_on_home_tab(
+        client,
+        user_id,
+        lambda: cancel_user_oauth_polling(
+            user_id, extract_cancel_server_index(body["actions"][0]["action_id"])
+        ),
+    )

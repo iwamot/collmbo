@@ -15,4 +15,4 @@ Collmbo works fine with defaults, but you can customize its behavior by setting 
 - `SQS_QUEUE_URL` (An Amazon SQS queue to answer [requests from outside Slack](../features/requests-from-outside-slack.md) from.)
 - `SYSTEM_PROMPT_TEMPLATE` (Use `{bot_user_id}` placeholder for the bot's Slack user ID.)
 
-See [`app/env.py`](../../app/env.py) for details.
+See [`app/env_logic.py`](../../app/env_logic.py) for details.

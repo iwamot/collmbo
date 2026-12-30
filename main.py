@@ -12,8 +12,10 @@ import os
 import re
 import signal
 from collections.abc import Awaitable, Callable
+from importlib import import_module
 
 import boto3
+import litellm
 from cobito import (
     QueuedRequest,
     close_open_streams,
@@ -29,6 +31,7 @@ from slack_sdk.http_retry.builtin_async_handlers import AsyncRateLimitErrorRetry
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.web.async_slack_response import AsyncSlackResponse
 
+from app.attempt import attempt
 from app.bolt_listeners import (
     answer_elicitation,
     answer_queued_request,
@@ -40,9 +43,10 @@ from app.bolt_listeners import (
 )
 from app.bolt_middlewares import before_authorize
 from app.elicitation_logic import BUTTON_ACTIONS, FIELD_ACTION_ID
-from app.env import ENV, require_env
-from app.mcp.agentcore_service import cancel_all_sign_ins
+from app.env import ENV
+from app.env_logic import require_env
 from app.mcp.shared_tools_service import start_shared_mcp_tools_refresh_loop
+from app.mcp.sign_in_service import cancel_all_sign_ins
 
 logger = logging.getLogger(__name__)
 
@@ -54,18 +58,20 @@ async def main() -> None:
     Returns:
         None
     """
-    slack_bot_token = require_env(os.environ, "SLACK_BOT_TOKEN")
-    slack_app_token = require_env(os.environ, "SLACK_APP_TOKEN")
+    env = os.environ
+    slack_bot_token = require_env(env, "SLACK_BOT_TOKEN")
+    slack_app_token = require_env(env, "SLACK_APP_TOKEN")
     logging.basicConfig(
         level=ENV.deps_log_level,
         format="%(asctime)s %(levelname)s:%(name)s:%(message)s",
     )
-    # LOG_LEVEL applies to Collmbo's own loggers only, cobito's among them
-    # (it holds Collmbo's Slack side); the root level above (DEPS_LOG_LEVEL)
-    # covers the dependencies. See Env.deps_log_level.
-    logging.getLogger("app").setLevel(ENV.log_level)
-    logging.getLogger("cobito").setLevel(ENV.log_level)
-    logger.setLevel(ENV.log_level)
+    # cobito holds Collmbo's Slack side, so it logs at Collmbo's own level.
+    for name in ("app", "cobito", "__main__"):
+        logging.getLogger(name).setLevel(ENV.log_level)
+    if ENV.llm_callback_module_name is not None:
+        litellm.callbacks = [
+            import_module(ENV.llm_callback_module_name).CallbackHandler()
+        ]
 
     # Given only the token, Bolt asks Slack whose it is when the first event
     # arrives, and drops the event when that fails. So Collmbo asks before it
@@ -78,30 +84,52 @@ async def main() -> None:
         )
 
     app = create_bolt_app(slack_bot_token, authorize)
-    app.client.retry_handlers.append(AsyncRateLimitErrorRetryHandler(max_retry_count=2))
     identity = await app.client.auth_test()
 
     refresh = await start_shared_mcp_tools_refresh_loop()
 
-    slack_handler = AsyncSocketModeHandler(app, slack_app_token)
-    await slack_handler.connect_async()
+    connection = AsyncSocketModeHandler(app, slack_app_token)
+    await connection.connect_async()
     polling = await start_polling(
         app.client, slack_bot_token, identity, ENV.sqs_queue_url
     )
-    await wait_for_shutdown_signal()
+
+    stop = asyncio.Event()
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        asyncio.get_running_loop().add_signal_handler(signum, stop.set)
+    await stop.wait()
+    logger.info("Received a shutdown signal, shutting down...")
+    await shut_down(connection, polling=polling, refresh=refresh)
+
+
+async def shut_down(
+    connection: AsyncSocketModeHandler,
+    *,
+    polling: asyncio.Task[None] | None,
+    refresh: asyncio.Task[None],
+) -> None:
+    """
+    Stop what runs in the background, and finish what shows in Slack.
+
+    Args:
+        connection (AsyncSocketModeHandler): The connection to Slack.
+        polling (asyncio.Task[None] | None): The polling of the queue, if any.
+        refresh (asyncio.Task[None]): The refresh loop of the MCP tools.
+    """
     if polling is not None:
         polling.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await polling
     cancel_all_sign_ins()
     refresh.cancel()
-    try:
-        await slack_handler.close_async()
-    except Exception:
-        logger.debug("Failed to close slack handler", exc_info=True)
+    await attempt(
+        connection.close_async,
+        failure="Failed to disconnect from Slack",
+        level=logging.DEBUG,
+    )
     # Bolt runs the listeners as untracked tasks, so the replies in flight are
-    # cancelled when the loop closes and never reach their own cleanup. Their
-    # messages are closed here instead, while there is still a loop.
+    # cancelled only once this ends. Cancelling leaves their messages open, so
+    # they are closed here.
     await close_open_streams()
 
 
@@ -147,7 +175,19 @@ async def start_polling(
         )
 
     logger.info("Answering the requests on %s", queue_url)
-    return asyncio.create_task(poll_queue(sqs, queue_url, client, answer))
+    return asyncio.create_task(
+        poll_queue(sqs, queue_url, client, answer), name="queued-requests"
+    )
+
+
+async def just_ack(ack: AsyncAck) -> None:
+    """
+    Tell Slack that a request arrived.
+
+    Args:
+        ack (AsyncAck): The acknowledgment function provided by Slack Bolt.
+    """
+    await ack()
 
 
 def create_bolt_app(
@@ -170,18 +210,15 @@ def create_bolt_app(
         authorize=authorize,
         process_before_response=True,
     )
+    app.client.retry_handlers.append(AsyncRateLimitErrorRetryHandler(max_retry_count=2))
     app.event("message")(ack=just_ack, lazy=[respond_to_new_post])
     app.event("app_home_opened")(ack=just_ack, lazy=[handle_app_home_opened])
-
-    app.action(re.compile(r"enable_mcp_oauth_\d+"))(
-        ack=just_ack, lazy=[handle_enable_mcp_oauth_action]
-    )
-    app.action(re.compile(r"disable_mcp_oauth_\d+"))(
-        ack=just_ack, lazy=[handle_disable_mcp_oauth_action]
-    )
-    app.action(re.compile(r"cancel_mcp_oauth_\d+"))(
-        ack=just_ack, lazy=[handle_cancel_mcp_oauth_action]
-    )
+    for action, listener in {
+        r"enable_mcp_oauth_\d+": handle_enable_mcp_oauth_action,
+        r"disable_mcp_oauth_\d+": handle_disable_mcp_oauth_action,
+        r"cancel_mcp_oauth_\d+": handle_cancel_mcp_oauth_action,
+    }.items():
+        app.action(re.compile(action))(ack=just_ack, lazy=[listener])
 
     # A form's fields send actions as they change; only the buttons answer.
     app.action(FIELD_ACTION_ID)(just_ack)
@@ -189,36 +226,6 @@ def create_bolt_app(
         app.action(action_id)(ack=just_ack, lazy=[answer_elicitation])
 
     return app
-
-
-async def just_ack(ack: AsyncAck) -> None:
-    """
-    A simple acknowledgment function that does nothing.
-
-    This is used as a placeholder for the ack parameter in Slack Bolt events.
-
-    Args:
-        ack (AsyncAck): The acknowledgment function provided by Slack Bolt.
-
-    Returns:
-        None
-    """
-    await ack()
-
-
-async def wait_for_shutdown_signal() -> None:
-    """
-    Wait until the process is asked to stop (SIGTERM or SIGINT).
-
-    Returns:
-        None
-    """
-    loop = asyncio.get_running_loop()
-    stop = asyncio.Event()
-    for signum in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(signum, stop.set)
-    await stop.wait()
-    logger.info("Received a shutdown signal, shutting down...")
 
 
 if __name__ == "__main__":

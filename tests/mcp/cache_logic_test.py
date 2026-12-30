@@ -4,12 +4,16 @@ Tests for keeping MCP tool listings between sessions.
 
 import itertools
 
+from mcp.types import ListToolsResult
+
 from app.mcp.cache_logic import (
     LONGEST_LISTING_SECONDS,
     SHORTEST_LISTING_SECONDS,
     UNHINTED_LISTING_SECONDS,
     cache_partition,
     listing_lifetime_seconds,
+    retry_at,
+    stated_ttl_ms,
 )
 
 AUTH_TYPES = ["none", "bearer", "user_federation"]
@@ -47,13 +51,13 @@ TTLS = [
 ]
 
 
-def test_a_listing_without_a_lifetime_stays_fresh_for_an_hour():
-    assert listing_lifetime_seconds(None) == UNHINTED_LISTING_SECONDS
-
-
 def test_a_listing_stays_fresh_for_its_lifetime_within_the_bounds():
-    for ttl_ms in TTLS:
+    for ttl_ms in [None, *TTLS]:
         seconds = listing_lifetime_seconds(ttl_ms)
+        if ttl_ms is None:
+            # The server gave none.
+            assert seconds == UNHINTED_LISTING_SECONDS
+            continue
         assert SHORTEST_LISTING_SECONDS <= seconds <= LONGEST_LISTING_SECONDS
         # Never past the lifetime the server gave, unless that is shorter
         # than the shortest.
@@ -63,3 +67,19 @@ def test_a_listing_stays_fresh_for_its_lifetime_within_the_bounds():
         assert (seconds + 1) * 1000 > min(ttl_ms, LONGEST_LISTING_SECONDS * 1000)
     for shorter, longer in itertools.pairwise(TTLS):
         assert listing_lifetime_seconds(shorter) <= listing_lifetime_seconds(longer)
+
+
+def test_the_lifetime_read_is_the_one_the_server_sent():
+    for ttl_ms, cursor in itertools.product([None, *TTLS], [None, "c1"]):
+        sent: dict = {"tools": []}
+        if cursor is not None:
+            sent["nextCursor"] = cursor
+        if ttl_ms is not None:
+            sent["ttlMs"] = ttl_ms
+        assert stated_ttl_ms(ListToolsResult.model_validate(sent)) == ttl_ms, sent
+
+
+def test_a_server_that_failed_is_asked_again_as_soon_as_any_is():
+    for now in (0.0, 0.5, 1e6):
+        soonest = min(listing_lifetime_seconds(ttl_ms) for ttl_ms in TTLS)
+        assert retry_at(now) == now + soonest

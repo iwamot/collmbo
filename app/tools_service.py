@@ -1,14 +1,13 @@
 """
-This module provides service functions for tools.
+This module runs the tools of a reply.
 """
 
 import asyncio
 import logging
 import os
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
-from dataclasses import replace
+from functools import cache
 from importlib import import_module
-from types import ModuleType
 
 from cobito import FileOutput, ToolResult, ToolUse
 from litellm.types.utils import ChatCompletionMessageToolCall
@@ -18,26 +17,23 @@ from app.elicitation_logic import (
     PausedCall,
     Resumed,
     resumed_inputs,
-    unanswerable_text,
+    with_answers,
+    with_calls_left,
 )
 from app.env import TOOLS_MODULE_NAME
-from app.mcp.config_logic import BearerServer, SharedServer
 from app.mcp.config_service import (
     get_bearer_servers,
     get_no_auth_servers,
     get_oauth_server,
 )
+from app.mcp.oauth_calls_service import process_oauth_mcp_tool_call
+from app.mcp.oauth_session_service import expire_old_oauth_sessions
+from app.mcp.oauth_sessions import oauth_sessions
 from app.mcp.oauth_tools_logic import flatten_session_tools
-from app.mcp.oauth_tools_service import (
-    expire_old_oauth_sessions,
-    get_user_oauth_sessions,
-    process_oauth_mcp_tool_call,
-)
 from app.mcp.shared_tools_service import (
     get_shared_mcp_tools,
     process_shared_mcp_tool_call,
 )
-from app.message_logic import build_tool_message
 from app.tools_logic import (
     ClassicCall,
     RejectedToolCall,
@@ -46,61 +42,49 @@ from app.tools_logic import (
     ToolAnswer,
     UserServerCall,
     answer_from_server,
+    end_answered_call,
+    end_paused_call,
     route_tool_call,
-    split_classic_tools_by_mcp_collision,
-    split_classic_tools_by_reserved_name,
-    tool_display_name,
+    tool_shown,
+    tools_owner,
+    usable_classic_tools,
 )
 from app.vector_store_logic import VECTOR_STORE_TOOL_NAME
-from app.vector_store_service import get_vector_store_tools, run_vector_store_search
+from app.vector_store_service import load_vector_store_tools, run_vector_store_search
 
 logger = logging.getLogger(__name__)
 
-classic_tools: list[dict] | None = None
 
-
-def load_classic_tools(module_name: str | None) -> list[dict]:
+@cache
+def load_classic_tools(module_name: str) -> list[dict]:
     """
-    Load tools from a module.
+    Load the classic tools, once for the whole process.
 
     Args:
-        module_name (Optional[str]): The name of the module to load tools from.
+        module_name (str): The name of the module they are in.
 
     Returns:
-        list[dict]: The loaded tools, or an empty list if none.
+        list[dict]: The tools that can be offered. What is wrong with the
+            others is logged.
     """
-    return import_module(module_name).tools if module_name is not None else []
+    tools, skipped = usable_classic_tools(
+        import_module(module_name).tools, reserved_name=VECTOR_STORE_TOOL_NAME
+    )
+    for reason in skipped:
+        logger.warning(reason)
+    return tools
 
 
 def get_classic_tools() -> list[dict]:
     """
-    Get classic tools with lazy loading and caching.
+    Get the classic tools.
 
     Returns:
-        list[dict]: Cached classic tools.
+        list[dict]: The tools, none without TOOLS_MODULE_NAME.
     """
-    global classic_tools
-    if classic_tools is None:
-        usable, colliding = split_classic_tools_by_mcp_collision(
-            load_classic_tools(TOOLS_MODULE_NAME)
-        )
-        for tool in colliding:
-            logger.warning(
-                "Skipping classic tool %r: its name collides with the MCP tool "
-                "naming scheme and would be misrouted to an MCP server.",
-                tool.get("function", {}).get("name", ""),
-            )
-        usable, reserved = split_classic_tools_by_reserved_name(
-            usable, VECTOR_STORE_TOOL_NAME
-        )
-        for tool in reserved:
-            logger.warning(
-                "Skipping classic tool %r: its name is reserved for the vector "
-                "store search tool.",
-                tool.get("function", {}).get("name", ""),
-            )
-        classic_tools = usable
-    return classic_tools
+    if TOOLS_MODULE_NAME is None:
+        return []
+    return load_classic_tools(TOOLS_MODULE_NAME)
 
 
 def get_all_tools(
@@ -118,14 +102,13 @@ def get_all_tools(
     Returns:
         list[dict]: A list of all tools.
     """
-    tools = get_classic_tools() + get_shared_mcp_tools() + get_vector_store_tools()
+    tools = get_classic_tools() + get_shared_mcp_tools() + load_vector_store_tools()
 
-    # Add authenticated MCP tools only for DM conversations
-    # DM channels start with 'D' (direct message)
-    if channel and channel.startswith("D") and user_id:
+    owner = tools_owner(channel, user_id)
+    if owner is not None:
         # Remove expired sessions before getting OAuth tools
-        expire_old_oauth_sessions(user_id)
-        tools.extend(flatten_session_tools(get_user_oauth_sessions(user_id)))
+        expire_old_oauth_sessions(owner)
+        tools.extend(flatten_session_tools(oauth_sessions.of(owner)))
 
     return tools
 
@@ -134,9 +117,6 @@ def get_all_tools(
 # reply so far: keeps the paused reply and gives the message that asks, or
 # None when it cannot be kept.
 PauseReply = Callable[[PausedCall, list[dict]], Awaitable[Paused | None]]
-
-# What the model is told when a request for input could not be asked.
-_NOT_KEPT = "the paused reply could not be kept"
 
 
 async def process_tool_calls(
@@ -178,112 +158,81 @@ async def process_tool_calls(
     no_auth_servers = get_no_auth_servers()
     bearer_servers = get_bearer_servers()
 
-    for index, tool_call in enumerate(tool_calls):
-        called = tool_call.function.name or ""
+    for index, (tool_call, answer) in enumerate(with_answers(tool_calls, resumed)):
         yield ToolUse(
             tool_use_id=tool_call.id,
-            name=tool_names.get(called, tool_display_name(called)),
+            name=tool_shown(tool_call.function.name or "", tool_names),
         )
-        files: list[FileOutput] = []
-        outcome = await process_tool_call(
-            tool_call=tool_call,
-            messages=messages,
-            files=files,
+        route = route_tool_call(
+            name=tool_call.function.name or "",
+            arguments=tool_call.function.arguments,
             tool_names=tool_names,
             no_auth_servers=no_auth_servers,
             bearer_servers=bearer_servers,
-            resumed=resumed if index == 0 else None,
+            tools_module_name=TOOLS_MODULE_NAME,
             user_id=user_id,
+            env=os.environ,
+            paused_before=answer is not None,
         )
-        for file in files:
-            yield file
+        outcome = await run_tool(route, tool_call=tool_call, resumed=answer)
         if isinstance(outcome, PausedCall):
-            paused_call = replace(
-                outcome,
-                tool_calls=tuple(call.model_dump() for call in tool_calls[index:]),
+            paused = await pause(
+                with_calls_left(outcome, tool_calls[index:]), messages[turn_start:]
             )
-            paused = await pause(paused_call, messages[turn_start:])
-            yield ToolResult(tool_use_id=tool_call.id, error=paused is None)
-            if paused is not None:
-                yield paused
-                return
-            messages.append(
-                build_tool_message(
-                    tool_call_id=tool_call.id,
-                    name=tool_call.function.name or "",
-                    content=unanswerable_text(_NOT_KEPT),
+            end = end_paused_call(tool_call, paused)
+        else:
+            if outcome.not_asked is not None:
+                logger.warning("Did not ask for %s", outcome.not_asked)
+            if outcome.rejected:
+                logger.warning(
+                    "Rejected tool call %s: %s", tool_call.id, outcome.content
                 )
-            )
-            continue
-        yield ToolResult(tool_use_id=tool_call.id, error=outcome is not None)
-        if outcome is not None:
-            rejections.append(outcome)
+                rejections.append(outcome.content)
+            end = end_answered_call(tool_call, outcome)
+        if end.message is not None:
+            messages.append(end.message)
+        for event in end.events:
+            yield event
+        if end.message is None:
+            return
 
 
-async def process_tool_call(
+async def run_tool(
+    route: RejectedToolCall
+    | SearchCall
+    | ClassicCall
+    | UserServerCall
+    | SharedServerCall,
     *,
     tool_call: ChatCompletionMessageToolCall,
-    messages: list[dict],
-    files: list[FileOutput],
-    tool_names: Mapping[str, str],
-    no_auth_servers: list[SharedServer],
-    bearer_servers: list[BearerServer],
-    resumed: Resumed | None = None,
-    user_id: str | None = None,
-) -> str | PausedCall | None:
+    resumed: Resumed | None,
+) -> ToolAnswer | PausedCall:
     """
-    Processes a single tool call and updates the messages list.
+    Run the tool a call goes to.
 
     Args:
-        tool_call (ChatCompletionMessageToolCall): The tool call to process.
-        messages (list[dict]): The list of messages to include in the reply.
-        files (list[FileOutput]): Collects the files the call sends to the
-            thread.
-        tool_names (Mapping[str, str]): The own name of each tool offered to the
-            model, by the name it is offered under.
-        no_auth_servers (list[SharedServer]): The list of no-auth MCP servers.
-        bearer_servers (list[BearerServer]): The list of bearer MCP servers.
+        route: Where the call goes, and with what.
+        tool_call (ChatCompletionMessageToolCall): The call.
         resumed (Resumed | None): The answer to send with the call, when it
             stopped for the user's input before.
-        user_id (Optional[str]): User ID for authenticated tool access.
 
     Returns:
-        str | PausedCall | None: The reason the call was rejected and answered
-        with a tool message instead of dispatched; the call, when it stopped
-        for input the user is to be asked; or None when it was answered.
+        ToolAnswer | PausedCall: What the call is answered with; or the call,
+            when it stopped for input the user is to be asked.
     """
-    tool_name = tool_call.function.name or ""
-    route = route_tool_call(
-        name=tool_name,
-        arguments=tool_call.function.arguments,
-        tool_names=tool_names,
-        no_auth_servers=no_auth_servers,
-        bearer_servers=bearer_servers,
-        tools_module_name=TOOLS_MODULE_NAME,
-        user_id=user_id,
-        env=os.environ,
-        paused_before=resumed is not None,
-    )
-    rejected: str | None = None
+    input_responses, request_state = resumed_inputs(resumed)
     match route:
-        case RejectedToolCall(reason=rejected):
-            logger.warning("Rejected tool call %s: %s", tool_call.id, rejected)
-            answer = ToolAnswer(content=rejected)
+        case RejectedToolCall(reason=reason):
+            return ToolAnswer(content=reason, rejected=True)
         case SearchCall(query=query):
-            answer = ToolAnswer(content=await run_vector_store_search(query))
+            return ToolAnswer(content=await run_vector_store_search(query))
         case ClassicCall(module_name=module_name, arguments=arguments):
-            tools_module = import_module(module_name)
-            # Classic tools are plain functions; one that blocks must not hold up
-            # the other replies the event loop is serving.
-            response = await asyncio.to_thread(
-                process_classic_tool_call,
-                tools_module=tools_module,
-                tool_name=tool_name,
-                arguments=arguments,
-            )
-            answer = ToolAnswer(content=response)
+            tool = getattr(import_module(module_name), tool_call.function.name or "")
+            # Classic tools are plain functions, so each runs in a thread: one
+            # that blocks must not hold up the other replies the event loop is
+            # serving.
+            return ToolAnswer(content=await asyncio.to_thread(tool, **arguments))
         case UserServerCall():
-            input_responses, request_state = resumed_inputs(resumed)
             outcome = await process_oauth_mcp_tool_call(
                 tool_name=route.tool_name,
                 arguments=route.arguments,
@@ -292,13 +241,8 @@ async def process_tool_call(
                 input_responses=input_responses,
                 request_state=request_state,
             )
-            answer = answer_from_server(
-                outcome,
-                tool_call=tool_call,
-                server_name=get_oauth_server(route.server_index)["name"],
-            )
+            server_name = get_oauth_server(route.server_index)["name"]
         case SharedServerCall(server=server):
-            input_responses, request_state = resumed_inputs(resumed)
             outcome = await process_shared_mcp_tool_call(
                 server_url=server["url"],
                 tool_name=route.tool_name,
@@ -309,41 +253,5 @@ async def process_tool_call(
                 input_responses=input_responses,
                 request_state=request_state,
             )
-            answer = answer_from_server(
-                outcome, tool_call=tool_call, server_name=server["name"]
-            )
-
-    if isinstance(answer, PausedCall):
-        return answer
-    if answer.not_asked is not None:
-        logger.warning("Did not ask for %s", answer.not_asked)
-    files.extend(answer.files)
-    messages.append(
-        build_tool_message(
-            tool_call_id=tool_call.id,
-            name=tool_name,
-            content=answer.content,
-        )
-    )
-    return rejected
-
-
-def process_classic_tool_call(
-    *,
-    tools_module: ModuleType,
-    tool_name: str,
-    arguments: dict,
-) -> str:
-    """
-    Processes a classic tool call using the specified module and tool name.
-
-    Args:
-        tools_module (ModuleType): The module containing the tools.
-        tool_name (str): The name of the tool to call.
-        arguments (dict): The arguments to pass to the function.
-
-    Returns:
-        str: The response from the tool call.
-    """
-    tool_to_call = getattr(tools_module, tool_name)
-    return tool_to_call(**arguments)
+            server_name = server["name"]
+    return answer_from_server(outcome, tool_call=tool_call, server_name=server_name)

@@ -46,15 +46,17 @@ def test_the_tool_is_offered_when_a_store_and_its_provider_are_set():
     for ids, provider in product(
         [None, "", " , ", "kb-1", "kb-1, kb-2"], [None, "", "bedrock"]
     ):
-        chosen = choose_vector_store_tools(ids, provider, "Search it.")
+        chosen, problems = choose_vector_store_tools(ids, provider, "Search it.")
         if ids not in ("kb-1", "kb-1, kb-2"):
-            assert chosen == [], (ids, provider)
+            assert (chosen, problems) == ([], []), (ids, provider)
         elif provider:
             assert chosen == [build_vector_store_tool("Search it.")], (ids, provider)
+            assert problems == []
         else:
             # The operator is told which setting is missing.
-            assert isinstance(chosen, str)
-            assert "VECTOR_STORE_PROVIDER is not" in chosen
+            assert chosen == []
+            [problem] = problems
+            assert "VECTOR_STORE_PROVIDER is not" in problem
 
 
 # What one store may answer, with the texts it holds.
@@ -73,18 +75,18 @@ RESPONSES: list = [
 
 
 def test_a_result_holds_every_text_found_or_says_why_there_is_none():
-    for size in range(4):
-        for picked in product(RESPONSES, repeat=size):
-            responses = [response for response, _ in picked]
+    # None is a store that could not be searched.
+    for size in range(5):
+        for picked in product([*RESPONSES, (None, [])], repeat=size):
+            searches = [search for search, _ in picked]
             texts = [text for _, found in picked for text in found]
-            given = deepcopy(responses)
-            for failed in range(3):
-                content = build_tool_result_content(responses, failed=failed)
-                if texts:
-                    assert content == "\n\n".join(texts), picked
-                elif failed and not responses:
-                    # No store could be searched, so nothing is known.
-                    assert content == SEARCH_FAILED_MESSAGE
-                else:
-                    assert content == NO_RESULTS_MESSAGE, picked
-            assert responses == given
+            given = deepcopy(searches)
+            content = build_tool_result_content(searches)
+            if texts:
+                assert content == "\n\n".join(texts), picked
+            elif searches and all(search is None for search in searches):
+                # No store could be searched, so nothing is known.
+                assert content == SEARCH_FAILED_MESSAGE
+            else:
+                assert content == NO_RESULTS_MESSAGE, picked
+            assert searches == given

@@ -22,8 +22,11 @@ from app.mcp.config_logic import (
     get_no_auth_servers_from_config,
     get_oauth_servers_from_config,
 )
-from app.mcp.oauth_tools_logic import OAUTH_URL_PROCESSING
+from app.mcp.oauth_tools_logic import OAUTH_URL_FETCHING, OAUTH_URL_PROCESSING
+from app.mcp.sign_in_logic import SignInPrompt
 
+# Shown on the Home tab when what was asked for there failed.
+SYSTEM_ERROR_TEXT = "A system error occurred. Please contact your administrator."
 ENABLE_MCP_OAUTH_ACTION_PREFIX = "enable_mcp_oauth_"
 DISABLE_MCP_OAUTH_ACTION_PREFIX = "disable_mcp_oauth_"
 CANCEL_MCP_OAUTH_ACTION_PREFIX = "cancel_mcp_oauth_"
@@ -88,6 +91,21 @@ def extract_cancel_server_index(action_id: str) -> int:
     )
 
 
+def read_time_zone(user: dict | None) -> str:
+    """
+    Read the time zone of a Slack user.
+
+    Args:
+        user (dict | None): The user, as users.info gives it; None when Slack
+            could not be asked.
+
+    Returns:
+        str: The time zone's name; UTC when it is not known, as for a user who
+            has none, for whom Slack gives null.
+    """
+    return (user or {}).get("tz") or "UTC"
+
+
 def format_timestamp(timestamp: int, user_tz: str) -> str:
     """
     Format timestamp to readable time.
@@ -141,10 +159,8 @@ def format_server_display(
 
 def build_home_tab_blocks(
     mcp_config: dict,
-    user_oauth_urls: dict[str, str],
-    user_oauth_verification_codes: dict[str, str],
+    user_sign_ins: dict[str, SignInPrompt],
     user_oauth_sessions: dict[str, dict],
-    user_oauth_tools: dict[str, list[dict]],
     user_tz: str,
     error_message: str | None = None,
 ) -> list[Block]:
@@ -153,12 +169,10 @@ def build_home_tab_blocks(
 
     Args:
         mcp_config (dict): MCP configuration.
-        user_oauth_urls (dict): OAuth URLs indexed by server name for the user.
-        user_oauth_verification_codes (dict): OAuth verification codes indexed by server name for the user.
+        user_sign_ins (dict): What the user's sign-ins under way show, indexed by server name.
         user_oauth_sessions (dict): User OAuth sessions indexed by server name.
-        user_oauth_tools (dict): User OAuth tools indexed by server name.
         user_tz (str): User's timezone string.
-        error_message (str, optional): Error message to display.
+        error_message (str, optional): Error message to display above the rest.
 
     Returns:
         List[Block]: List of Block Kit blocks.
@@ -171,7 +185,6 @@ def build_home_tab_blocks(
                 text=MarkdownTextObject(text=f":warning: *Error:* {error_message}")
             )
         )
-        return blocks
 
     no_auth_servers = get_no_auth_servers_from_config(mcp_config)
     bearer_servers = get_bearer_servers_from_config(mcp_config)
@@ -182,21 +195,17 @@ def build_home_tab_blocks(
 
     for index, server in enumerate(oauth_servers):
         server_name = server["name"]
-        auth_url = user_oauth_urls.get(server_name)
-        oauth_verification_code = user_oauth_verification_codes.get(server_name)
+        sign_in = user_sign_ins.get(server_name)
         session_data = user_oauth_sessions.get(server_name)
         has_valid_session = server_name in user_oauth_sessions
-        has_cached_tools = user_oauth_tools.get(server_name) is not None
 
         mcp_servers.append(
             {
                 "index": index,
                 "server": server,
-                "auth_url": auth_url,
-                "oauth_verification_code": oauth_verification_code,
+                "sign_in": sign_in,
                 "session_data": session_data,
                 "has_valid_session": has_valid_session,
-                "has_cached_tools": has_cached_tools,
             }
         )
 
@@ -262,28 +271,24 @@ def build_oauth_servers_section(mcp_servers: list[dict], user_tz: str) -> list[B
     for data in mcp_servers:
         index = data["index"]
         server = data["server"]
-        auth_url = data["auth_url"]
-        oauth_verification_code = data["oauth_verification_code"]
+        sign_in = data["sign_in"]
         session_data = data["session_data"]
         has_valid_session = data["has_valid_session"]
-        has_cached_tools = data["has_cached_tools"]
-        is_fetching_tools = has_valid_session and not has_cached_tools
 
         server_name = server["name"]
 
         # Use format_server_display for consistent formatting
         expires_at = session_data.get("expires_at") if session_data else None
-        is_enabled = has_valid_session and has_cached_tools
         server_display = format_server_display(
             server_name=server_name,
-            is_enabled=is_enabled,
+            is_enabled=has_valid_session,
             expires_at=expires_at,
             user_tz=user_tz,
         )
 
         blocks.append(SectionBlock(text=MarkdownTextObject(text=server_display)))
 
-        if has_valid_session and has_cached_tools:
+        if has_valid_session:
             blocks.append(
                 ActionsBlock(
                     elements=[
@@ -294,25 +299,23 @@ def build_oauth_servers_section(mcp_servers: list[dict], user_tz: str) -> list[B
                     ]
                 )
             )
-        elif is_fetching_tools:
-            blocks.append(
-                SectionBlock(text=MarkdownTextObject(text="⏳ Fetching tools..."))
-            )
-        elif auth_url and auth_url != OAUTH_URL_PROCESSING:
-            oauth_verification_code_display = oauth_verification_code or ""
-            auth_text = f"🔗 <{auth_url}|Click to authorize> / Code: `{oauth_verification_code_display}`"
-            blocks.append(SectionBlock(text=MarkdownTextObject(text=auth_text)))
+        elif sign_in is None:
             blocks.append(
                 ActionsBlock(
                     elements=[
                         ButtonElement(
-                            text=PlainTextObject(text="Cancel"),
-                            action_id=f"{CANCEL_MCP_OAUTH_ACTION_PREFIX}{index}",
+                            text=PlainTextObject(text="Enable"),
+                            action_id=f"{ENABLE_MCP_OAUTH_ACTION_PREFIX}{index}",
+                            style="primary",
                         )
                     ]
                 )
             )
-        elif auth_url == OAUTH_URL_PROCESSING:
+        elif sign_in.url == OAUTH_URL_FETCHING:
+            blocks.append(
+                SectionBlock(text=MarkdownTextObject(text="⏳ Fetching tools..."))
+            )
+        elif sign_in.url == OAUTH_URL_PROCESSING:
             blocks.append(
                 SectionBlock(text=MarkdownTextObject(text="⏳ Please wait..."))
             )
@@ -327,13 +330,16 @@ def build_oauth_servers_section(mcp_servers: list[dict], user_tz: str) -> list[B
                 )
             )
         else:
+            auth_text = (
+                f"🔗 <{sign_in.url}|Click to authorize> / Code: `{sign_in.code}`"
+            )
+            blocks.append(SectionBlock(text=MarkdownTextObject(text=auth_text)))
             blocks.append(
                 ActionsBlock(
                     elements=[
                         ButtonElement(
-                            text=PlainTextObject(text="Enable"),
-                            action_id=f"{ENABLE_MCP_OAUTH_ACTION_PREFIX}{index}",
-                            style="primary",
+                            text=PlainTextObject(text="Cancel"),
+                            action_id=f"{CANCEL_MCP_OAUTH_ACTION_PREFIX}{index}",
                         )
                     ]
                 )
@@ -344,10 +350,8 @@ def build_oauth_servers_section(mcp_servers: list[dict], user_tz: str) -> list[B
 
 def build_home_tab_view(
     mcp_config: dict,
-    user_oauth_urls: dict[str, str],
-    user_oauth_verification_codes: dict[str, str],
+    user_sign_ins: dict[str, SignInPrompt],
     user_oauth_sessions: dict[str, dict],
-    user_oauth_tools: dict[str, list[dict]],
     user_tz: str,
     error_message: str | None = None,
 ) -> View:
@@ -356,10 +360,8 @@ def build_home_tab_view(
 
     Args:
         mcp_config (dict): MCP configuration.
-        user_oauth_urls (dict): OAuth URLs indexed by server name for the user.
-        user_oauth_verification_codes (dict): OAuth verification codes indexed by server name for the user.
+        user_sign_ins (dict): What the user's sign-ins under way show, indexed by server name.
         user_oauth_sessions (dict): User OAuth sessions indexed by server name.
-        user_oauth_tools (dict): User OAuth tools indexed by server name.
         user_tz (str): User's timezone string.
         error_message (str, optional): Error message to display.
 
@@ -368,10 +370,8 @@ def build_home_tab_view(
     """
     blocks = build_home_tab_blocks(
         mcp_config,
-        user_oauth_urls,
-        user_oauth_verification_codes,
+        user_sign_ins,
         user_oauth_sessions,
-        user_oauth_tools,
         user_tz,
         error_message,
     )

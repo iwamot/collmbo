@@ -26,6 +26,38 @@ class BearerServer(SharedServer):
     token_env: str
 
 
+def uploads_files(server: dict) -> bool:
+    """
+    Tell whether the files in a server's tool results go to the thread.
+
+    Args:
+        server (dict): The server, as configured.
+
+    Returns:
+        bool: True only when `upload_files` is true itself.
+    """
+    return server.get("upload_files") is True
+
+
+def agentcore_provider(server: dict) -> str:
+    """
+    Read the AgentCore Identity provider a server's sign-in goes through.
+
+    Args:
+        server (dict): The server, as configured.
+
+    Returns:
+        str: The provider's name.
+
+    Raises:
+        ValueError: If the server names none.
+    """
+    provider = server.get("agentcore_provider")
+    if not provider:
+        raise ValueError(f"Invalid AgentCore provider for server: {server['name']}")
+    return provider
+
+
 def get_oauth_servers_from_config(mcp_config: dict) -> list[dict]:
     """
     Extract servers requiring authentication from configuration.
@@ -101,7 +133,7 @@ def get_no_auth_servers_from_config(
                 {
                     "name": server["name"],
                     "url": server["url"],
-                    "upload_files": server.get("upload_files") is True,
+                    "upload_files": uploads_files(server),
                 }
             )
     return servers
@@ -132,7 +164,7 @@ def get_bearer_servers_from_config(
                     "name": server["name"],
                     "url": server["url"],
                     "token_env": server.get("token_env", ""),
-                    "upload_files": server.get("upload_files") is True,
+                    "upload_files": uploads_files(server),
                 }
             )
     return servers

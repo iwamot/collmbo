@@ -59,7 +59,7 @@ def build_vector_store_tool(description: str) -> dict:
 
 def choose_vector_store_tools(
     vector_store_ids: str | None, provider: str | None, description: str
-) -> list[dict] | str:
+) -> tuple[list[dict], list[str]]:
     """
     Choose the knowledge base search tools the settings ask for.
 
@@ -69,36 +69,39 @@ def choose_vector_store_tools(
         description (str): The tool description shown to the model.
 
     Returns:
-        list[dict] | str: A single-element list with the tool, an empty list when
-            no store is configured, or why the configured ones cannot be searched.
+        tuple[list[dict], list[str]]: A single-element list with the tool, or an
+            empty one, and why configured stores cannot be searched.
     """
     if not vector_store_ids or not parse_vector_store_ids(vector_store_ids):
-        return []
+        return [], []
     if not provider:
-        return (
-            "VECTOR_STORE_IDS is set but VECTOR_STORE_PROVIDER is not; "
-            "the knowledge base search tool is disabled."
-        )
-    return [build_vector_store_tool(description)]
+        return [], [
+            (
+                "VECTOR_STORE_IDS is set but VECTOR_STORE_PROVIDER is not; "
+                "the knowledge base search tool is disabled."
+            )
+        ]
+    return [build_vector_store_tool(description)], []
 
 
 def build_tool_result_content(
-    search_responses: list[VectorStoreSearchResponse], *, failed: int
+    searches: list[VectorStoreSearchResponse | None],
 ) -> str:
     """
     Combine vector store search responses into the content of a tool message.
 
     Args:
-        search_responses (list[VectorStoreSearchResponse]): The responses of
-            the stores whose search succeeded, one per store.
-        failed (int): How many stores could not be searched.
+        searches (list[VectorStoreSearchResponse | None]): What each store
+            gave; None for one that could not be searched, which the others
+            answer without.
 
     Returns:
         str: The concatenated result texts; when there are none, a message
             saying the search failed if no store could be searched, or that
             nothing was found otherwise.
     """
-    if not search_responses and failed:
+    search_responses = [search for search in searches if search is not None]
+    if searches and not search_responses:
         return SEARCH_FAILED_MESSAGE
     texts: list[str] = []
     for search_response in search_responses:

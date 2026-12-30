@@ -2,11 +2,22 @@
 This module contains logic for handling Slack events and interactions.
 """
 
-from collections.abc import Collection
+import logging
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 
-from cobito import is_post_in_dm, is_post_mentioned
+from cobito import (
+    REPLY_FAILURE_TEXT,
+    TIMEOUT_TEXT,
+    is_post_in_dm,
+    is_post_mentioned,
+    is_retried_request,
+)
 from slack_bolt.context.base_context import BaseContext
 from slack_bolt.request.payload_utils import is_event
+
+from app.litellm_logic import is_model_timeout
+from app.tools_logic import UserFacingError
 
 
 def should_skip_event(body: dict, payload: dict) -> bool:
@@ -25,6 +36,54 @@ def should_skip_event(body: dict, payload: dict) -> bool:
         and payload.get("type") == "message"
         and payload.get("subtype") in ["message_changed", "message_deleted"]
     )
+
+
+def why_to_skip(
+    headers: Mapping[str, Sequence[str]], body: dict, payload: dict
+) -> str | None:
+    """
+    Tell why a request from Slack is not to be handled, if it is not.
+
+    Args:
+        headers (Mapping[str, Sequence[str]]): The request's headers.
+        body (dict): The request body.
+        payload (dict): The request payload.
+
+    Returns:
+        str | None: What the request is, or None for one to handle.
+    """
+    if is_retried_request(headers):
+        return "retried delivery"
+    if should_skip_event(body, payload):
+        return f"message event (subtype: {payload.get('subtype')})"
+    return None
+
+
+@dataclass(frozen=True)
+class ReplyFailure:
+    """A reply that failed: what the thread is told, and what the log is."""
+
+    text: str
+    reason: str
+    # The logging level the reason is worth.
+    level: int
+
+
+def read_reply_failure(error: Exception) -> ReplyFailure:
+    """
+    Decide what is said of a reply that failed.
+
+    Args:
+        error (Exception): What the reply failed with.
+
+    Returns:
+        ReplyFailure: What to say. An error meant for the user says what they
+            can do about it; any other stays in the log.
+    """
+    if is_model_timeout(error):
+        return ReplyFailure(TIMEOUT_TEXT, "The model went quiet", logging.WARNING)
+    text = str(error) if isinstance(error, UserFacingError) else REPLY_FAILURE_TEXT
+    return ReplyFailure(text, "Failed to reply", logging.ERROR)
 
 
 def is_asked_directly(payload: dict, *, bot_user_id: str | None) -> bool:

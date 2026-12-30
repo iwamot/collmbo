@@ -5,7 +5,7 @@ from itertools import combinations, product
 
 import pytest
 
-from app.env import (
+from app.env_logic import (
     DEFAULT_REDACT_PATTERNS,
     DEFAULT_SYSTEM_PROMPT_TEMPLATE,
     DEFAULT_VECTOR_STORE_TOOL_DESCRIPTION,
