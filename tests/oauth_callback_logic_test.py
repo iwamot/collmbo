@@ -63,26 +63,35 @@ def test_read_form(event: dict, expected: dict[str, str]):
     ("event", "expected"),
     [
         # The code completes the user ID.
-        ({**VERIFY, "body": FORM}, callback.SignIn("ue9f0a1b2", "s")),
+        ({**VERIFY, "body": FORM}, callback.SignIn("ue9f0a1b2", "s", "")),
         (
             {
                 **VERIFY,
                 "body": "agentcore_user_id_prefix=%E6%97%A5+a%26b_"
                 "&session_id=x%2Fy%3D1&last_8_chars=e9f0a1b2",
             },
-            callback.SignIn("日 a&b_e9f0a1b2", "x/y=1"),
+            callback.SignIn("日 a&b_e9f0a1b2", "x/y=1", ""),
         ),
         (
             {**VERIFY, "body": "session_id=s&last_8_chars=e9f0a1b2"},
-            callback.SignIn("e9f0a1b2", "s"),
+            callback.SignIn("e9f0a1b2", "s", ""),
         ),
         (
             {**VERIFY, "body": "agentcore_user_id_prefix=u&session_id=s"},
-            callback.SignIn("u", "s"),
+            callback.SignIn("u", "s", ""),
         ),
         (
             {**VERIFY, "body": "c2Vzc2lvbl9pZD1z", "isBase64Encoded": True},
-            callback.SignIn("", "s"),
+            callback.SignIn("", "s", ""),
+        ),
+        # The completion code is passed on as it came.
+        (
+            {**VERIFY, "body": FORM + "&completion_code=Ab-9_z"},
+            callback.SignIn("ue9f0a1b2", "s", "Ab-9_z"),
+        ),
+        (
+            {**VERIFY, "body": FORM + "&completion_code="},
+            callback.SignIn("ue9f0a1b2", "s", ""),
         ),
     ],
 )
@@ -97,6 +106,20 @@ def test_read_request_of_a_sign_in(event: dict, expected: callback.SignIn):
             {**CALLBACK, "queryStringParameters": QUERY},
             200,
             '<form method="post" action="/verify">',
+        ),
+        (
+            {
+                **CALLBACK,
+                "queryStringParameters": {**QUERY, "completion_code": "Ab-9_z"},
+            },
+            200,
+            '<input type="hidden" name="completion_code" value="Ab-9_z">',
+        ),
+        # AgentCore Identity may give no code.
+        (
+            {**CALLBACK, "queryStringParameters": QUERY},
+            200,
+            '<input type="hidden" name="completion_code" value="">',
         ),
         # The form is shown only to who comes with a session.
         (
@@ -196,77 +219,115 @@ def test_read_request_answered_at_once(event: dict, status: int, part: str):
 
 
 @pytest.mark.parametrize(
-    ("user_id_prefix", "session_id", "expected"),
+    ("user_id_prefix", "session_id", "completion_code", "expected"),
     [
         (
             "user_",
             "s-1",
+            "Ab-9_z",
             (
                 '<input type="hidden" name="agentcore_user_id_prefix" value="user_">\n'
                 '<input type="hidden" name="session_id" value="s-1">\n'
+                '<input type="hidden" name="completion_code" value="Ab-9_z">\n'
             ),
         ),
         (
             "日本",
             "s-1",
+            "Ab-9_z",
             (
                 '<input type="hidden" name="agentcore_user_id_prefix" value="日本">\n'
                 '<input type="hidden" name="session_id" value="s-1">\n'
+                '<input type="hidden" name="completion_code" value="Ab-9_z">\n'
             ),
         ),
         (
             "session/x?y=1&z=2",
             "s-1",
+            "Ab-9_z",
             (
                 '<input type="hidden" name="agentcore_user_id_prefix" value="session/x?y=1&amp;z=2">\n'
                 '<input type="hidden" name="session_id" value="s-1">\n'
+                '<input type="hidden" name="completion_code" value="Ab-9_z">\n'
             ),
         ),
         (
             '"><script>alert(1)</script>',
             "s-1",
+            "Ab-9_z",
             (
                 '<input type="hidden" name="agentcore_user_id_prefix" value="&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;">\n'
                 '<input type="hidden" name="session_id" value="s-1">\n'
+                '<input type="hidden" name="completion_code" value="Ab-9_z">\n'
             ),
         ),
         (
             "' onmouseover='alert(1)",
             "s-1",
+            "Ab-9_z",
             (
                 '<input type="hidden" name="agentcore_user_id_prefix" value="&#x27; onmouseover=&#x27;alert(1)">\n'
                 '<input type="hidden" name="session_id" value="s-1">\n'
+                '<input type="hidden" name="completion_code" value="Ab-9_z">\n'
             ),
         ),
         # What reads as escaped already is what was given.
         (
             "&quot;&lt;",
             "s-1",
+            "Ab-9_z",
             (
                 '<input type="hidden" name="agentcore_user_id_prefix" value="&amp;quot;&amp;lt;">\n'
                 '<input type="hidden" name="session_id" value="s-1">\n'
+                '<input type="hidden" name="completion_code" value="Ab-9_z">\n'
             ),
         ),
         (
             "u-1",
             '"><script>alert(1)</script>',
+            "Ab-9_z",
             (
                 '<input type="hidden" name="agentcore_user_id_prefix" value="u-1">\n'
                 '<input type="hidden" name="session_id" value="&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;">\n'
+                '<input type="hidden" name="completion_code" value="Ab-9_z">\n'
             ),
         ),
         (
             "u-1",
             "arn:aws:x/y?a=1&b=日本",
+            "Ab-9_z",
             (
                 '<input type="hidden" name="agentcore_user_id_prefix" value="u-1">\n'
                 '<input type="hidden" name="session_id" value="arn:aws:x/y?a=1&amp;b=日本">\n'
+                '<input type="hidden" name="completion_code" value="Ab-9_z">\n'
+            ),
+        ),
+        (
+            "u-1",
+            "s-1",
+            "",
+            (
+                '<input type="hidden" name="agentcore_user_id_prefix" value="u-1">\n'
+                '<input type="hidden" name="session_id" value="s-1">\n'
+                '<input type="hidden" name="completion_code" value="">\n'
+            ),
+        ),
+        (
+            "u-1",
+            "s-1",
+            '"><script>alert(1)</script>',
+            (
+                '<input type="hidden" name="agentcore_user_id_prefix" value="u-1">\n'
+                '<input type="hidden" name="session_id" value="s-1">\n'
+                '<input type="hidden" name="completion_code" value="&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;">\n'
             ),
         ),
     ],
 )
-def test_build_form_page(user_id_prefix: str, session_id: str, expected: str):
-    page = callback.build_form_page(user_id_prefix, session_id)
+def test_build_form_page(
+    user_id_prefix: str, session_id: str, completion_code: str, expected: str
+):
+    page = callback.build_form_page(user_id_prefix, session_id, completion_code)
 
     assert page["statusCode"] == 200
     assert expected in page["body"]
@@ -298,3 +359,30 @@ def test_build_page(status: int, title: str, content: str, head: str, body: str)
     assert page["headers"]["Content-Type"] == "text/html; charset=utf-8"
     assert head in page["body"]
     assert body in page["body"]
+
+
+@pytest.mark.parametrize(
+    ("sign_in", "expected"),
+    [
+        (
+            callback.SignIn(
+                "ue9f0a1b2", "urn:ietf:params:oauth:request_uri:x", "A-9_z"
+            ),
+            {
+                "sessionUri": "urn:ietf:params:oauth:request_uri:x",
+                "userIdentifier": {"userId": "ue9f0a1b2"},
+                "completionCode": "A-9_z",
+            },
+        ),
+        # An empty code is not one: the API takes at least one character.
+        (
+            callback.SignIn("ue9f0a1b2", "urn:ietf:params:oauth:request_uri:x", ""),
+            {
+                "sessionUri": "urn:ietf:params:oauth:request_uri:x",
+                "userIdentifier": {"userId": "ue9f0a1b2"},
+            },
+        ),
+    ],
+)
+def test_build_completion(sign_in: callback.SignIn, expected: dict):
+    assert callback.build_completion(sign_in) == expected

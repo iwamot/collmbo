@@ -74,6 +74,7 @@ class SignIn(NamedTuple):
 
     user_id: str
     session_id: str
+    completion_code: str
 
 
 def build_page(status_code: int, title: str, content: str) -> dict:
@@ -104,13 +105,15 @@ def build_page(status_code: int, title: str, content: str) -> dict:
     }
 
 
-def build_form_page(user_id_prefix: str, session_id: str) -> dict:
+def build_form_page(user_id_prefix: str, session_id: str, completion_code: str) -> dict:
     """
     Build the page that asks for the code Slack shows.
 
     Args:
         user_id_prefix (str): The user ID up to the code, which completes it.
         session_id (str): The session the person signed in to.
+        completion_code (str): The code AgentCore Identity gave the session;
+            empty when it gave none.
 
     Returns:
         dict: The response for the Function URL.
@@ -124,6 +127,7 @@ def build_form_page(user_id_prefix: str, session_id: str) -> dict:
 <form method="post" action="/verify">
 <input type="hidden" name="agentcore_user_id_prefix" value="{html.escape(user_id_prefix)}">
 <input type="hidden" name="session_id" value="{html.escape(session_id)}">
+<input type="hidden" name="completion_code" value="{html.escape(completion_code)}">
 <label for="last_8_chars">Verification Code (8 characters):</label>
 <input type="text" id="last_8_chars" name="last_8_chars" maxlength="8" pattern="[a-f0-9]{{8}}"
        placeholder="e.g., e9f0a1b2" required autofocus>
@@ -210,7 +214,9 @@ def read_request(event: dict) -> SignIn | dict:
         session_id = query.get("session_id", "")
         if not user_id_prefix or not session_id:
             return INVALID_REQUEST
-        return build_form_page(user_id_prefix, session_id)
+        return build_form_page(
+            user_id_prefix, session_id, query.get("completion_code", "")
+        )
     if route == ("POST", "/verify"):
         form = read_form(event)
         if not form.get("session_id"):
@@ -219,5 +225,25 @@ def read_request(event: dict) -> SignIn | dict:
             user_id=form.get("agentcore_user_id_prefix", "")
             + form.get("last_8_chars", ""),
             session_id=form["session_id"],
+            completion_code=form.get("completion_code", ""),
         )
     return NOT_FOUND
+
+
+def build_completion(sign_in: SignIn) -> dict:
+    """
+    Build what CompleteResourceTokenAuth is called with.
+
+    Args:
+        sign_in (SignIn): The sign-in to complete.
+
+    Returns:
+        dict: The arguments, with the completion code only when there is one.
+    """
+    completion = {
+        "sessionUri": sign_in.session_id,
+        "userIdentifier": {"userId": sign_in.user_id},
+    }
+    if sign_in.completion_code:
+        return {**completion, "completionCode": sign_in.completion_code}
+    return completion

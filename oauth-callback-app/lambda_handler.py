@@ -12,7 +12,14 @@ import logging
 import os
 
 import boto3
-from callback_logic import NOT_VERIFIED, VERIFIED, SignIn, read_region, read_request
+from callback_logic import (
+    NOT_VERIFIED,
+    VERIFIED,
+    SignIn,
+    build_completion,
+    read_region,
+    read_request,
+)
 
 AGENTCORE_REGION = read_region(os.environ)
 
@@ -30,10 +37,7 @@ def lambda_handler(event, context):
         return request
     try:
         client = boto3.client("bedrock-agentcore", region_name=AGENTCORE_REGION)
-        client.complete_resource_token_auth(
-            sessionUri=request.session_id,
-            userIdentifier={"userId": request.user_id},
-        )
+        client.complete_resource_token_auth(**build_completion(request))
     except Exception:
         logger.exception("CompleteResourceTokenAuth failed")
         return NOT_VERIFIED
