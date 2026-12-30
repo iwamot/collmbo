@@ -51,6 +51,9 @@ def test_read_region(environ: dict[str, str], expected: str):
         # Lambda hands over some bodies in base64.
         ({"body": "YT14K3kmYj0x", "isBase64Encoded": True}, {"a": "x y", "b": "1"}),
         ({"body": "a=1", "isBase64Encoded": False}, {"a": "1"}),
+        ({"body": "YT0", "isBase64Encoded": True}, {}),
+        ({"body": "日本", "isBase64Encoded": True}, {}),
+        ({"body": "/w==", "isBase64Encoded": True}, {}),
         ({"body": ""}, {}),
         ({}, {}),
     ],

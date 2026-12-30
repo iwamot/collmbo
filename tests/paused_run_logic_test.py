@@ -400,7 +400,18 @@ def test_read_request(kept: object, expected: QueuedRequest | None):
 
 
 @pytest.mark.parametrize(
-    "kept", ["x", 1, [], {}, {"channel": "C1"}, {"channel": 1, "prompt": "x"}]
+    "kept",
+    [
+        "x",
+        1,
+        [],
+        {},
+        {"channel": "C1"},
+        {"channel": 1, "prompt": "x"},
+        # What JSON cannot hold, or Python cannot write as it.
+        {"channel": "C1", "prompt": {1}},
+        {"channel": "C1", "prompt": 10**5000},
+    ],
 )
 def test_read_request_of_no_request(kept: object):
     assert isinstance(read_request(kept), NotARequestError)

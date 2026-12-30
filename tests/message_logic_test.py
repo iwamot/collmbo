@@ -65,6 +65,8 @@ def _user(*content: dict) -> dict:
         ("{bot_user_id} {bot_user_id.x}", "U1", "U1 {bot_user_id.x}"),
         ("{bot_user_id} {bot_user_id!z}", "U1", "U1 {bot_user_id!z}"),
         ("{bot_user_id} {x}", None, "None {x}"),
+        ("{bot_user_id} {bot_user_id[a]}", "U1", "U1 {bot_user_id[a]}"),
+        ("{bot_user_id} {bot_user_id:>5}", None, "None {bot_user_id:>5}"),
     ],
 )
 def test_filled_in(template: str, bot_user_id: str | None, expected: str):
@@ -448,6 +450,20 @@ SYSTEM = {"role": "system", "content": [_said("Be brief.")]}
         ([SYSTEM, ASKED, ANSWERED], True, "5m", [SYSTEM, ASKED, ANSWERED]),
         ([], True, None, []),
         ([ASKED, ANSWERED, ASKED], False, "5m", [ASKED, ANSWERED, ASKED]),
+        # A message with no item to mark stays as it is.
+        ([_user(), _user(IMAGE)], True, None, [_user(), _user({**IMAGE, **CACHED})]),
+        (
+            [{"role": "user", "content": "hi"}, {"role": "user"}],
+            True,
+            None,
+            [{"role": "user", "content": "hi"}, {"role": "user"}],
+        ),
+        (
+            [_user(IMAGE), {"role": "user", "content": ["hi"]}],
+            True,
+            None,
+            [_user({**IMAGE, **CACHED}), {"role": "user", "content": ["hi"]}],
+        ),
     ],
 )
 def test_with_cache_points(

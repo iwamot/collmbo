@@ -187,11 +187,15 @@ def read_form(event: dict) -> dict[str, str]:
         event (dict): The Function URL's event.
 
     Returns:
-        dict[str, str]: Each field's value by its name.
+        dict[str, str]: Each field's value by its name; empty when the body
+            is said to be base64 and is not, or holds no text.
     """
     body = event.get("body", "")
     if event.get("isBase64Encoded", False):
-        body = base64.b64decode(body).decode("utf-8")
+        try:
+            body = base64.b64decode(body).decode("utf-8")
+        except ValueError:
+            return {}
     return dict(parse_qsl(body, keep_blank_values=True))
 
 
