@@ -15,8 +15,10 @@ input other than elicitation) is not asked at all: the model is told why instead
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import tzinfo
 from decimal import Decimal
 from typing import Literal
 from urllib.parse import urlsplit
@@ -44,10 +46,11 @@ FIELD_ACTION_ID = "collmbo_elicitation_field"
 Action = Literal["accept", "decline", "cancel"]
 
 # The buttons' action_ids, and the answer each gives.
+_BUTTON_PREFIX = "collmbo_elicitation_"
 BUTTON_ACTIONS: dict[str, Action] = {
-    "collmbo_elicitation_accept": "accept",
-    "collmbo_elicitation_decline": "decline",
-    "collmbo_elicitation_cancel": "cancel",
+    f"{_BUTTON_PREFIX}accept": "accept",
+    f"{_BUTTON_PREFIX}decline": "decline",
+    f"{_BUTTON_PREFIX}cancel": "cancel",
 }
 
 _ACTIONS_BLOCK_ID = "elicitation.actions"
@@ -97,7 +100,9 @@ class Resumed:
     """The answer a paused reply goes on with."""
 
     # The paused call first, then the ones after it.
-    tool_calls: tuple[dict, ...]
+    tool_calls: tuple[ChatCompletionMessageToolCall, ...]
+    # The reply's messages so far.
+    turn: list[dict]
     # Each question's ElicitResult by its key, as JSON.
     input_responses: dict[str, dict]
     request_state: str | None
@@ -133,14 +138,17 @@ def read_questions(input_requests: object) -> list[Question] | str:
             questions.append(Question(key=str(key), message=message, url=url))
             continue
         form = parse_form(params.get("requestedSchema"))
-        if isinstance(form, str):
-            return form
+        if isinstance(form, ValueError):
+            return str(form)
         questions.append(Question(key=str(key), message=message, form=form))
     return questions
 
 
 def _domain(url: str) -> str | None:
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
     if parts.scheme not in ("http", "https"):
         return None
     return parts.hostname
@@ -253,19 +261,19 @@ def _buttons(questions: Sequence[Question]) -> dict:
         "type": "actions",
         "block_id": _ACTIONS_BLOCK_ID,
         "elements": [
-            _button("collmbo_elicitation_accept", labels[0], style="primary"),
-            _button("collmbo_elicitation_decline", labels[1], style="danger"),
-            _button("collmbo_elicitation_cancel", "Cancel"),
+            _button("accept", labels[0], style="primary"),
+            _button("decline", labels[1], style="danger"),
+            _button("cancel", "Cancel"),
         ],
     }
 
 
-def _button(action_id: str, label: str, *, style: str | None = None) -> dict:
+def _button(action: Action, label: str, *, style: str | None = None) -> dict:
     button: dict = {
         "type": "button",
-        "action_id": action_id,
+        "action_id": f"{_BUTTON_PREFIX}{action}",
         "text": {"type": "plain_text", "text": label},
-        "value": BUTTON_ACTIONS[action_id],
+        "value": action,
     }
     if style is not None:
         button["style"] = style
@@ -290,6 +298,60 @@ def question_text(server_name: str, questions: Sequence[Question]) -> str:
         if question.url is not None:
             lines.append(question.url)
     return "\n".join(line for line in lines if line)
+
+
+@dataclass(frozen=True)
+class Press:
+    """A press of one of the buttons under a question."""
+
+    channel_id: str
+    message_ts: str
+    # The thread the question is in.
+    thread_ts: str
+    # Who pressed it.
+    user_id: str
+    action: Action
+    # What the forms above the buttons hold.
+    state: dict | None
+
+
+def read_press(body: object) -> Press | ValueError:
+    """
+    Read what Slack sends when a button is pressed.
+
+    Args:
+        body (object): The block_actions payload.
+
+    Returns:
+        Press | ValueError: The press; or the error, returned rather than
+            raised, when the payload does not say what was pressed, where or
+            by whom.
+    """
+    channel_id = _text_at(body, "container", "channel_id")
+    message_ts = _text_at(body, "container", "message_ts")
+    thread_ts = _text_at(body, "message", "thread_ts")
+    user_id = _text_at(body, "user", "id")
+    actions = body.get("actions") if isinstance(body, Mapping) else None
+    first = actions[0] if isinstance(actions, list) and actions else None
+    action = BUTTON_ACTIONS.get(_text_at({"action": first}, "action", "action_id"))
+    if not (channel_id and message_ts and thread_ts and user_id) or action is None:
+        return ValueError("What Slack sent is no press of a question's button")
+    state = body.get("state") if isinstance(body, Mapping) else None
+    return Press(
+        channel_id=channel_id,
+        message_ts=message_ts,
+        thread_ts=thread_ts,
+        user_id=user_id,
+        action=action,
+        state=state if isinstance(state, dict) else None,
+    )
+
+
+def _text_at(body: object, part: str, key: str) -> str:
+    """Read a text of a part of a payload; empty when there is none."""
+    inner = body.get(part) if isinstance(body, Mapping) else None
+    text = inner.get(key) if isinstance(inner, Mapping) else None
+    return text if isinstance(text, str) else ""
 
 
 def needs_time_zone(questions: Sequence[Question], action: Action) -> bool:
@@ -324,7 +386,7 @@ def read_answers(
     action: Action,
     *,
     state: object,
-    time_zone: str | None,
+    time_zone: tzinfo,
 ) -> dict[str, dict] | Problems:
     """
     Read a button press as the answer to every question.
@@ -333,7 +395,7 @@ def read_answers(
         questions (Sequence[Question]): The questions.
         action (Action): The button's answer.
         state (object): The press's `state`.
-        time_zone (str | None): The presser's time zone, for date-times.
+        time_zone (tzinfo): The presser's time zone, for date-times.
 
     Returns:
         dict[str, dict] | Problems: The `ElicitResult` of each question by
@@ -483,7 +545,7 @@ def pause_before_showing_again(error: Exception, *, tries: int) -> float | None:
     """
     if tries > len(_SHOW_AGAIN_PAUSES) or not may_have_gone_through(error):
         return None
-    return _SHOW_AGAIN_PAUSES[tries - 1]
+    return _SHOW_AGAIN_PAUSES[max(tries, 1) - 1]
 
 
 def _only_urls(questions: Sequence[Question]) -> bool:
@@ -521,26 +583,73 @@ def resumed_tool_calls(resumed: Resumed | None) -> list[ChatCompletionMessageToo
     """
     if resumed is None:
         return []
-    return [ChatCompletionMessageToolCall(**call) for call in resumed.tool_calls]
+    return list(resumed.tool_calls)
 
 
-def with_answers(
+@dataclass(frozen=True)
+class CallToRun:
+    """A tool call to run, and what goes with it."""
+
+    tool_call: ChatCompletionMessageToolCall
+    # The answer it goes on with, when it paused before.
+    answer: Resumed | None
+    # The call and the ones after it, which wait with it if it pauses.
+    left: tuple[ChatCompletionMessageToolCall, ...]
+
+
+def calls_to_run(
     tool_calls: Sequence[ChatCompletionMessageToolCall], resumed: Resumed | None
-) -> list[tuple[ChatCompletionMessageToolCall, Resumed | None]]:
+) -> list[CallToRun]:
     """
-    Pair the tool calls to run with the answer each goes on with.
+    Say what goes with each tool call to run.
 
     Args:
         tool_calls (Sequence[ChatCompletionMessageToolCall]): The calls.
         resumed (Resumed | None): The answer, or None when none paused.
 
     Returns:
-        list[tuple[ChatCompletionMessageToolCall, Resumed | None]]: The calls.
-            The first one is the one that paused, so it alone has the answer.
+        list[CallToRun]: The calls. The first one is the one that paused, so
+            it alone has the answer.
     """
     return [
-        (call, resumed if index == 0 else None) for index, call in enumerate(tool_calls)
+        CallToRun(
+            tool_call=call,
+            answer=resumed if index == 0 else None,
+            left=tuple(tool_calls[index:]),
+        )
+        for index, call in enumerate(tool_calls)
     ]
+
+
+def turn_so_far(resumed: Resumed | None) -> list[dict]:
+    """
+    List the messages of a reply that came before it goes on.
+
+    Args:
+        resumed (Resumed | None): The answer, or None for a reply that did
+            not pause.
+
+    Returns:
+        list[dict]: The messages; none when the reply did not pause.
+    """
+    return [] if resumed is None else list(resumed.turn)
+
+
+def elicit_result(response: Mapping[str, object]) -> ElicitResult:
+    """
+    Read the answer to a question as its server takes it.
+
+    Args:
+        response (Mapping[str, object]): The `ElicitResult`, as JSON.
+
+    Returns:
+        ElicitResult: The answer; one that gives nothing ("cancel") when it
+            does not read as an answer.
+    """
+    try:
+        return ElicitResult.model_validate(response)
+    except ValueError:
+        return ElicitResult(action="cancel")
 
 
 def resumed_inputs(
@@ -561,7 +670,7 @@ def resumed_inputs(
     if resumed is None:
         return None, None
     responses: InputResponses = {
-        key: ElicitResult.model_validate(response)
+        key: elicit_result(response)
         for key, response in resumed.input_responses.items()
     }
     return responses, resumed.request_state
@@ -601,11 +710,26 @@ def replies_between(
         until_ts (str): The ts of the last reply it was answering.
 
     Returns:
-        list[dict]: The replies from the first to the last, both included.
+        list[dict]: The replies from the first to the last, both included. A
+            first ts that is none keeps them from the start, a last one that
+            is none keeps no reply, and a reply without a ts is left out.
     """
-    since = Decimal(0) if from_ts is None else Decimal(from_ts)
-    until = Decimal(until_ts)
-    return [reply for reply in replies if since <= Decimal(reply["ts"]) <= until]
+    since = _time_of(from_ts) or Decimal(0)
+    until = _time_of(until_ts)
+    if until is None:
+        return []
+    return [
+        reply
+        for reply in replies
+        if (time := _time_of(reply.get("ts"))) is not None and since <= time <= until
+    ]
+
+
+def _time_of(ts: object) -> Decimal | None:
+    """Read a Slack ts as a time; None when it is not one."""
+    if not isinstance(ts, str) or not re.fullmatch(r"[0-9]{1,20}(\.[0-9]+)?", ts):
+        return None
+    return Decimal(ts)
 
 
 def paused_metadata(payload: dict) -> dict:

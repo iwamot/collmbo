@@ -3,19 +3,18 @@ This module contains logic related to LiteLLM.
 """
 
 from dataclasses import dataclass, field
-from typing import cast
 
-import litellm
-from cobito import FileOutput, TextDelta, Thinking
+from cobito import FileOutput, TextDelta, Thinking, ToolResult, ToolUse
 from litellm.exceptions import MidStreamFallbackError, Timeout
 from litellm.types.utils import (
     ChatCompletionMessageCustomToolCall,
     ChatCompletionMessageToolCall,
-    Choices,
     Message,
     ModelResponse,
+    TextCompletionResponse,
 )
 
+from app.elicitation_logic import Paused
 from app.message_logic import build_assistant_message
 from app.tools_logic import arguments_to_send_back, split_tool_calls
 
@@ -69,7 +68,16 @@ def is_final_chunk(chunk: ModelResponse) -> bool:
     Returns:
         bool: True if the chunk is the final chunk, False otherwise.
     """
-    return chunk.choices[0].get("finish_reason") is not None
+    return bool(chunk.choices) and chunk.choices[0].get("finish_reason") is not None
+
+
+@dataclass(frozen=True)
+class TurnSoFar:
+    """What the chunks read so far make of a turn."""
+
+    text: str = ""
+    # Whether the turn is known to be thinking.
+    thinking: bool = False
 
 
 @dataclass(frozen=True)
@@ -78,15 +86,13 @@ class ChunkReading:
 
     # What the reader is shown, in order.
     events: tuple[Thinking | TextDelta, ...]
-    # The text to add to the turn's.
-    text: str
-    # Whether the turn is known to be thinking, from this chunk or before.
-    thinking: bool
+    # The turn with the chunk.
+    so_far: TurnSoFar
     # Whether nothing after the chunk needs reading.
     last: bool
 
 
-def read_chunk(chunk: ModelResponse, *, thinking: bool, said: str) -> ChunkReading:
+def read_chunk(chunk: ModelResponse, so_far: TurnSoFar) -> ChunkReading:
     """
     Read a chunk of a streamed turn.
 
@@ -96,28 +102,30 @@ def read_chunk(chunk: ModelResponse, *, thinking: bool, said: str) -> ChunkReadi
 
     Args:
         chunk (ModelResponse): The chunk of model response.
-        thinking (bool): Whether an earlier chunk of the turn was thinking.
-        said (str): The text of the turn's earlier chunks.
+        so_far (TurnSoFar): What the turn's earlier chunks made of it.
 
     Returns:
-        ChunkReading: What to show, the text to keep, and whether to read on.
+        ChunkReading: What to show, the turn with the chunk, and whether to
+            read on.
     """
     events: list[Thinking | TextDelta] = []
-    if not thinking and is_reasoning_chunk(chunk):
-        thinking = True
+    begins_thinking = not so_far.thinking and is_reasoning_chunk(chunk)
+    if begins_thinking:
         events.append(Thinking(thinking_id=chunk.id))
     text = extract_delta_content(chunk)
     # A reasoning chunk carries empty text, which would close the thinking
     # task as text would.
     if text:
-        if said.strip():
+        if so_far.text.strip():
             events.append(TextDelta(text=text))
         elif text.strip():
-            events.append(TextDelta(text=said + text))
+            events.append(TextDelta(text=so_far.text + text))
     return ChunkReading(
         events=tuple(events),
-        text=text or "",
-        thinking=thinking,
+        so_far=TurnSoFar(
+            text=so_far.text + (text or ""),
+            thinking=so_far.thinking or begins_thinking,
+        ),
         last=text is not None and is_final_chunk(chunk),
     )
 
@@ -134,22 +142,22 @@ class Turn:
     skipped: list[ChatCompletionMessageCustomToolCall] = field(default_factory=list)
 
 
-def read_turn(text: str, chunks: list) -> Turn:
+def read_turn(text: str, response_message: Message | None) -> Turn:
     """
     Read a finished turn as its message and the tool calls it asks for.
 
     Args:
         text (str): The text the turn streamed.
-        chunks (list): Every chunk of the turn.
+        response_message (Message | None): The message the turn's chunks make;
+            None when they make none.
 
     Returns:
         Turn: The turn.
     """
     message = build_assistant_message(text)
-    response_message = extract_message_from_chunks(chunks)
     # LiteLLM gives an empty list when the chunks carried one, and None when
     # they carried nothing; the turn calls no tool either way.
-    if not response_message.tool_calls:
+    if response_message is None or not response_message.tool_calls:
         return Turn(message=message)
     message["tool_calls"] = response_message.model_dump()["tool_calls"]
     for call in message["tool_calls"]:
@@ -183,7 +191,7 @@ def is_unanswered(turn: Turn, *, finished: bool) -> bool:
     Returns:
         bool: True if the model gave no answer.
     """
-    empty = not (turn.message["content"] or turn.tool_calls or turn.skipped)
+    empty = not (turn.message.get("content") or turn.tool_calls or turn.skipped)
     return empty and not finished
 
 
@@ -226,7 +234,9 @@ def needs_empty_reply_note(
         bool: True if the thread needs the note.
     """
     wrote = any(
-        message["role"] == "assistant" and message["content"].strip()
+        message.get("role") == "assistant"
+        and isinstance(text := message.get("content"), str)
+        and text.strip()
         for message in turn
     )
     return not wrote and not sent_file and (asked or finish_reason != "stop")
@@ -268,25 +278,67 @@ def is_finished(*, received_any: bool, received: str | None) -> bool:
     return received_any or received is not None
 
 
-def is_file_sent(event: object) -> bool:
+def has_sent_file(
+    event: ToolUse | ToolResult | FileOutput | Paused, *, before: bool
+) -> bool:
     """
-    Tell whether what a tool call yields shows in the thread as a file.
+    Tell whether a reply has sent a file to the thread, which answers as text
+    does.
 
     Args:
-        event (object): What it yields.
+        event (ToolUse | ToolResult | FileOutput | Paused): What a tool call
+            of the reply just yielded.
+        before (bool): Whether the reply had sent one before.
 
     Returns:
-        bool: True for a file, which answers as text does.
+        bool: True if it has.
     """
-    return isinstance(event, FileOutput)
+    return before or isinstance(event, FileOutput)
+
+
+@dataclass(frozen=True)
+class TurnRead:
+    """A turn of the model, read to its end."""
+
+    turn: Turn
+    finish_reason: str | None
+    # Whether the provider said why the turn ended.
+    finished: bool
+
+
+def read_whole_turn(
+    text: str,
+    chunks: list[ModelResponse],
+    response: ModelResponse | TextCompletionResponse | None,
+    *,
+    received_any: bool,
+    received: str | None,
+) -> TurnRead:
+    """
+    Read a turn whose stream was read to its end.
+
+    Args:
+        text (str): The text the turn streamed.
+        chunks (list[ModelResponse]): Every chunk of the turn.
+        response (ModelResponse | TextCompletionResponse | None): What LiteLLM
+            made of the chunks.
+        received_any (bool): The stream's `received_any_finish_reason`.
+        received (str | None): The stream's `received_finish_reason`.
+
+    Returns:
+        TurnRead: The turn, and how it ended.
+    """
+    return TurnRead(
+        turn=read_turn(text, message_of(response)),
+        finish_reason=read_finish_reason(chunks),
+        finished=is_finished(received_any=received_any, received=received),
+    )
 
 
 def decide_after_turn(
-    turn: Turn,
+    read: TurnRead,
     *,
     earlier: list[dict],
-    finish_reason: str | None,
-    finished: bool,
     sent_file: bool,
     asked: bool,
 ) -> RunTools | EndReply | NoAnswer:
@@ -294,28 +346,26 @@ def decide_after_turn(
     Decide what a reply does after a turn of the model.
 
     Args:
-        turn (Turn): The turn.
+        read (TurnRead): The turn.
         earlier (list[dict]): The reply's messages before the turn.
-        finish_reason (str | None): Why the turn ended, as its chunks say.
-        finished (bool): Whether the provider said why the turn ended.
         sent_file (bool): Whether the reply sent a file to the thread.
         asked (bool): Whether someone asked the bot itself.
 
     Returns:
         RunTools | EndReply | NoAnswer: What the reply does next.
     """
-    if is_unanswered(turn, finished=finished):
+    if is_unanswered(read.turn, finished=read.finished):
         return NoAnswer()
-    if turn.tool_calls:
-        return RunTools(turn.tool_calls)
+    if read.turn.tool_calls:
+        return RunTools(read.turn.tool_calls)
     noted = needs_empty_reply_note(
-        [*earlier, turn.message],
+        [*earlier, read.turn.message],
         sent_file=sent_file,
-        finish_reason=finish_reason,
+        finish_reason=read.finish_reason,
         asked=asked,
     )
     return EndReply(
-        note=EMPTY_REPLY_TEXT if noted else None, finish_reason=finish_reason
+        note=EMPTY_REPLY_TEXT if noted else None, finish_reason=read.finish_reason
     )
 
 
@@ -370,24 +420,19 @@ def is_resendable(error: BaseException) -> bool:
     return not is_model_timeout(error)
 
 
-def extract_message_from_chunks(chunks: list) -> Message:
+def message_of(
+    response: ModelResponse | TextCompletionResponse | None,
+) -> Message | None:
     """
-    Extracts the message from the chunks of the model response.
+    Find the message in a reply put together from its chunks.
 
     Args:
-        chunks (list): The list of chunks from the model response.
+        response (ModelResponse | TextCompletionResponse | None): What LiteLLM
+            made of the chunks; None when it made nothing of them.
 
     Returns:
-        Message: The extracted message.
-
-    Raises:
-        RuntimeError: When there are no chunks.
+        Message | None: The message, if there is one.
     """
-    response = litellm.stream_chunk_builder(chunks)
-    if response is None:
-        raise RuntimeError(
-            "litellm.stream_chunk_builder returned None. "
-            "Check the stream data or API behavior."
-        )
-    # Put together from its chunks, a reply holds whole choices.
-    return cast("Choices", response.choices[0]).message
+    if not isinstance(response, ModelResponse) or not response.choices:
+        return None
+    return response.choices[0].message

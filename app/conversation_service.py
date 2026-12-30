@@ -14,9 +14,9 @@ from cobito import (
 )
 from slack_sdk.web.async_client import AsyncWebClient
 
+from app.attempt import attempt
+from app.bolt_logic import is_to_be_answered
 from app.message_logic import FileBlock, build_file_block
-
-logger = logging.getLogger(__name__)
 
 # Whether each thread's parent post mentions the bot, kept for the life of the
 # process.
@@ -24,7 +24,7 @@ _parent_mentions = ParentMentions()
 
 
 async def is_for_bot(
-    client: AsyncWebClient, payload: dict, *, channel_id: str, bot_user_id: str | None
+    client: AsyncWebClient, payload: dict, *, channel_id: str, bot_user_id: str
 ) -> bool:
     """
     Tell whether a post is for the bot to answer.
@@ -38,31 +38,31 @@ async def is_for_bot(
         client (AsyncWebClient): The Slack AsyncWebClient instance.
         payload (dict): The Slack post payload.
         channel_id (str): The channel of the post.
-        bot_user_id (str | None): Collmbo's own user ID.
+        bot_user_id (str): Collmbo's own user ID.
 
     Returns:
         bool: True if the post is for the bot.
     """
-    try:
-        return await is_addressed_to_bot(
+    told = await attempt(
+        lambda: is_addressed_to_bot(
             client,
             payload,
             channel_id=channel_id,
             bot_user_id=bot_user_id,
             parent_mentions=_parent_mentions,
-        )
-    except Exception:
-        logger.exception(
+        ),
+        failure=(
             "Could not tell whether a post is meant for the bot, so it is "
-            "left unanswered (channel: %s, thread: %s)",
-            channel_id,
-            determine_thread_ts_to_reply(payload),
-        )
-        return False
+            "left unanswered (channel: %s, thread: %s)"
+        ),
+        about=[channel_id, determine_thread_ts_to_reply(payload)],
+        level=logging.ERROR,
+    )
+    return is_to_be_answered(told)
 
 
 async def fetch_file_blocks_for_selections(
-    bot_token: str | None,
+    bot_token: str,
     selections: list[FileToFetch],
     file_cache: FileCache | None,
 ) -> dict[str, FileBlock]:
@@ -70,7 +70,7 @@ async def fetch_file_blocks_for_selections(
     Download the selected files.
 
     Args:
-        bot_token (str | None): The bot token, for downloading files.
+        bot_token (str): The bot token, for downloading files.
         selections (list[FileToFetch]): The files that survived the trim.
         file_cache (FileCache | None): The copies of files to look in before
             downloading them.
@@ -78,10 +78,6 @@ async def fetch_file_blocks_for_selections(
     Returns:
         dict[str, FileBlock]: Content items keyed by Slack file ID.
     """
-    if not selections:
-        return {}
-    if bot_token is None:
-        raise ValueError("bot_token cannot be None")
     return await fetch_files(
         selections, bot_token=bot_token, build=build_file_block, cache=file_cache
     )

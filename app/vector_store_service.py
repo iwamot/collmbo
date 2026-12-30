@@ -91,6 +91,6 @@ async def run_vector_store_search(query: str) -> str:
     return build_tool_result_content(
         [
             await search_store(vector_store_id, query)
-            for vector_store_id in parse_vector_store_ids(VECTOR_STORE_IDS or "")
+            for vector_store_id in parse_vector_store_ids(VECTOR_STORE_IDS)
         ]
     )

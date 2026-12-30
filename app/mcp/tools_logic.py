@@ -38,6 +38,9 @@ _MODEL_TOOL_NAME = re.compile(rf"[A-Za-z0-9_-]{{1,{MODEL_TOOL_NAME_MAX}}}")
 _REFUSED_CHARACTER = re.compile(r"[^A-Za-z0-9_-]")
 _DIGEST_LENGTH = 8
 
+# The media types Python itself knows, the same on every machine.
+_MIME_TYPES = mimetypes.MimeTypes()
+
 # Where a tool offered under another name than its own, as its server lists
 # it, keeps its own. The key is not part of the OpenAI tool format, so it is
 # taken off before the tool goes to the model.
@@ -83,9 +86,7 @@ def parse_mcp_tool_name(tool_name: str) -> tuple[str, str, int]:
     abbreviation_to_auth_type = {v: k for k, v in AUTH_TYPE_ABBREVIATIONS.items()}
     auth_type = abbreviation_to_auth_type.get(parts[0])
     index = parts[1]
-    if auth_type is None or not (index.isascii() and index.isdigit()):
-        return "", "", -1
-    if index != str(int(index)):
+    if auth_type is None or not re.fullmatch(r"0|[1-9][0-9]{0,8}", index):
         return "", "", -1
     # Everything after the server index is the original spec name.
     return MCP_TOOL_NAME_SEPARATOR.join(parts[2:]), auth_type, int(index)
@@ -107,7 +108,9 @@ def _rename_for_model(name: str, attempt: int) -> str:
         str: The new name.
     """
     seed = name if attempt == 0 else f"{name} {attempt}"
-    digest = hashlib.sha256(seed.encode()).hexdigest()[:_DIGEST_LENGTH]
+    digest = hashlib.sha256(seed.encode(errors="surrogatepass")).hexdigest()[
+        :_DIGEST_LENGTH
+    ]
     kept = _REFUSED_CHARACTER.sub("_", name)[: MODEL_TOOL_NAME_MAX - len(digest) - 1]
     return f"{kept}_{digest}"
 
@@ -250,6 +253,14 @@ def _decode(data: str) -> bytes | None:
     return decoded or None
 
 
+def _last_segment(uri: str) -> str:
+    """Read the last segment of a URI's path; empty for what is no URI."""
+    try:
+        return unquote(urlparse(uri).path.rsplit("/", 1)[-1])
+    except ValueError:
+        return ""
+
+
 def _file_name(uri: str | None, mime_type: str | None, fallback: str) -> str:
     """
     Name a file from a tool result for the thread.
@@ -264,11 +275,10 @@ def _file_name(uri: str | None, mime_type: str | None, fallback: str) -> str:
     Returns:
         str: The file's name.
     """
-    if uri is not None:
-        name = unquote(urlparse(uri).path.rsplit("/", 1)[-1])
-        if name:
-            return name
-    extension = mimetypes.guess_extension(mime_type or "") or ""
+    name = _last_segment(uri or "")
+    if name:
+        return name
+    extension = _MIME_TYPES.guess_extension(mime_type or "") or ""
     return f"{fallback}{extension}"
 
 
@@ -297,7 +307,8 @@ def _block_file(block: ContentBlock) -> FileOutput | None:
     if isinstance(resource, TextResourceContents):
         if not resource.text:
             return None
-        data = resource.text.encode("utf-8")
+        # JSON can hold half of a surrogate pair, which UTF-8 cannot.
+        data = resource.text.encode("utf-8", errors="replace")
     else:
         data = _decode(resource.blob)
         if data is None:

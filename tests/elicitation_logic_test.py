@@ -5,8 +5,11 @@ import json
 from collections.abc import Iterator
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from datetime import UTC
+from decimal import Decimal
 from itertools import permutations, product
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 import aiohttp
 import pytest
@@ -19,6 +22,7 @@ from slack_sdk.web.async_slack_response import AsyncSlackResponse
 from app.elicitation_logic import (
     BUTTON_ACTIONS,
     PausedCall,
+    Press,
     Problems,
     Question,
     Resumed,
@@ -28,10 +32,14 @@ from app.elicitation_logic import (
     _escape,
     _only_urls,
     _section,
+    _text_at,
+    _time_of,
     _url_block,
     answered_blocks,
     awaits_answer,
     build_question_blocks,
+    calls_to_run,
+    elicit_result,
     needs_time_zone,
     pause_before_showing_again,
     paused_metadata,
@@ -39,13 +47,14 @@ from app.elicitation_logic import (
     read_answers,
     read_input_request,
     read_paused_metadata,
+    read_press,
     read_questions,
     replies_between,
     resumed_inputs,
     resumed_tool_calls,
     show_problems,
+    turn_so_far,
     unanswerable_text,
-    with_answers,
     with_calls_left,
 )
 from app.elicitation_logic import _button as build_button
@@ -483,7 +492,7 @@ def test_declining_or_cancelling_answers_every_question_whatever_is_filled_in():
     for asks in _asks(2):
         for fillings, action in product(_filled(asks), actions):
             assert read_answers(
-                _questions(asks), action, state=_state(fillings), time_zone=None
+                _questions(asks), action, state=_state(fillings), time_zone=UTC
             ) == {ask.key: {"action": action} for ask in asks}
 
 
@@ -493,7 +502,10 @@ def test_sending_answers_every_question_or_says_what_is_wrong_with_each():
             state = _state(fillings)
             given = deepcopy(state)
             read = read_answers(
-                _questions(asks), "accept", state=state, time_zone="Asia/Tokyo"
+                _questions(asks),
+                "accept",
+                state=state,
+                time_zone=ZoneInfo("Asia/Tokyo"),
             )
             pairs = list(zip(asks, fillings, strict=True))
             wrong = {
@@ -640,6 +652,8 @@ def test_an_answer_is_shown_again_after_longer_pauses_unless_slack_refused_it():
         # The person who pressed is waiting meanwhile.
         assert 0 < first < second < 5
         assert rest == [None] * 3, "three tries in all"
+        for none_yet in (0, -9):
+            assert pause_before_showing_again(error, tries=none_yet) == first
     for reason, tries in product(refusals, range(1, 6)):
         assert pause_before_showing_again(slack_error(reason), tries=tries) is None
 
@@ -678,11 +692,14 @@ def test_only_the_call_that_paused_has_the_answer():
         )
         for i in range(3)
     ]
-    answer = Resumed(tool_calls=(), input_responses={}, request_state=None)
+    answer = Resumed(tool_calls=(), turn=[], input_responses={}, request_state=None)
     for size, resumed in product(range(4), [None, answer]):
-        paired = with_answers(calls[:size], resumed)
-        assert [call for call, _ in paired] == calls[:size]
-        assert [given for _, given in paired] == [resumed, None, None][:size]
+        to_run = calls_to_run(calls[:size], resumed)
+        assert [call.tool_call for call in to_run] == calls[:size]
+        assert [call.answer for call in to_run] == [resumed, None, None][:size]
+        for index, call in enumerate(to_run):
+            # What waits with a call is itself and all that come after it.
+            assert calls[:index] + list(call.left) == calls[:size]
 
 
 def test_a_paused_reply_goes_on_with_its_calls_in_order():
@@ -697,10 +714,9 @@ def test_a_paused_reply_goes_on_with_its_calls_in_order():
     ]
     for size in range(1, 4):
         for picked in permutations(calls, size):
-            kept = tuple(call.model_dump() for call in picked)
             resumed = Resumed(
-                # What a message's metadata gives back is JSON.
-                tool_calls=tuple(json.loads(json.dumps(kept))),
+                tool_calls=picked,
+                turn=[],
                 input_responses={},
                 request_state=None,
             )
@@ -719,7 +735,10 @@ def test_the_server_is_given_the_answers_and_the_state_it_left():
         for given in product(answers, repeat=size):
             kept = {f"q{i}": answer for i, answer in enumerate(given)}
             resumed = Resumed(
-                tool_calls=(), input_responses=deepcopy(kept), request_state=state
+                tool_calls=(),
+                turn=[],
+                input_responses=deepcopy(kept),
+                request_state=state,
             )
             responses, request_state = resumed_inputs(resumed)
             assert responses is not None
@@ -734,6 +753,19 @@ def test_the_server_is_given_the_answers_and_the_state_it_left():
             } == kept
             assert request_state == state
             assert resumed.input_responses == kept
+
+
+def test_an_answer_that_does_not_read_as_one_gives_the_server_nothing():
+    for action, content in product(
+        ("accept", "decline", "cancel"), (None, {}, {"n": 1, "日": ["a"]})
+    ):
+        read = elicit_result({"action": action, "content": content})
+        assert (read.action, read.content) == (action, content)
+    odd: list = [{}, {"action": "send"}, {"action": None}]
+    odd += [{"action": "accept", "content": content} for content in ("x", {"a": {}})]
+    for response in odd:
+        read = elicit_result(response)
+        assert (read.action, read.content) == ("cancel", None), response
 
 
 def test_the_model_is_told_why_nobody_was_asked():
@@ -762,6 +794,26 @@ def test_the_replies_kept_are_those_from_the_first_sent_to_the_last():
             if (since is None or since <= time) and time <= until
         ], (first, last)
         assert replies == given
+
+
+def test_a_ts_is_read_as_the_time_it_is_written_as():
+    for seconds, micros in product((0, 9, 10, 1_700_000_000), (0, 1, 999_999)):
+        for short in (False, True):
+            time = _time_of(_written(seconds, micros, short=short))
+            assert time == Decimal(seconds) + Decimal(micros) / 1_000_000
+    odd: list = ["", "x", "nan", "-1", "1e9", "1.", ".5", " 1", "9" * 5000, None, 1]
+    for ts in odd:
+        assert _time_of(ts) is None, ts
+
+
+def test_what_is_no_time_keeps_no_reply_or_does_not_narrow_them():
+    replies = [{"ts": "1.0"}, {"ts": "2.0"}]
+    odd: list = ["", "x", "nan", "-1", "1e9", "9" * 5000, None, 1, {}]
+    for ts in odd:
+        assert replies_between(replies, from_ts=ts, until_ts="2.0") == replies
+        assert replies_between(replies, from_ts=None, until_ts=ts) == []
+        for given in ([{"ts": ts}, *replies], [*replies, {}, {"ts": ts}]):
+            assert replies_between(given, from_ts=None, until_ts="2.0") == replies
 
 
 def _written(seconds: int, micros: int, *, short: bool) -> str:
@@ -824,6 +876,8 @@ def test_the_domain_is_the_one_a_web_address_opens():
         "ftp://x",
         "javascript:alert(1)",
         "https://",
+        "https://[",
+        "https://[x]/",
     ):
         assert not _domain(url), url
 
@@ -861,7 +915,7 @@ def test_a_button_answers_as_its_action_does():
     ):
         name = action_id.removeprefix("collmbo_elicitation_")
         assert name == action
-        built = build_button(action_id, label, style=style)
+        built = build_button(action, label, style=style)
         assert built == _button(name, label, style)
 
 
@@ -904,3 +958,86 @@ def test_clipped_text_fits_and_shows_as_much_as_it_can():
             assert len(clipped) == limit
             assert clipped[-1] == "…"
             assert text.startswith(clipped[:-1])
+
+
+def test_a_reply_goes_on_after_the_messages_it_had():
+    assert turn_so_far(None) == []
+    said = [{"role": "assistant", "content": "Hm"}, {"role": "tool", "content": "7"}]
+    for size in range(4):
+        for turn in product(said, repeat=size):
+            resumed = Resumed(
+                tool_calls=(), turn=list(turn), input_responses={}, request_state=None
+            )
+            messages = turn_so_far(resumed)
+            assert messages == list(turn)
+            # The reply adds its own, which are not the kept one's.
+            messages.append({"role": "assistant", "content": "More"})
+            assert resumed.turn == list(turn)
+
+
+def test_a_press_says_who_pressed_what_and_where():
+    states: list[dict | None] = [None, {"values": {}}, {"values": {"q0": {"a": {}}}}]
+    for (action_id, action), user, state in product(
+        BUTTON_ACTIONS.items(), ["U1", "U2"], states
+    ):
+        body = {
+            "type": "block_actions",
+            "user": {"id": user, "username": "ann"},
+            "container": {
+                "type": "message",
+                "channel_id": "C1",
+                "message_ts": "2.000200",
+                "thread_ts": "1.000100",
+            },
+            "message": {"ts": "2.000200", "thread_ts": "1.000100"},
+            "actions": [{"action_id": action_id, "type": "button", "value": action}],
+        }
+        if state is not None:
+            body["state"] = state
+        given = deepcopy(body)
+        assert read_press(body) == Press(
+            channel_id="C1",
+            message_ts="2.000200",
+            thread_ts="1.000100",
+            user_id=user,
+            action=action,
+            state=state,
+        )
+        assert body == given
+
+
+def test_what_does_not_say_who_pressed_what_and_where_is_no_press():
+    body: dict = {
+        "user": {"id": "U1"},
+        "container": {"channel_id": "C1", "message_ts": "2.0"},
+        "message": {"thread_ts": "1.0"},
+        "actions": [{"action_id": "collmbo_elicitation_accept"}],
+    }
+    assert isinstance(read_press(body), Press)
+    odd: list = [None, "x", 1, [], {}, [None], ["x"], [{}], [{"action_id": "other"}]]
+    for key, value in product(body, odd):
+        assert isinstance(read_press({**body, key: value}), ValueError), (key, value)
+    texts = [
+        ("user", "id"),
+        ("container", "channel_id"),
+        ("container", "message_ts"),
+        ("message", "thread_ts"),
+    ]
+    for (part, key), value in product(texts, (None, "", 1, [])):
+        changed = deepcopy(body)
+        changed[part][key] = value
+        assert isinstance(read_press(changed), ValueError), (part, key, value)
+    for value in odd:
+        assert isinstance(read_press(value), ValueError)
+        read = read_press({**body, "state": value})
+        assert isinstance(read, Press)
+        assert read.state == (value if isinstance(value, dict) else None)
+
+
+def test_a_text_of_a_payload_is_read_where_there_is_one():
+    for text in ("U1", "日本", ""):
+        assert _text_at({"user": {"id": text, "name": "x"}}, "user", "id") == text
+    odd: list = [None, "x", 1, [], ["id"], {}, {"id": None}, {"id": 1}, {"ID": "U1"}]
+    for value in odd:
+        assert _text_at(value, "user", "id") == ""
+        assert _text_at({"user": value}, "user", "id") == ""

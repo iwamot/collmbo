@@ -14,16 +14,18 @@ SEARCH_FAILED_MESSAGE = (
 )
 
 
-def parse_vector_store_ids(raw: str) -> list[str]:
+def parse_vector_store_ids(raw: str | None) -> list[str]:
     """
     Parse a comma-separated list of vector store IDs.
 
     Args:
-        raw (str): The raw comma-separated value.
+        raw (str | None): The raw comma-separated value, if there is one.
 
     Returns:
         list[str]: The parsed IDs with surrounding whitespace stripped and empties dropped.
     """
+    if raw is None:
+        return []
     return [item.strip() for item in raw.split(",") if item.strip()]
 
 
@@ -72,7 +74,7 @@ def choose_vector_store_tools(
         tuple[list[dict], list[str]]: A single-element list with the tool, or an
             empty one, and why configured stores cannot be searched.
     """
-    if not vector_store_ids or not parse_vector_store_ids(vector_store_ids):
+    if not parse_vector_store_ids(vector_store_ids):
         return [], []
     if not provider:
         return [], [

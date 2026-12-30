@@ -2,13 +2,12 @@
 Pure logic for reading Collmbo's configuration from environment variables.
 
 `load_env` turns a process environment into a validated `Env`, so a mistyped or
-inconsistent setting stops the app at boot instead of misleading it later. An
+inconsistent setting can stop the app at boot instead of misleading it later. An
 empty value counts as unset.
 """
 
-import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 
 from cobito import Modality, parse_file_input_modalities, queue_region
@@ -79,7 +78,7 @@ class Env:
     redaction_enabled: bool
     # The redaction patterns by their environment variable names, each one
     # checked to compile.
-    redact_patterns: dict[str, str]
+    redact_patterns: dict[str, re.Pattern[str]]
     # The SQS queue to answer requests from outside Slack from, checked to be
     # a queue URL; None when Collmbo reads no queue.
     sqs_queue_url: str | None
@@ -92,56 +91,99 @@ class Env:
     paused_run_bucket: str | None
 
 
-def load_env(environ: Mapping[str, str]) -> Env:
+def load_env(
+    environ: Mapping[str, str], *, log_levels: Collection[str]
+) -> Env | ValueError:
     """
     Read and validate Collmbo's configuration from environment variables.
 
     Args:
         environ (Mapping[str, str]): The process environment (`os.environ`).
+        log_levels (Collection[str]): The level names `logging` takes, so that
+            a typo is told of here rather than by logging.basicConfig later.
 
     Returns:
-        Env: The validated configuration.
-
-    Raises:
-        ValueError: If a setting has a value it cannot take, or is set
-            under a name Collmbo no longer reads.
+        Env | ValueError: The validated configuration; or the error, returned
+            rather than raised, naming every setting that has a value it
+            cannot take or is set under a name Collmbo no longer reads.
     """
-    _refuse_renamed_settings(environ)
+    llm_timeout_seconds = _positive_number(environ.get("LLM_TIMEOUT_SECONDS"), 30.0)
+    llm_temperature = _number(environ.get("LLM_TEMPERATURE"))
+    llm_max_tokens = _count(environ.get("LLM_MAX_TOKENS"), 8000)
+    log_level = _log_level(environ.get("LOG_LEVEL"), log_levels)
+    deps_log_level = _log_level(environ.get("DEPS_LOG_LEVEL"), log_levels)
+    slack_stream_buffer_size = _count(environ.get("SLACK_STREAM_BUFFER_SIZE"), 256)
+    file_input_modalities = parse_file_input_modalities(
+        environ.get("FILE_INPUT_MODALITIES", "")
+    )
+    prompt_caching_enabled = _switch(environ.get("PROMPT_CACHING_ENABLED"), False)
+    redaction_enabled = _switch(environ.get("REDACTION_ENABLED"), False)
+    redact_patterns = {
+        name: _pattern(environ.get(name), default)
+        for name, default in DEFAULT_REDACT_PATTERNS.items()
+    }
+    sqs_queue_url = _queue_url(environ.get("SQS_QUEUE_URL"))
+    if (
+        isinstance(llm_timeout_seconds, ValueError)
+        or isinstance(llm_temperature, ValueError)
+        or isinstance(llm_max_tokens, ValueError)
+        or isinstance(log_level, ValueError)
+        or isinstance(deps_log_level, ValueError)
+        or isinstance(slack_stream_buffer_size, ValueError)
+        or isinstance(file_input_modalities, ValueError)
+        or isinstance(prompt_caching_enabled, ValueError)
+        or isinstance(redaction_enabled, ValueError)
+        or isinstance(sqs_queue_url, ValueError)
+        or any(isinstance(read, ValueError) for read in redact_patterns.values())
+        or _renamed_settings(environ)
+    ):
+        return _all_mistakes(
+            _renamed_settings(environ),
+            {
+                "LLM_TIMEOUT_SECONDS": llm_timeout_seconds,
+                "LLM_TEMPERATURE": llm_temperature,
+                "LLM_MAX_TOKENS": llm_max_tokens,
+                "LOG_LEVEL": log_level,
+                "DEPS_LOG_LEVEL": deps_log_level,
+                "SLACK_STREAM_BUFFER_SIZE": slack_stream_buffer_size,
+                "FILE_INPUT_MODALITIES": file_input_modalities,
+                "PROMPT_CACHING_ENABLED": prompt_caching_enabled,
+                "REDACTION_ENABLED": redaction_enabled,
+                "SQS_QUEUE_URL": sqs_queue_url,
+                **redact_patterns,
+            },
+        )
     return Env(
-        system_prompt_template=_get_str(
-            environ, "SYSTEM_PROMPT_TEMPLATE", DEFAULT_SYSTEM_PROMPT_TEMPLATE
+        system_prompt_template=(
+            environ.get("SYSTEM_PROMPT_TEMPLATE") or DEFAULT_SYSTEM_PROMPT_TEMPLATE
         ),
-        llm_model=_get_str(environ, "LLM_MODEL", "gpt-5.5"),
-        llm_timeout_seconds=_get_positive_float(environ, "LLM_TIMEOUT_SECONDS", 30.0),
-        llm_temperature=_get_float(environ, "LLM_TEMPERATURE"),
-        llm_max_tokens=_get_positive_int(environ, "LLM_MAX_TOKENS", 8000),
+        llm_model=environ.get("LLM_MODEL") or "gpt-5.5",
+        llm_timeout_seconds=llm_timeout_seconds,
+        llm_temperature=llm_temperature,
+        llm_max_tokens=llm_max_tokens,
         llm_reasoning_effort=environ.get("LLM_REASONING_EFFORT") or None,
         llm_callback_module_name=environ.get("LLM_CALLBACK_MODULE_NAME") or None,
-        llm_drop_params=_get_names(environ, "LLM_DROP_PARAMS"),
-        log_level=_get_log_level(environ, "LOG_LEVEL"),
-        deps_log_level=_get_log_level(environ, "DEPS_LOG_LEVEL"),
-        slack_stream_buffer_size=_get_positive_int(
-            environ, "SLACK_STREAM_BUFFER_SIZE", 256
-        ),
-        file_input_modalities=parse_file_input_modalities(
-            environ.get("FILE_INPUT_MODALITIES", "")
-        ),
+        llm_drop_params=_names(environ.get("LLM_DROP_PARAMS")),
+        log_level=log_level,
+        deps_log_level=deps_log_level,
+        slack_stream_buffer_size=slack_stream_buffer_size,
+        file_input_modalities=file_input_modalities,
         tools_module_name=environ.get("TOOLS_MODULE_NAME") or None,
         vector_store_ids=environ.get("VECTOR_STORE_IDS") or None,
         vector_store_provider=environ.get("VECTOR_STORE_PROVIDER") or None,
-        vector_store_tool_description=_get_str(
-            environ,
-            "VECTOR_STORE_TOOL_DESCRIPTION",
-            DEFAULT_VECTOR_STORE_TOOL_DESCRIPTION,
+        vector_store_tool_description=(
+            environ.get("VECTOR_STORE_TOOL_DESCRIPTION")
+            or DEFAULT_VECTOR_STORE_TOOL_DESCRIPTION
         ),
-        prompt_caching_enabled=_get_bool(environ, "PROMPT_CACHING_ENABLED", False),
+        prompt_caching_enabled=prompt_caching_enabled,
         prompt_caching_ttl=environ.get("PROMPT_CACHING_TTL") or None,
-        redaction_enabled=_get_bool(environ, "REDACTION_ENABLED", False),
+        redaction_enabled=redaction_enabled,
         redact_patterns={
-            name: _get_pattern(environ, name, default)
-            for name, default in DEFAULT_REDACT_PATTERNS.items()
+            name: read
+            for name, read in redact_patterns.items()
+            if not isinstance(read, ValueError)
         },
-        sqs_queue_url=_get_queue_url(environ, "SQS_QUEUE_URL"),
+        sqs_queue_url=sqs_queue_url,
         file_bucket=environ.get("FILE_BUCKET") or None,
         paused_run_bucket=environ.get("PAUSED_RUN_BUCKET") or None,
     )
@@ -156,17 +198,29 @@ _RENAMED_SETTINGS = {
 }
 
 
-def _refuse_renamed_settings(environ: Mapping[str, str]) -> None:
-    # Ignored, an old name would quietly turn its feature off, so it stops
-    # the start with the name to use instead.
-    for old, new in _RENAMED_SETTINGS.items():
-        if environ.get(old):
-            raise ValueError(f"{old} is now {new}: set {new} instead")
+def _renamed_settings(environ: Mapping[str, str]) -> list[str]:
+    # Ignored, an old name would quietly turn its feature off, so it is told
+    # of with the name to use instead.
+    return [
+        f"{old} is now {new}: set {new} instead"
+        for old, new in _RENAMED_SETTINGS.items()
+        if environ.get(old)
+    ]
 
 
-def require_env(environ: Mapping[str, str], name: str) -> str:
+def _all_mistakes(renamed: list[str], settings: Mapping[str, object]) -> ValueError:
+    """Put what is wrong with the settings into one error, a line for each."""
+    refused = [
+        f"{name}: {read}"
+        for name, read in settings.items()
+        if isinstance(read, ValueError)
+    ]
+    return ValueError("\n".join([*renamed, *refused]))
+
+
+def require_env(environ: Mapping[str, str], name: str) -> str | ValueError:
     """
-    Read a required environment variable, rejecting missing or empty values.
+    Read a required environment variable, refusing a missing or empty value.
 
     The Slack tokens are read with this at startup rather than kept in `Env`,
     so that importing the app (as the tests do) does not need them.
@@ -176,71 +230,57 @@ def require_env(environ: Mapping[str, str], name: str) -> str:
         name (str): The name of the environment variable.
 
     Returns:
-        str: The non-empty value.
-
-    Raises:
-        ValueError: If the variable is missing or empty.
+        str | ValueError: The non-empty value; or the error, returned rather
+            than raised, when there is none.
     """
-    value = environ.get(name)
-    if not value:
-        raise ValueError(f"{name} must be set")
-    return value
+    return environ.get(name) or ValueError(f"{name} must be set")
 
 
-def _get_str(environ: Mapping[str, str], name: str, default: str) -> str:
-    return environ.get(name) or default
-
-
-def _get_names(environ: Mapping[str, str], name: str) -> tuple[str, ...]:
-    names = (part.strip() for part in environ.get(name, "").split(","))
+def _names(value: str | None) -> tuple[str, ...]:
+    names = (part.strip() for part in (value or "").split(","))
     return tuple(part for part in names if part)
 
 
-def _get_queue_url(environ: Mapping[str, str], name: str) -> str | None:
-    value = environ.get(name)
+def _queue_url(value: str | None) -> str | ValueError | None:
     if not value:
         return None
-    try:
-        queue_region(value)
-    except ValueError as error:
-        raise ValueError(f"{name}: {error}") from None
-    return value
+    region = queue_region(value)
+    return region if isinstance(region, ValueError) else value
 
 
-def _get_positive_int(environ: Mapping[str, str], name: str, default: int) -> int:
-    value = environ.get(name)
+def _count(value: str | None, default: int) -> int | ValueError:
     if not value:
         return default
     try:
         number = int(value)
     except ValueError:
-        raise ValueError(f"{name} must be an integer, got {value!r}") from None
+        return ValueError(f"must be an integer, got {value!r}")
     if number < 1:
-        raise ValueError(f"{name} must be at least 1, got {number}")
+        return ValueError(f"must be at least 1, got {number}")
     return number
 
 
-def _get_float(environ: Mapping[str, str], name: str) -> float | None:
-    value = environ.get(name)
+def _number(value: str | None) -> float | ValueError | None:
     if not value:
         return None
     try:
         return float(value)
     except ValueError:
-        raise ValueError(f"{name} must be a number, got {value!r}") from None
+        return ValueError(f"must be a number, got {value!r}")
 
 
-def _get_positive_float(environ: Mapping[str, str], name: str, default: float) -> float:
-    number = _get_float(environ, name)
+def _positive_number(value: str | None, default: float) -> float | ValueError:
+    number = _number(value)
     if number is None:
         return default
+    if isinstance(number, ValueError):
+        return number
     if not number > 0:
-        raise ValueError(f"{name} must be greater than 0, got {number}")
+        return ValueError(f"must be greater than 0, got {number}")
     return number
 
 
-def _get_bool(environ: Mapping[str, str], name: str, default: bool) -> bool:
-    value = environ.get(name)
+def _switch(value: str | None, default: bool) -> bool | ValueError:
     if not value:
         return default
     lowered = value.lower()
@@ -248,22 +288,18 @@ def _get_bool(environ: Mapping[str, str], name: str, default: bool) -> bool:
         return True
     if lowered == "false":
         return False
-    raise ValueError(f"{name} must be 'true' or 'false', got {value!r}")
+    return ValueError(f"must be 'true' or 'false', got {value!r}")
 
 
-def _get_log_level(environ: Mapping[str, str], name: str) -> str:
-    # The names `logging` itself accepts, so a typo fails here rather than
-    # in logging.basicConfig after load_env has returned.
-    value = environ.get(name) or "INFO"
-    if value not in logging.getLevelNamesMapping():
-        raise ValueError(f"{name} must be a logging level name, got {value!r}")
-    return value
+def _log_level(value: str | None, levels: Collection[str]) -> str | ValueError:
+    level = value or "INFO"
+    if level not in levels:
+        return ValueError(f"must be a logging level name, got {level!r}")
+    return level
 
 
-def _get_pattern(environ: Mapping[str, str], name: str, default: str) -> str:
-    pattern = environ.get(name) or default
+def _pattern(value: str | None, default: str) -> re.Pattern[str] | ValueError:
     try:
-        re.compile(pattern)
-    except re.error as error:
-        raise ValueError(f"{name} is not a valid regular expression: {error}") from None
-    return pattern
+        return re.compile(value or default)
+    except (re.error, OverflowError, RecursionError) as error:
+        return ValueError(f"is not a valid regular expression: {error}")

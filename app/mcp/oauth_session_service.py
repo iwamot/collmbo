@@ -12,10 +12,13 @@ from app.mcp.client_service import list_all_tools
 from app.mcp.config_service import get_oauth_server, get_oauth_server_index
 from app.mcp.oauth_sessions import oauth_sessions
 from app.mcp.oauth_tools_logic import (
+    Session,
     access_to_server,
+    ended,
     expired_servers,
-    held_tools,
+    new_session,
     reauthorization_required_error,
+    refreshed,
 )
 from app.mcp.sign_in_service import SignIn
 
@@ -73,16 +76,18 @@ async def start_session(
     )
     if sign_in.cancelled:
         return
-    tools = held_tools(listing, server_index=server_index, now=time.monotonic())
-    oauth_sessions.put(
-        user_id,
-        get_oauth_server(server_index)["name"],
-        {"token": token, "expires_at": expires_at, **tools},
+    session = new_session(
+        listing,
+        token=token,
+        expires_at=expires_at,
+        server_index=server_index,
+        now=time.monotonic(),
     )
+    oauth_sessions.put(user_id, get_oauth_server(server_index)["name"], session)
 
 
 async def refresh_session_tools(
-    *, user_id: str, server_name: str, session: dict
+    *, user_id: str, server_name: str, session: Session
 ) -> None:
     """
     Fetch again the tools of a person's session with a server.
@@ -93,7 +98,7 @@ async def refresh_session_tools(
     Args:
         user_id (str): User ID.
         server_name (str): Server name.
-        session (dict): The session.
+        session (Session): The session.
     """
     if oauth_sessions.find(user_id, server_name) is not session:
         # The person signed out, or in again, since the session was picked.
@@ -105,14 +110,11 @@ async def refresh_session_tools(
         lambda: list_session_tools(
             user_id=user_id, server_index=server_index, token=session["token"]
         ),
-        failure=f"Failed to refresh MCP tools from {server_name}",
+        failure="Failed to refresh MCP tools from %s",
+        about=[server_name],
     )
     session.update(
-        held_tools(
-            None if isinstance(listing, Exception) else listing,
-            server_index=server_index,
-            now=time.monotonic(),
-        )
+        refreshed(session, listing, server_index=server_index, now=time.monotonic())
     )
 
 
@@ -122,8 +124,8 @@ async def call_with_session[T](
     """
     Call a server with the token of a person's session.
 
-    A token the server refused, likely expired or revoked, is not kept: the
-    session and its tools go. Any other failure leaves them.
+    A session whose token the server refused, likely expired or revoked, has
+    expired with it. Any other failure leaves it.
 
     Args:
         user_id (str): User ID.
@@ -139,10 +141,12 @@ async def call_with_session[T](
             token. It tells the person to sign in again.
     """
     session = oauth_sessions.find(user_id, server_name)
-    if not session:
+    if session is None:
         raise reauthorization_required_error(server_name)
     try:
         return await call(session["token"])
     except MCPAuthorizationError as err:
-        oauth_sessions.discard(user_id, server_name, session)
+        # The person may have signed in again meanwhile, which is a session of
+        # its own, so what ends is this one, wherever it is.
+        session.update(ended(session))
         raise reauthorization_required_error(server_name) from err

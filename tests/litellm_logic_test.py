@@ -2,7 +2,6 @@ import json
 from itertools import product
 
 import litellm
-import pytest
 from cobito import FileOutput, TextDelta, Thinking, ToolResult, ToolUse
 from litellm.exceptions import MidStreamFallbackError
 from litellm.types.llms.openai import (
@@ -13,10 +12,13 @@ from litellm.types.utils import (
     ChatCompletionDeltaCustomToolCall,
     ChatCompletionDeltaCustomToolCallPayload,
     ChatCompletionDeltaToolCall,
+    ChatCompletionMessageToolCall,
     Delta,
     Function,
+    Message,
     ModelResponse,
     StreamingChoices,
+    TextCompletionResponse,
 )
 
 from app.elicitation_logic import Paused
@@ -25,20 +27,24 @@ from app.litellm_logic import (
     EndReply,
     NoAnswer,
     RunTools,
+    Turn,
+    TurnRead,
+    TurnSoFar,
     decide_after_turn,
     extract_delta_content,
-    extract_message_from_chunks,
-    is_file_sent,
+    has_sent_file,
     is_final_chunk,
     is_finished,
     is_model_timeout,
     is_reasoning_chunk,
     is_resendable,
     is_unanswered,
+    message_of,
     needs_empty_reply_note,
     read_chunk,
     read_finish_reason,
     read_turn,
+    read_whole_turn,
     without_thinking,
 )
 
@@ -90,6 +96,8 @@ def test_a_chunk_is_the_last_when_it_says_why_the_reply_ended():
     for content, reasoning, finish in product(CONTENTS, REASONINGS, FINISHES):
         chunk = _chunk(_delta(content, reasoning, False), finish)
         assert is_final_chunk(chunk) is (finish is not None), chunk
+    for chunk in EMPTY:
+        assert not is_final_chunk(chunk)
 
 
 def test_a_turn_shows_its_text_in_order_and_that_it_thinks_once():
@@ -97,15 +105,15 @@ def test_a_turn_shows_its_text_in_order_and_that_it_thinks_once():
     chunks = [_chunk(_delta(content, why, False)) for content, why in said]
     for size in range(1, 4):
         for picked in product(range(len(said)), repeat=size):
-            thinking, text = False, ""
+            so_far = TurnSoFar()
             events: list[Thinking | TextDelta] = []
             for i in picked:
-                reading = read_chunk(chunks[i], thinking=thinking, said=text)
-                thinking = reading.thinking
-                text += reading.text
+                reading = read_chunk(chunks[i], so_far)
+                so_far = reading.so_far
                 events += reading.events
             whole = "".join(said[i][0] for i in picked)
-            assert text == whole
+            assert so_far.text == whole
+            assert so_far.thinking is any(said[i][1] is not None for i in picked)
             shown = [event for event in events if isinstance(event, TextDelta)]
             # Empty text would close the thinking task.
             assert all(event.text for event in shown)
@@ -135,11 +143,12 @@ def test_a_turn_is_read_until_a_chunk_with_text_ends_it():
         chunk = _chunk(_delta(content, reasoning, False), finish)
         # The usage can follow an end that carries no text.
         ends = finish is not None and content is not None
-        assert read_chunk(chunk, thinking=thinking, said="").last is ends, chunk
+        assert read_chunk(chunk, TurnSoFar(thinking=thinking)).last is ends, chunk
     for chunk, thinking in product(EMPTY, [False, True]):
-        reading = read_chunk(chunk, thinking=thinking, said="")
+        so_far = TurnSoFar("Hi", thinking=thinking)
+        reading = read_chunk(chunk, so_far)
         assert reading.events == ()
-        assert (reading.text, reading.thinking, reading.last) == ("", thinking, False)
+        assert (reading.so_far, reading.last) == (so_far, False)
 
 
 def _call_chunk(index: int, name: str, arguments: str = "{}") -> ModelResponse:
@@ -150,6 +159,11 @@ def _call_chunk(index: int, name: str, arguments: str = "{}") -> ModelResponse:
         index=index,
     )
     return _chunk(Delta(role="assistant", content=None, tool_calls=[call]))
+
+
+def _message(chunks: list) -> Message | None:
+    """The message LiteLLM puts together from the chunks."""
+    return message_of(litellm.stream_chunk_builder(chunks))
 
 
 def test_a_turn_ends_the_reply_unless_it_calls_tools():
@@ -164,7 +178,7 @@ def test_a_turn_ends_the_reply_unless_it_calls_tools():
             *(_call_chunk(i, name) for i, name in enumerate(names)),
             _chunk(Delta(tool_calls=last), "tool_calls" if names else "stop"),
         ]
-        turn = read_turn(text, chunks)
+        turn = read_turn(text, _message(chunks))
         assert turn.message["role"] == "assistant"
         assert turn.message["content"] == text
         assert turn.skipped == []
@@ -188,7 +202,7 @@ def test_a_call_is_run_as_the_model_wrote_it_and_kept_as_a_json_object():
                 *(_call_chunk(i, "tool", raw) for i, raw in enumerate(picked)),
                 _chunk(Delta(), "tool_calls"),
             ]
-            turn = read_turn("", chunks)
+            turn = read_turn("", _message(chunks))
             assert [call.function.arguments for call in turn.tool_calls] == [*picked]
             for raw, kept in zip(picked, turn.message["tool_calls"], strict=True):
                 assert isinstance(json.loads(kept["function"]["arguments"]), dict), raw
@@ -214,7 +228,7 @@ def test_the_calls_nothing_can_run_are_set_apart_and_kept_in_the_conversation():
                 ),
                 _chunk(Delta(), "tool_calls"),
             ]
-            turn = read_turn("", chunks)
+            turn = read_turn("", _message(chunks))
             for parted, wanted in ((turn.tool_calls, False), (turn.skipped, True)):
                 assert [call.id for call in parted] == [
                     f"c{i}" for i, custom in enumerate(customs) if custom is wanted
@@ -241,7 +255,7 @@ def test_a_turn_that_calls_tools_keeps_its_thinking_and_one_kept_for_later_does_
             *([_call_chunk(0, "tool")] if calls else []),
             _chunk(Delta(), "tool_calls" if calls else "stop"),
         ]
-        message = read_turn(text, chunks).message
+        message = read_turn(text, _message(chunks)).message
         kept = [
             (block["thinking"], block["signature"])
             for block in message.get("thinking_blocks", [])
@@ -265,7 +279,21 @@ def test_only_a_turn_with_nothing_in_it_and_no_end_was_never_answered():
             _chunk(Delta(), "tool_calls" if calls else "stop"),
         ]
         never = not text and not calls and not finished
-        assert is_unanswered(read_turn(text, chunks), finished=finished) is never
+        assert (
+            is_unanswered(read_turn(text, _message(chunks)), finished=finished) is never
+        )
+
+
+def test_a_message_without_text_answers_only_with_the_calls_it_makes():
+    call = ChatCompletionMessageToolCall(
+        id="c0", function=Function(name="f", arguments="{}")
+    )
+    for text, calls, finished in product(
+        ({}, {"content": None}, {"content": "Hi"}), ([], [call]), (False, True)
+    ):
+        turn = Turn(message={"role": "assistant", **text}, tool_calls=calls)
+        silent = not text.get("content") and not calls
+        assert is_unanswered(turn, finished=finished) is (silent and not finished)
 
 
 def test_a_turns_finish_reason_is_the_one_a_chunk_gives():
@@ -284,6 +312,11 @@ def test_a_reply_with_nothing_in_it_is_noted_unless_it_may_be_meant():
     # A tool's answer is not shown in the thread.
     used_tool = {"role": "tool", "tool_call_id": "c0", "content": "It is noon."}
     silent = [
+        [{}],
+        [{"role": "assistant"}],
+        [{"role": "assistant", "content": None}],
+        [{"role": "assistant", "content": 1}],
+        [{"content": "Hello"}],
         [says("")],
         [says("\n\n")],
         [says(""), used_tool, says("")],
@@ -322,7 +355,7 @@ def test_a_reply_runs_the_tools_called_or_ends_and_says_so_when_empty():
             *([_custom_call_chunk(calls)] if custom else []),
             _chunk(Delta(), reason),
         ]
-        turn = read_turn(text, chunks)
+        turn = read_turn(text, _message(chunks))
         given = turn.message.copy()
         for before, sent_file, asked in product(
             [[], [{"role": "assistant", "content": ""}], [SPOKEN]],
@@ -331,10 +364,8 @@ def test_a_reply_runs_the_tools_called_or_ends_and_says_so_when_empty():
         ):
             earlier = [message.copy() for message in before]
             step = decide_after_turn(
-                turn,
+                TurnRead(turn, finish_reason=reason, finished=finished),
                 earlier=earlier,
-                finish_reason=reason,
-                finished=finished,
                 sent_file=sent_file,
                 asked=asked,
             )
@@ -385,12 +416,24 @@ def test_the_message_of_a_stream_is_all_its_text_in_order():
             ]
             if not chunks:
                 # Nothing came, so there is no message to read.
-                with pytest.raises(RuntimeError):
-                    extract_message_from_chunks(chunks)
+                assert _message(chunks) is None
                 continue
-            message = extract_message_from_chunks(chunks)
+            message = _message(chunks)
+            assert message is not None
             assert message.role == "assistant"
             assert (message.content or "") == "".join(texts), texts
+
+
+def test_what_is_no_reply_with_choices_holds_no_message():
+    for response in (None, TextCompletionResponse(), ModelResponse(choices=[])):
+        assert message_of(response) is None
+
+
+def test_a_turn_of_no_message_is_its_text_and_calls_nothing():
+    for text in ("", "Hello", "日本"):
+        turn = read_turn(text, None)
+        assert turn.message == {"role": "assistant", "content": text}
+        assert (turn.tool_calls, turn.skipped) == ([], [])
 
 
 def test_a_turn_is_finished_when_either_place_holds_the_reason():
@@ -399,13 +442,34 @@ def test_a_turn_is_finished_when_either_place_holds_the_reason():
         assert finished is (received_any or received is not None)
 
 
-def test_only_a_file_shows_as_one():
-    events = [
+def test_a_reply_has_sent_a_file_from_the_first_one_on():
+    events: list[tuple[ToolUse | ToolResult | FileOutput | Paused, bool]] = [
         (FileOutput(name="a.png", data=b"x"), True),
-        (TextDelta("a.png"), False),
         (ToolUse(tool_use_id="c0", name="draw"), False),
         (ToolResult(tool_use_id="c0", error=False), False),
         (Paused(text="asks", blocks=[], metadata={}), False),
     ]
-    for event, sent in events:
-        assert is_file_sent(event) is sent, event
+    for size in range(4):
+        for picked in product(events, repeat=size):
+            sent = False
+            for event, _ in picked:
+                sent = has_sent_file(event, before=sent)
+            assert sent is any(is_file for _, is_file in picked), picked
+
+
+def test_a_whole_turn_says_what_it_held_and_how_it_ended():
+    for text, reason, received_any, received in product(
+        ["", "Hello", "日本"], FINISHES, [False, True], FINISHES
+    ):
+        chunks = [_chunk(Delta(role="assistant", content=text), reason)]
+        read = read_whole_turn(
+            text,
+            chunks,
+            litellm.stream_chunk_builder(chunks),
+            received_any=received_any,
+            received=received,
+        )
+        assert read.turn.message == {"role": "assistant", "content": text}
+        assert read.turn.tool_calls == []
+        assert read.finish_reason == reason
+        assert read.finished is (received_any or received is not None)

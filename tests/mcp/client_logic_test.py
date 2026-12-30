@@ -1,4 +1,3 @@
-import asyncio
 import logging
 from itertools import product
 
@@ -10,8 +9,6 @@ from mcp.types import (
     INVALID_REQUEST,
     METHOD_NOT_FOUND,
     CallToolResult,
-    ElicitRequestFormParams,
-    ElicitRequestURLParams,
     InputRequiredResult,
     ListToolsResult,
     TextContent,
@@ -22,9 +19,12 @@ from app.mcp.client_logic import (
     MCPConnectionError,
     answer_after_failure,
     asks_to_call_again,
+    call_again,
+    cursor_to_list_next,
+    cursor_to_look_next,
     ends_relisting,
     failed_call_result,
-    refuse_elicitation,
+    listing_error,
     refuses_credential,
     result_of_call,
     session_error,
@@ -76,43 +76,14 @@ def test_a_call_gives_what_the_server_gave_or_its_failure():
         assert result == failed_call_result(error)
 
 
-def test_a_server_that_asks_in_the_middle_of_a_call_is_told_when_it_could():
-    fields = [{}, {"name": {"type": "string"}}]
-    for message in ["", "Who?", "日本"]:
-        for params in (
-            *(
-                ElicitRequestFormParams(
-                    message=message,
-                    requested_schema={"type": "object", "properties": properties},
-                )
-                for properties in fields
-            ),
-            ElicitRequestURLParams(
-                message=message, url="https://a.example/", elicitation_id="e1"
-            ),
-        ):
-            given = params.model_copy(deep=True)
-            refusal = asyncio.run(refuse_elicitation(None, params))
-            assert refusal.code == INVALID_REQUEST
-            assert "only between calls" in refusal.message
-            assert params == given
-
-
 def test_only_unauthorized_and_forbidden_refuse_the_credential():
     for status in range(100, 600):
         assert refuses_credential(status) is (status in (401, 403)), status
 
 
 def test_a_session_that_did_not_open_says_whether_the_credential_was_refused():
-    for url, opened, refused in product(
-        ["https://a.example/mcp", "日本"], [False, True], [False, True]
-    ):
-        error = session_error(url, opened=opened, refused=refused)
-        if opened:
-            # What failed is what the session was open for.
-            assert error is None
-            continue
-        assert isinstance(error, MCPConnectionError)
+    for url, refused in product(["https://a.example/mcp", "日本"], [False, True]):
+        error = session_error(url, refused=refused)
         assert isinstance(error, MCPAuthorizationError) is refused
         assert url in str(error)
 
@@ -134,23 +105,26 @@ def test_an_answer_in_hand_stands_and_a_failure_before_it_goes_to_the_model():
         MCPError(code=INTERNAL_ERROR, message="broke"),
         httpx2.ConnectError("unreachable"),
     ]
-    for error, result in product(failures, [None, *answers]):
-        answer = answer_after_failure(error, name="run", result=result)
+    for error, outcome in product(failures, [None, *answers, ValueError("bad")]):
+        answer = answer_after_failure(error, name="run", outcome=outcome)
         assert answer is not None
-        if result is None:
+        if outcome is None:
             assert answer.result == failed_call_result(error)
             assert "run" in answer.reason
             assert answer.level == logging.WARNING
         else:
-            assert answer.result is result
+            # A call that had failed by then is told as that failure.
             assert answer.level == logging.DEBUG
+            if isinstance(outcome, Exception):
+                assert "bad" in str(answer.result)
+            else:
+                assert answer.result is outcome
 
 
 def test_only_the_caller_hears_of_a_refused_credential():
     for url, refused in product(["https://a.example/mcp", "日本"], [False, True]):
-        error = session_error(url, opened=False, refused=refused)
-        assert error is not None
-        answer = answer_after_failure(error, name="run", result=None)
+        error = session_error(url, refused=refused)
+        answer = answer_after_failure(error, name="run", outcome=None)
         if refused:
             assert answer is None
         else:
@@ -163,8 +137,7 @@ def test_the_model_hears_why_a_session_did_not_open_but_not_where_the_server_is(
     for url, refused, depth in product(
         ["https://a.example/mcp?key=k1", "日本"], [False, True], range(3)
     ):
-        error: Exception | None = session_error(url, opened=False, refused=refused)
-        assert error is not None
+        error: Exception = session_error(url, refused=refused)
         for _ in range(depth):
             error = ExceptionGroup("tasks", [error])
         result = failed_call_result(error)
@@ -208,3 +181,50 @@ def test_only_a_request_that_asks_nobody_is_called_again():
         assert not asks_to_call_again(
             CallToolResult(content=content, is_error=is_error)
         )
+
+
+def test_a_listing_that_failed_names_the_server():
+    for url in ("https://a.example/mcp", "https://日本.example"):
+        error = listing_error(url)
+        assert isinstance(error, MCPConnectionError)
+        assert url in str(error)
+
+
+def _page(cursor: str | None, *names: str) -> ListToolsResult:
+    return ListToolsResult.model_validate(
+        {
+            "tools": [{"name": name, "inputSchema": SCHEMA} for name in names],
+            "nextCursor": cursor,
+        }
+    )
+
+
+def test_a_listing_is_read_to_its_end_and_no_further_than_the_cap():
+    for count, cursor in product((1, 2, 100, 101, 102), (None, "", "c1")):
+        pages = [_page("before")] * (count - 1) + [_page(cursor, "search")]
+        assert cursor_to_list_next(pages) == (cursor if count <= 100 else None)
+    assert cursor_to_list_next([]) is None
+
+
+def test_a_tool_is_looked_for_up_to_the_page_that_names_it():
+    for count, cursor, names in product(
+        (1, 2, 99, 100, 101), (None, "", "c1"), ((), ("other",), ("other", "search"))
+    ):
+        pages = [_page("before")] * (count - 1) + [_page(cursor, *names)]
+        goes_on = count < 100 and "search" not in names
+        assert cursor_to_look_next(pages, "search") == (cursor if goes_on else None)
+    assert cursor_to_look_next([], "search") is None
+
+
+def test_a_tool_is_called_again_with_the_servers_state_ten_times_at_most():
+    done = CallToolResult(content=[])
+    for state, calls in product(("s1", "日本"), (1, 2, 10, 11, 12)):
+        waiting = InputRequiredResult.model_validate({"requestState": state})
+        again = call_again(waiting, calls=calls)
+        if calls > 10:
+            assert again is None
+        else:
+            assert again is not None
+            assert again.request_state == state
+            assert 0 < again.wait_seconds < 1
+        assert call_again(done, calls=calls) is None

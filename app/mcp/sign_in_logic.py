@@ -16,6 +16,20 @@ class SignInPrompt:
     code: str = ""
 
 
+def prompt_to_show(prompt: SignInPrompt, *, over: bool) -> SignInPrompt | None:
+    """
+    Tell what a sign-in shows.
+
+    Args:
+        prompt (SignInPrompt): What it was last given to show.
+        over (bool): Whether it is over.
+
+    Returns:
+        SignInPrompt | None: That, or None once it is over.
+    """
+    return None if over else prompt
+
+
 def prompts_of(
     prompts: Mapping[tuple[str, str], SignInPrompt | None], user_id: str
 ) -> dict[str, SignInPrompt]:

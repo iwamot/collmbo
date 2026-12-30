@@ -9,9 +9,14 @@ from slack_bolt import BoltContext
 from slack_bolt.authorization import AuthorizeResult
 
 from app.bolt_logic import (
-    extract_bot_scopes_from_context,
-    extract_user_id_from_context,
+    Bot,
+    Post,
+    acting_user,
+    bot_of,
     is_asked_directly,
+    is_to_be_answered,
+    read_bot,
+    read_post,
     read_reply_failure,
     should_skip_event,
     why_to_skip,
@@ -73,23 +78,52 @@ def test_the_bot_is_asked_by_a_mention_of_it_or_in_a_dm():
         assert asked is (mentions or kind == "im"), payload
 
 
+def _authorized(scopes: list[str] | None, token: str | None) -> AuthorizeResult:
+    return AuthorizeResult(
+        enterprise_id=None,
+        team_id="T1",
+        bot_user_id="UBOT",
+        bot_token=token,
+        bot_scopes=scopes,
+    )
+
+
 def test_whoever_acted_comes_before_the_user_of_the_event():
     ids = [None, "", "U_ACTOR", "U_USER"]
     for actor, user in product(ids, repeat=2):
-        found = extract_user_id_from_context(
-            BoltContext(actor_user_id=actor, user_id=user)
-        )
-        assert found == (user if actor in (None, "") else actor), (actor, user)
+        found = acting_user(BoltContext(actor_user_id=actor, user_id=user))
+        assert found == (actor or user or None), (actor, user)
 
 
-def test_the_scopes_are_those_the_bot_was_authorized_with_if_it_was():
-    assert extract_bot_scopes_from_context(BoltContext()) is None
-    for scopes in (None, [], ["files:read"], ["files:read", "chat:write"]):
-        authorized = AuthorizeResult(
-            enterprise_id=None, team_id="T1", bot_scopes=scopes
-        )
-        context = BoltContext(authorize_result=authorized)
-        assert extract_bot_scopes_from_context(context) == scopes
+def test_the_bot_is_the_one_that_was_authorized():
+    scope_lists = [None, [], ["files:read"], ["files:read", "chat:write"]]
+    for scopes, token in product(scope_lists, ["xoxb-1", "xoxb-2"]):
+        authorized = _authorized(scopes, token)
+        bot = read_bot(authorized)
+        assert isinstance(bot, Bot)
+        assert (bot.user_id, bot.token, bot.scopes) == ("UBOT", token, scopes)
+        # The token is not to reach a log.
+        assert token not in repr(bot)
+        assert bot_of(BoltContext(authorize_result=authorized)) == bot
+    for authorized in (None, _authorized([], None), _authorized([], "")):
+        assert isinstance(read_bot(authorized), ValueError)
+        assert isinstance(bot_of(BoltContext(authorize_result=authorized)), ValueError)
+
+
+def test_a_post_is_answered_in_its_thread_when_someone_made_it_somewhere():
+    for thread, user_id in product(({}, {"thread_ts": "1.0"}), (None, "U1")):
+        payload = {"channel": "C1", "ts": "2.0", "text": "hi", **thread}
+        given = dict(payload)
+        post = read_post(payload, user_id=user_id)
+        if user_id is None:
+            assert post is None
+        else:
+            assert post == Post("C1", "2.0", thread.get("thread_ts", "2.0"), "U1")
+        for key, odd in product(("channel", "ts"), (None, 1, [], {})):
+            assert read_post({**payload, key: odd}, user_id=user_id) is None
+            rest = {k: v for k, v in payload.items() if k != key}
+            assert read_post(rest, user_id=user_id) is None
+        assert payload == given
 
 
 def test_a_request_is_skipped_when_redelivered_or_an_edit():
@@ -131,3 +165,9 @@ def test_the_thread_is_told_only_what_is_meant_for_it():
             failure = read_reply_failure(error)
             assert (failure.text, failure.level) == (text, level)
             assert "s-1" not in failure.reason
+
+
+def test_only_a_post_told_to_be_for_the_bot_is_answered():
+    assert is_to_be_answered(True)
+    for told in (False, RuntimeError("x"), TimeoutError()):
+        assert not is_to_be_answered(told)

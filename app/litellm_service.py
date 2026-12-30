@@ -6,15 +6,20 @@ import logging
 import os
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
-from dataclasses import dataclass
-from typing import cast
+from typing import assert_never, cast
 
 import litellm
 from cobito import ReplyEvent, TextDelta
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.types.utils import ModelResponse
 
-from app.elicitation_logic import Paused, Resumed, resumed_tool_calls
+from app.elicitation_logic import (
+    Paused,
+    Resumed,
+    calls_to_run,
+    resumed_tool_calls,
+    turn_so_far,
+)
 from app.env import (
     LLM_DROP_PARAMS,
     LLM_MAX_TOKENS,
@@ -26,17 +31,18 @@ from app.env import (
 from app.litellm_logic import (
     EndReply,
     NoAnswer,
-    Turn,
+    RunTools,
+    TurnRead,
+    TurnSoFar,
     UnansweredError,
     decide_after_turn,
-    is_file_sent,
-    is_finished,
+    has_sent_file,
     read_chunk,
-    read_finish_reason,
-    read_turn,
+    read_whole_turn,
 )
 from app.tools_logic import (
     AbandonReply,
+    CallEnd,
     ContinueReply,
     RejectedToolCallsError,
     collect_tool_names,
@@ -52,16 +58,6 @@ from app.tools_service import (
 logger = logging.getLogger(__name__)
 
 litellm.drop_params = True
-
-
-@dataclass(frozen=True)
-class TurnRead:
-    """A turn of the model, read to its end."""
-
-    turn: Turn
-    finish_reason: str | None
-    # Whether the provider said why the turn ended.
-    finished: bool
 
 
 async def stream_turn(
@@ -91,28 +87,25 @@ async def stream_turn(
         temperature=LLM_TEMPERATURE, messages=messages, user=user_id, tools=tools
     )
     chunks: list[ModelResponse] = []
-    text = ""
-    thinking = False
+    so_far = TurnSoFar()
     # The stream is left at its final chunk, and the reply may be read no
     # further, so it is closed here rather than whenever it is collected.
     async with stream:
         async for chunk in stream:
             chunks.append(cast("ModelResponse", chunk))
-            reading = read_chunk(chunks[-1], thinking=thinking, said=text)
-            thinking = reading.thinking
-            text += reading.text
+            reading = read_chunk(chunks[-1], so_far)
+            so_far = reading.so_far
             for event in reading.events:
                 yield event
             if reading.last:
                 break
     reads.append(
-        TurnRead(
-            turn=read_turn(text, chunks),
-            finish_reason=read_finish_reason(chunks),
-            finished=is_finished(
-                received_any=stream.received_any_finish_reason,
-                received=stream.received_finish_reason,
-            ),
+        read_whole_turn(
+            so_far.text,
+            chunks,
+            litellm.stream_chunk_builder(chunks),
+            received_any=stream.received_any_finish_reason,
+            received=stream.received_finish_reason,
         )
     )
 
@@ -158,6 +151,52 @@ async def start_litellm_stream(
     return response
 
 
+async def take_turn(
+    *,
+    messages: list[dict],
+    turn: list[dict],
+    user_id: str | None,
+    tools: list[dict],
+    sent_file: bool,
+    asked: bool,
+    steps: list[RunTools | EndReply],
+) -> AsyncGenerator[ReplyEvent]:
+    """
+    Have the model take a turn of a reply, and decide what comes after it.
+
+    Args:
+        messages (list[dict]): The conversation the reply answers.
+        turn (list[dict]): The reply's messages so far. The model's is added.
+        user_id (str | None): Who the reply is for.
+        tools (list[dict]): The tools the model may call.
+        sent_file (bool): Whether the reply sent a file to the thread.
+        asked (bool): Whether someone asked the bot itself.
+        steps (list[RunTools | EndReply]): Where what the reply does next goes.
+
+    Yields:
+        ReplyEvent: The turn as it streams.
+
+    Raises:
+        UnansweredError: When the model's stream held no answer.
+    """
+    reads: list[TurnRead] = []
+    async with aclosing(
+        stream_turn(
+            messages=[*messages, *turn], user_id=user_id, tools=tools, reads=reads
+        )
+    ) as events:
+        async for event in events:
+            yield event
+    [read] = reads
+    step = decide_after_turn(read, earlier=turn, sent_file=sent_file, asked=asked)
+    if isinstance(step, NoAnswer):
+        raise UnansweredError("The model's stream ended with no answer in it")
+    for skipped_call in read.turn.skipped:
+        logger.warning("Skipped non-function tool call: %s", skipped_call)
+    turn.append(read.turn.message)
+    steps.append(step)
+
+
 async def stream_reply_events(
     *,
     channel: str,
@@ -165,32 +204,30 @@ async def stream_reply_events(
     messages: list[dict],
     pause: PauseReply,
     asked: bool,
-    resumed: Resumed | None = None,
-    turn_start: int,
+    resumed: Resumed | None,
 ) -> AsyncGenerator[ReplyEvent | Paused]:
     """
     Runs the reply with LiteLLM, turn by turn, and yields what it streams.
 
     Each turn streams the model's text. A turn that ends with tool calls runs
     them, yielding each as it starts and ends, and starts the next turn; a
-    turn without them ends the reply. The turns' assistant and tool messages
-    are appended to `messages`. A tool call that stops for the user's input
-    pauses the reply, which ends on `Paused`. A reply that ends with nothing
-    written may end on a note saying so (see `needs_empty_reply_note`), which
-    is not kept in `messages`. A caller that stops reading
-    before the end closes it, and it closes the model's stream it was reading.
+    turn without them ends the reply. A tool call that stops for the user's
+    input pauses the reply, which ends on `Paused`. A reply that ends with
+    nothing written may end on a note saying so (see
+    `needs_empty_reply_note`), which the model is never sent. A caller that
+    stops reading before the end closes it, and it closes the model's stream
+    it was reading.
 
     Args:
         channel (str): The Slack channel ID.
         user_id (str | None): The user ID of the person who initiated the
             conversation; None for a request from outside Slack.
-        messages (list[dict]): The conversation so far.
+        messages (list[dict]): The conversation the reply answers.
         pause (PauseReply): Keeps a paused reply.
         asked (bool): Whether someone asked the bot itself, and so waits for
             an answer.
         resumed (Resumed | None): The answer a paused reply goes on with:
             its tool calls run first, the paused one with the answer.
-        turn_start (int): Where the reply's own messages start in `messages`.
 
     Yields:
         ReplyEvent | Paused: The reply as it streams, and the pause.
@@ -199,71 +236,63 @@ async def stream_reply_events(
         RejectedToolCallsError: When the model keeps calling tools it cannot use.
         UnansweredError: When the model's stream held no answer.
     """
-    rejected_tool_rounds = 0
-    sent_file = False
-    tool_calls = resumed_tool_calls(resumed)
     # The same for the whole reply, though the servers' tools may be loaded
     # again meanwhile: Claude refuses its thinking back with other tools.
     loaded = get_all_tools(channel=channel, user_id=user_id)
     tools = tools_for_model(loaded)
     tool_names = collect_tool_names(loaded)
+    turn = turn_so_far(resumed)
+    # None for a reply that begins, so its first step is the model's.
+    calls = calls_to_run(resumed_tool_calls(resumed), resumed)
+    rejected_tool_rounds = 0
+    sent_file = False
     while True:
-        if not tool_calls:
-            reads: list[TurnRead] = []
-            async with aclosing(
-                stream_turn(
-                    messages=messages, user_id=user_id, tools=tools, reads=reads
-                )
-            ) as turn_events:
-                async for event in turn_events:
-                    yield event
-            [read] = reads
-            turn = read.turn
-            step = decide_after_turn(
-                turn,
-                earlier=messages[turn_start:],
-                finish_reason=read.finish_reason,
-                finished=read.finished,
-                sent_file=sent_file,
-                asked=asked,
-            )
-            if isinstance(step, NoAnswer):
-                raise UnansweredError("The model's stream ended with no answer in it")
-            messages.append(turn.message)
-            for skipped_call in turn.skipped:
-                logger.warning("Skipped non-function tool call: %s", skipped_call)
-            if isinstance(step, EndReply):
-                if step.note is not None:
-                    logger.warning(
-                        "The model ended without a reply (finish reason: %s)",
-                        step.finish_reason,
-                    )
-                    yield TextDelta(text=step.note)
-                return
-            tool_calls = step.tool_calls
-
-        rejections: list[str] = []
+        ends: list[CallEnd] = []
         async with aclosing(
             process_tool_calls(
-                tool_calls=tool_calls,
-                messages=messages,
-                turn_start=turn_start,
+                calls=calls,
+                turn=turn,
                 tool_names=tool_names,
-                rejections=rejections,
+                ends=ends,
                 pause=pause,
-                resumed=resumed,
                 user_id=user_id,
             )
-        ) as events:
-            async for event in events:
+        ) as tool_events:
+            async for event in tool_events:
                 yield event
-                sent_file = sent_file or is_file_sent(event)
+                sent_file = has_sent_file(event, before=sent_file)
                 if isinstance(event, Paused):
                     return
-        tool_calls = []
-        resumed = None
-        match decide_after_tool_calls(rejections, rejected_tool_rounds):
+        after_calls = decide_after_tool_calls(ends, rejected_tool_rounds)
+        match after_calls:
             case AbandonReply(message=message):
                 raise RejectedToolCallsError(message)
             case ContinueReply(rejected_tool_rounds=rounds):
                 rejected_tool_rounds = rounds
+            case _:
+                assert_never(after_calls)
+
+        steps: list[RunTools | EndReply] = []
+        async with aclosing(
+            take_turn(
+                messages=messages,
+                turn=turn,
+                user_id=user_id,
+                tools=tools,
+                sent_file=sent_file,
+                asked=asked,
+                steps=steps,
+            )
+        ) as turn_events:
+            async for event in turn_events:
+                yield event
+        [step] = steps
+        if isinstance(step, EndReply):
+            if step.note is not None:
+                logger.warning(
+                    "The model ended without a reply (finish reason: %s)",
+                    step.finish_reason,
+                )
+                yield TextDelta(text=step.note)
+            return
+        calls = calls_to_run(step.tool_calls, None)

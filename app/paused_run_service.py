@@ -6,17 +6,20 @@ when it does not fit.
 """
 
 import logging
-from typing import cast
 
 from cobito import S3PausedRuns
 
-from app.elicitation_logic import Paused, PausedCall, paused_metadata
+from app.elicitation_logic import Paused, PausedCall
 from app.env import PAUSED_RUN_BUCKET
 from app.paused_run_logic import (
+    PausedRun,
     RunInBucket,
+    UnreadableRunError,
     build_question,
     find_run,
     metadata_holding,
+    metadata_pointing_to,
+    read_run,
 )
 from app.s3_service import get_s3_client
 
@@ -44,7 +47,7 @@ async def keep_paused_run(run: dict) -> dict | None:
         )
         return None
     key = await S3PausedRuns(get_s3_client(), bucket=PAUSED_RUN_BUCKET).store(run)
-    return paused_metadata({"run_key": key})
+    return metadata_pointing_to(key)
 
 
 async def pause_run(call: PausedCall, run: dict) -> Paused | None:
@@ -65,7 +68,7 @@ async def pause_run(call: PausedCall, run: dict) -> Paused | None:
     return build_question(call, metadata=metadata)
 
 
-async def load_paused_run(payload: dict) -> dict:
+async def load_paused_run(payload: dict) -> PausedRun:
     """
     Read back a paused reply.
 
@@ -73,10 +76,15 @@ async def load_paused_run(payload: dict) -> dict:
         payload (dict): What the asking message's metadata keeps.
 
     Returns:
-        dict: The paused reply.
+        PausedRun: The paused reply.
+
+    Raises:
+        ValueError: If it cannot be read.
     """
-    run = find_run(payload)
+    run = find_run(payload, bucket=PAUSED_RUN_BUCKET)
     if isinstance(run, RunInBucket):
-        runs = S3PausedRuns(get_s3_client(), bucket=str(PAUSED_RUN_BUCKET))
-        return cast("dict", await runs.load(run.key))
+        runs = S3PausedRuns(get_s3_client(), bucket=run.bucket)
+        run = read_run(await runs.load(run.key))
+    if isinstance(run, UnreadableRunError):
+        raise run
     return run

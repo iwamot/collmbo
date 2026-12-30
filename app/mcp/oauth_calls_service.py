@@ -8,8 +8,7 @@ from cobito import FileOutput
 from mcp.types import CallToolResult, InputRequiredResult, InputResponses
 
 from app.mcp.client_service import call_tool
-from app.mcp.config_logic import uploads_files
-from app.mcp.config_service import get_oauth_server
+from app.mcp.config_logic import OAuthServer
 from app.mcp.oauth_session_service import call_with_session, refresh_session_tools
 from app.mcp.oauth_sessions import oauth_sessions
 from app.mcp.oauth_tools_logic import access_to_server, sessions_to_refresh
@@ -36,7 +35,7 @@ async def process_oauth_mcp_tool_call(
     tool_name: str,
     arguments: dict,
     user_id: str,
-    server_index: int,
+    server: OAuthServer,
     input_responses: InputResponses | None = None,
     request_state: str | None = None,
 ) -> tuple[str, list[FileOutput]] | InputRequiredResult:
@@ -47,7 +46,7 @@ async def process_oauth_mcp_tool_call(
         tool_name (str): The name of the tool to call.
         arguments (dict): The arguments to pass to the function.
         user_id (str): The user ID for authentication.
-        server_index (int): The OAuth server index.
+        server (OAuthServer): The server.
         input_responses (InputResponses | None): The answers to the input
             the server asked for when the call was made before.
         request_state (str | None): The state the server returned with it.
@@ -57,7 +56,6 @@ async def process_oauth_mcp_tool_call(
             the model and the files for the thread, or the server's request
             for the user's input.
     """
-    server = get_oauth_server(server_index)
 
     async def call(token: str) -> CallToolResult | InputRequiredResult:
         access = access_to_server(server, user_id=user_id, token=token)
@@ -72,4 +70,4 @@ async def process_oauth_mcp_tool_call(
         )
 
     result = await call_with_session(user_id, server["name"], call)
-    return render_call_result(result, upload_files=uploads_files(server))
+    return render_call_result(result, upload_files=server["upload_files"])

@@ -21,7 +21,12 @@ from app.elicitation_logic import (
     unanswerable_text,
 )
 from app.mcp.cache_logic import cache_partition
-from app.mcp.config_logic import BearerServer, SharedServer, build_bearer_headers
+from app.mcp.config_logic import (
+    BearerServer,
+    OAuthServer,
+    SharedServer,
+    build_bearer_headers,
+)
 from app.mcp.tools_logic import OWN_NAME_KEY, parse_mcp_tool_name
 from app.message_logic import build_tool_message
 from app.vector_store_logic import VECTOR_STORE_TOOL_NAME
@@ -59,6 +64,19 @@ def tool_display_name(name: str) -> str:
     return parse_mcp_tool_name(name)[0] if is_mcp_tool_name(name) else name
 
 
+def name_of(tool_call: ChatCompletionMessageToolCall) -> str:
+    """
+    Read the name the model called a tool by.
+
+    Args:
+        tool_call (ChatCompletionMessageToolCall): The call.
+
+    Returns:
+        str: The name.
+    """
+    return tool_call.function.name or ""
+
+
 def tool_shown(name: str, tool_names: Mapping[str, str]) -> str:
     """
     Name a tool the model called, for the reader.
@@ -75,17 +93,34 @@ def tool_shown(name: str, tool_names: Mapping[str, str]) -> str:
     return tool_names.get(name, tool_display_name(name))
 
 
+def offered_name(tool: Mapping[str, object]) -> str:
+    """
+    Read the name a tool is offered to the model under.
+
+    Args:
+        tool (Mapping[str, object]): The tool in OpenAI tool format.
+
+    Returns:
+        str: The name; empty when it has none.
+    """
+    function = tool.get("function")
+    name = function.get("name") if isinstance(function, Mapping) else None
+    return name if isinstance(name, str) else ""
+
+
 def usable_classic_tools(
-    tools: list[dict], *, reserved_name: str
+    tools: object, *, reserved_name: str
 ) -> tuple[list[dict], list[str]]:
     """
     Leave out the classic tools that would never be called.
 
     A classic tool whose name is shaped like an MCP tool's would be misrouted to
-    an MCP server, and one that reuses a built-in tool's name to that tool.
+    an MCP server, and one that reuses a built-in tool's name to that tool. One
+    without a name cannot be called at all.
 
     Args:
-        tools (list[dict]): Classic tools in OpenAI tool format.
+        tools (object): What the module names as its tools: a list of tools in
+            OpenAI tool format.
         reserved_name (str): The built-in tool's name.
 
     Returns:
@@ -94,9 +129,13 @@ def usable_classic_tools(
     """
     usable: list[dict] = []
     skipped: list[str] = []
-    for tool in tools:
-        name = tool.get("function", {}).get("name", "")
-        if is_mcp_tool_name(name):
+    if not isinstance(tools, list | tuple):
+        return [], ["Skipping the classic tools: they are not a list."]
+    for place, tool in enumerate(tools, 1):
+        name = offered_name(tool) if isinstance(tool, dict) else ""
+        if not name:
+            skipped.append(f"Skipping classic tool {place}: it has no name.")
+        elif is_mcp_tool_name(name):
             skipped.append(
                 f"Skipping classic tool {name!r}: its name collides with the MCP "
                 "tool naming scheme and would be misrouted to an MCP server."
@@ -160,11 +199,23 @@ def collect_tool_names(tools: list[dict]) -> dict[str, str]:
         dict[str, str]: Each tool's own name, as its server or module named
             it, by the name it is offered under.
     """
-    names = [tool.get("function", {}).get("name", "") for tool in tools]
-    return {
-        name: tool.get(OWN_NAME_KEY, tool_display_name(name))
-        for name, tool in zip(names, tools, strict=True)
-    }
+    return {(name := offered_name(tool)): own_name(tool, name) for tool in tools}
+
+
+def own_name(tool: Mapping[str, object], name: str) -> str:
+    """
+    Read a tool's own name, as its server or module named it.
+
+    Args:
+        tool (Mapping[str, object]): The tool, as it is loaded.
+        name (str): The name it is offered under.
+
+    Returns:
+        str: The name kept with it; without one, the name it is offered under
+            as it reads.
+    """
+    kept = tool.get(OWN_NAME_KEY)
+    return kept if isinstance(kept, str) else tool_display_name(name)
 
 
 def tools_for_model(tools: list[dict]) -> list[dict]:
@@ -211,7 +262,7 @@ def decode_tool_call(
         return RejectedToolCall(reason=f"Unknown tool: {name}")
     try:
         parsed = json.loads(arguments)
-    except json.JSONDecodeError as e:
+    except (ValueError, RecursionError) as e:
         return RejectedToolCall(reason=f"Invalid arguments for {name}: {e}")
     if not isinstance(parsed, dict):
         return RejectedToolCall(
@@ -238,7 +289,7 @@ def arguments_to_send_back(arguments: str) -> str:
     """
     try:
         parsed = json.loads(arguments)
-    except json.JSONDecodeError:
+    except ValueError, RecursionError:
         parsed = None
     if isinstance(parsed, dict):
         return arguments
@@ -257,6 +308,7 @@ class ClassicCall:
     """A tool call that runs a function of the operator's module."""
 
     module_name: str
+    function_name: str
     arguments: dict
 
 
@@ -264,7 +316,7 @@ class ClassicCall:
 class UserServerCall:
     """A tool call to an MCP server the user signed in to."""
 
-    server_index: int
+    server: OAuthServer
     user_id: str
     tool_name: str
     arguments: dict
@@ -290,6 +342,7 @@ def route_tool_call(
     tool_names: Mapping[str, str],
     no_auth_servers: Sequence[SharedServer],
     bearer_servers: Sequence[BearerServer],
+    oauth_servers: Sequence[OAuthServer],
     tools_module_name: str | None,
     user_id: str | None,
     env: Mapping[str, str],
@@ -305,6 +358,7 @@ def route_tool_call(
             model, by the name it is offered under.
         no_auth_servers (Sequence[SharedServer]): The no-auth MCP servers.
         bearer_servers (Sequence[BearerServer]): The bearer MCP servers.
+        oauth_servers (Sequence[OAuthServer]): The MCP servers users sign in to.
         tools_module_name (str | None): The operator's module of tools.
         user_id (str | None): The user the call is made for.
         env (Mapping[str, str]): Environment mapping to resolve tokens from.
@@ -326,8 +380,9 @@ def route_tool_call(
         return decoded
     spec_name = tool_names[name]
     if name == VECTOR_STORE_TOOL_NAME:
-        return SearchCall(query=decoded.arguments.get("query", ""))
-    if auth_type == "none":
+        query = decoded.arguments.get("query")
+        return SearchCall(query=query if isinstance(query, str) else "")
+    if auth_type == "none" and server_index < len(no_auth_servers):
         server = no_auth_servers[server_index]
         return SharedServerCall(
             server=server,
@@ -335,7 +390,7 @@ def route_tool_call(
             tool_name=spec_name,
             arguments=decoded.arguments,
         )
-    if auth_type == "bearer":
+    if auth_type == "bearer" and server_index < len(bearer_servers):
         bearer_server = bearer_servers[server_index]
         return SharedServerCall(
             server=bearer_server,
@@ -344,15 +399,19 @@ def route_tool_call(
             arguments=decoded.arguments,
             headers=build_bearer_headers(bearer_server, env),
         )
-    if auth_type == "user_federation" and user_id:
+    if auth_type == "user_federation" and user_id and server_index < len(oauth_servers):
         return UserServerCall(
-            server_index=server_index,
+            server=oauth_servers[server_index],
             user_id=user_id,
             tool_name=spec_name,
             arguments=decoded.arguments,
         )
     if not auth_type and tools_module_name is not None:
-        return ClassicCall(module_name=tools_module_name, arguments=decoded.arguments)
+        return ClassicCall(
+            module_name=tools_module_name,
+            function_name=name,
+            arguments=decoded.arguments,
+        )
     return RejectedToolCall(reason=f"Unknown tool: {name}")
 
 
@@ -428,7 +487,7 @@ class AbandonReply:
 
 
 def decide_after_tool_calls(
-    rejections: list[str], rejected_tool_rounds: int
+    ends: Sequence[CallEnd], rejected_tool_rounds: int
 ) -> ContinueReply | AbandonReply:
     """
     Decide whether a reply goes on after a round of tool calls.
@@ -438,13 +497,14 @@ def decide_after_tool_calls(
     the reply ends instead of looping.
 
     Args:
-        rejections (list[str]): The rejection reasons of this round.
+        ends (Sequence[CallEnd]): How the calls of this round ended.
         rejected_tool_rounds (int): How many earlier rounds of this reply had
             a tool call rejected.
 
     Returns:
         ContinueReply | AbandonReply: What the reply does next.
     """
+    rejections = [end.rejection for end in ends if end.rejection is not None]
     if not rejections:
         return ContinueReply(rejected_tool_rounds=rejected_tool_rounds)
     if rejected_tool_rounds > 0:
@@ -492,6 +552,8 @@ class CallEnd:
     events: Sequence[FileOutput | ToolResult | Paused]
     # What answers the call, for the reply to go on with; None when it waits.
     message: dict | None
+    # Why no tool was called, when none was.
+    rejection: str | None = None
 
 
 def end_answered_call(
@@ -515,9 +577,10 @@ def end_answered_call(
         ],
         message=build_tool_message(
             tool_call_id=tool_call.id,
-            name=tool_call.function.name or "",
+            name=name_of(tool_call),
             content=answer.content,
         ),
+        rejection=answer.content if answer.rejected else None,
     )
 
 
@@ -543,7 +606,7 @@ def end_paused_call(
         (ToolResult(tool_use_id=tool_call.id, error=True),),
         build_tool_message(
             tool_call_id=tool_call.id,
-            name=tool_call.function.name or "",
+            name=name_of(tool_call),
             content=unanswerable_text(_NOT_KEPT),
         ),
     )

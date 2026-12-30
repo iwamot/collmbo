@@ -8,12 +8,9 @@ import logging
 from collections.abc import Generator
 from contextlib import contextmanager
 
-from app.mcp.agentcore_logic import (
-    OAuthPollingCancelled,
-    OAuthPollingTimedOut,
-)
+from app.mcp.agentcore_logic import OAuthPollingCancelled, did_not_sign_in
 from app.mcp.oauth_tools_logic import OAUTH_URL_PROCESSING
-from app.mcp.sign_in_logic import SignInPrompt, prompts_of
+from app.mcp.sign_in_logic import SignInPrompt, prompt_to_show, prompts_of
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +27,7 @@ class SignIn:
     def __init__(self) -> None:
         self._prompt = SignInPrompt(OAUTH_URL_PROCESSING)
         self._cancelled = asyncio.Event()
-        self._ended = False
+        self._over = False
 
     @property
     def cancelled(self) -> bool:
@@ -40,7 +37,7 @@ class SignIn:
     @property
     def prompt(self) -> SignInPrompt | None:
         """What the person is shown; None once the sign-in is over."""
-        return None if self._ended or self.cancelled else self._prompt
+        return prompt_to_show(self._prompt, over=self._over)
 
     def show(self, prompt: SignInPrompt) -> None:
         """Have the person shown something else, while the sign-in lasts."""
@@ -49,10 +46,21 @@ class SignIn:
     def cancel(self) -> None:
         """Cancel the sign-in."""
         self._cancelled.set()
+        self.end()
 
     def end(self) -> None:
         """End the sign-in."""
-        self._ended = True
+        self._over = True
+
+    def raise_if_cancelled(self) -> None:
+        """
+        Go no further with a sign-in that was cancelled.
+
+        Raises:
+            OAuthPollingCancelled: If it was.
+        """
+        if self.cancelled:
+            raise OAuthPollingCancelled("The sign-in was cancelled")
 
     async def wait_for_cancel(self, seconds: float) -> None:
         """
@@ -96,10 +104,14 @@ def cancel_sign_in(user_id: str, server_name: str) -> None:
         sign_in.cancel()
 
 
-def cancel_all_sign_ins() -> None:
-    """Cancel every sign-in under way."""
-    for sign_in in _latest.values():
-        sign_in.cancel()
+@contextmanager
+def sign_ins_cancelled_at_exit() -> Generator[None]:
+    """Cancel every sign-in under way once the body ends."""
+    try:
+        yield
+    finally:
+        for sign_in in _latest.values():
+            sign_in.cancel()
 
 
 @contextmanager
@@ -128,18 +140,13 @@ def not_signing_in_allowed(sign_in: SignIn, server_name: str) -> Generator[None]
     """
     Have the body just end when the person does not sign in.
 
-    A person who cancels or does not sign in in time is no failure, and
-    neither is what fails once they have cancelled.
-
     Args:
         sign_in (SignIn): The sign-in the body waits for.
         server_name (str): Server name.
     """
     try:
         yield
-    except (OAuthPollingCancelled, OAuthPollingTimedOut) as error:
-        logger.info("The person did not sign in to %s: %r", server_name, error)
     except Exception as error:
-        if not sign_in.cancelled:
+        if not did_not_sign_in(error, cancelled=sign_in.cancelled):
             raise
         logger.info("The person did not sign in to %s: %r", server_name, error)

@@ -5,7 +5,13 @@ Pure logic for keeping the tools of the MCP servers Collmbo authenticates itself
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
-from app.mcp.cache_logic import UNHINTED_LISTING_SECONDS, ToolListing, retry_at
+from app.mcp.cache_logic import (
+    UNHINTED_LISTING_SECONDS,
+    ToolListing,
+    cache_partition,
+    due_at,
+    retry_at,
+)
 from app.mcp.config_logic import BearerServer, SharedServer, build_bearer_headers
 from app.mcp.tools_logic import transform_mcp_listing_to_classic_tools
 
@@ -27,6 +33,8 @@ class ServerToLoad:
 
     key: ServerKey
     server: SharedServer
+    # The credential the headers carry.
+    partition: str
     # They can hold a token, which is not to be shown.
     headers: dict[str, str] | None = field(default=None, repr=False)
 
@@ -65,15 +73,17 @@ def servers_to_load(
     for index, server in enumerate(no_auth_servers):
         key = ("none", index)
         if _is_due(loaded.get(key), now):
-            due.append(ServerToLoad(key, server))
+            partition = cache_partition("none", server["name"], None)
+            due.append(ServerToLoad(key, server, partition))
     for index, bearer_server in enumerate(bearer_servers):
         key = ("bearer", index)
         if _is_due(loaded.get(key), now):
+            partition = cache_partition("bearer", bearer_server["name"], None)
             headers = build_bearer_headers(bearer_server, env)
             due.append(
                 ServerWithoutToken(key, bearer_server)
                 if headers is None
-                else ServerToLoad(key, bearer_server, headers)
+                else ServerToLoad(key, bearer_server, partition, headers)
             )
     return due
 
@@ -91,39 +101,52 @@ def list_loaded_tools(loaded: Mapping[ServerKey, LoadedTools]) -> list[dict]:
 
     Returns:
         list[dict]: The no-auth servers' tools first, then the bearer servers',
-            each in configuration order.
+            each in configuration order, and those of any other kind last.
     """
     order = {"none": 0, "bearer": 1}
     return [
         tool
-        for auth_type, index in sorted(loaded, key=lambda key: (order[key[0]], key[1]))
+        for auth_type, index in sorted(
+            loaded, key=lambda key: (order.get(key[0], 2), key[1])
+        )
         for tool in loaded[auth_type, index].tools
     ]
 
 
-def loaded_tools(
-    due: ServerToLoad | ServerWithoutToken, listing: ToolListing | None, *, now: float
-) -> LoadedTools:
+def no_tools_without_token(now: float) -> LoadedTools:
     """
-    Say what a server that was due gives, and when it is due again.
+    Say what a server whose token is not set gives, and until when.
 
     Args:
-        due (ServerToLoad | ServerWithoutToken): The server.
-        listing (ToolListing | None): Its tools; None when they were not
+        now (float): The time on the clock the tools are due by.
+
+    Returns:
+        LoadedTools: No tools, for long, as the token does not come while
+            Collmbo runs.
+    """
+    return LoadedTools([], now + UNHINTED_LISTING_SECONDS)
+
+
+def loaded_tools(
+    key: ServerKey, listing: ToolListing | Exception, *, now: float
+) -> LoadedTools:
+    """
+    Say what a server that was asked gives, and when it is due again.
+
+    Args:
+        key (ServerKey): The server.
+        listing (ToolListing | Exception): Its tools, or why they were not
             listed.
         now (float): The time on the clock the tools are due by.
 
     Returns:
         LoadedTools: The tools until their listing goes stale. A server not
-            listed gives none: until the next check, or for longer without its
-            token, which does not come while Collmbo runs.
+            listed gives none until the next check.
     """
-    if isinstance(due, ServerWithoutToken):
-        return LoadedTools([], now + UNHINTED_LISTING_SECONDS)
-    if listing is None:
+    if isinstance(listing, Exception):
         return LoadedTools([], retry_at(now))
-    auth_type, server_index = due.key
+    auth_type, server_index = key
     tools = transform_mcp_listing_to_classic_tools(
         mcp_specs=listing.tools, auth_type=auth_type, server_index=server_index
     )
-    return LoadedTools(tools, now + listing.lifetime_seconds)
+    return LoadedTools(tools, due_at(listing, now))

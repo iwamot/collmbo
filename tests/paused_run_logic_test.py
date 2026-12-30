@@ -7,27 +7,32 @@ from copy import deepcopy
 from dataclasses import replace
 from itertools import product
 
-from cobito import METADATA_MAX_BYTES, QueuedRequest
+from cobito import METADATA_MAX_BYTES, NotARequestError, QueuedRequest
 from litellm.types.utils import ChatCompletionMessageToolCall, Function
 
 from app.elicitation_logic import (
+    ELICITATION_EVENT_TYPE,
     PausedCall,
     paused_metadata,
     read_input_request,
-    read_questions,
 )
 from app.paused_run_logic import (
     IgnoredPress,
+    PausedRun,
     PressedQuestion,
     RunInBucket,
+    UnreadableRunError,
     build_paused_run,
     build_question,
     conversation_of,
     find_run,
+    messages_in,
     metadata_holding,
-    questions_of,
+    metadata_pointing_to,
     read_pressed_question,
-    request_of,
+    read_request,
+    read_run,
+    read_tool_call,
     resume,
     ts_of,
 )
@@ -69,17 +74,25 @@ def _run(
         channel="C1",
         thread_ts="1.0",
         user_id=user_id,
-        from_ts=from_ts,
-        until_ts=until_ts,
+        waiting_ts="9.0",
+        read=[{"ts": "0.5"}, {"ts": until_ts}],
+        sent=[{"ts": from_ts}, {"ts": "2.0"}],
         request=request,
         turn=turn or [],
     )
 
 
+def _read(run: dict) -> PausedRun:
+    read = read_run(run)
+    assert isinstance(read, PausedRun), read
+    return read
+
+
 def test_a_reply_of_no_ts_is_the_waiting_post():
     for ts, waiting in product(["1.000100", "9.0"], ["2.0", "10.0"]):
         assert ts_of({"text": "hi", "ts": ts}, waiting_ts=waiting) == ts
-        assert ts_of({"text": "hi"}, waiting_ts=waiting) == waiting
+        for none in ({}, {"ts": None}, {"ts": 1}):
+            assert ts_of({"text": "hi", **none}, waiting_ts=waiting) == waiting
 
 
 def test_a_paused_reply_goes_on_from_its_run_as_it_stopped():
@@ -91,12 +104,15 @@ def test_a_paused_reply_goes_on_from_its_run_as_it_stopped():
             # What the metadata or the bucket gives back is JSON.
             kept = json.loads(json.dumps(run))
             assert kept == run
-            assert (kept["channel"], kept["thread_ts"]) == ("C1", "1.0")
-            assert (kept["user_id"], kept["server"]) == (user_id, call.server_name)
-            assert request_of(kept) == request
-            assert questions_of(kept) == _questions(asks)
-            resumed = resume(kept, answers)
-            assert resumed.tool_calls == call.tool_calls
+            assert kept["server"] == call.server_name
+            read = _read(kept)
+            assert (read.channel, read.thread_ts) == ("C1", "1.0")
+            assert (read.from_ts, read.until_ts) == ("1.0", "3.0")
+            assert (read.user_id, read.request) == (user_id, request)
+            assert list(read.questions) == _questions(asks)
+            resumed = resume(read, answers)
+            assert resumed.tool_calls == (CALL,)
+            assert resumed.turn == run["turn"]
             assert resumed.input_responses == answers
             assert resumed.request_state == state
             assert call == given
@@ -117,29 +133,87 @@ def test_a_run_keeps_the_turn_without_the_models_thinking():
 
 def test_a_request_is_read_back_from_a_run_that_keeps_one():
     [call, *_] = [call for call, *_ in _paused_calls()]
+    assert read_request(None) is None
     for request in REQUESTS:
         run = _run(call, request=request)
-        assert request_of(run) == request
+        assert read_request(run["request"]) == request
+        assert _read(run).request == request
         # Nor does a run that says nothing of a request keep one.
         del run["request"]
-        assert request_of(run) is None
+        assert _read(run).request is None
+    odd: list = ["x", 1, [], {}, {"channel": "C1"}, {"channel": 1, "prompt": "x"}]
+    for kept in odd:
+        assert isinstance(read_request(kept), NotARequestError)
 
 
-def test_the_questions_of_a_run_are_those_its_server_asked():
-    for call, asks, _ in _paused_calls():
-        run = _run(call)
-        assert questions_of(run) == _questions(asks)
-        assert questions_of(run) == read_questions(call.result["inputRequests"])
+CALLS = [
+    ChatCompletionMessageToolCall(
+        id=f"c{i}", function=Function(name=name, arguments=arguments)
+    )
+    for i, (name, arguments) in enumerate(
+        [("n_0_delete", '{"file": "a"}'), ("weather", "{}"), (None, "{")]
+    )
+]
+
+
+def test_a_tool_call_is_read_back_as_it_was():
+    for call in CALLS:
+        kept = json.loads(json.dumps(call.model_dump()))
+        given = deepcopy(kept)
+        assert read_tool_call(kept) == call
+        assert kept == given
+        # What else the provider gave with it goes back to the model too.
+        extra = {**kept, "provider_specific_fields": {"signature": "s"}}
+        read = read_tool_call(extra)
+        assert read is not None
+        assert read.model_dump()["provider_specific_fields"] == {"signature": "s"}
+        odd: list = [None, 1, [], {}]
+        for value in odd:
+            assert read_tool_call({**kept, "id": value}) is None
+            assert read_tool_call({**kept, "function": value}) is None
+            function = {**kept["function"], "arguments": value}
+            assert read_tool_call({**kept, "function": function}) is None
+    for kept in (None, "x", 1, [], {}):
+        assert read_tool_call(kept) is None
 
 
 def test_an_answer_goes_on_with_every_call_left():
     for call, _, state in _paused_calls():
-        for size, answers in product(range(3), [{}, {"q": {"action": "decline"}}]):
-            left = tuple({"id": f"c{i}"} for i in range(size))
-            resumed = resume(_run(replace(call, tool_calls=left)), answers)
-            assert resumed.tool_calls == left
+        for size, answers in product(range(1, 4), [{}, {"q": {"action": "decline"}}]):
+            left = tuple(one.model_dump() for one in CALLS[:size])
+            resumed = resume(_read(_run(replace(call, tool_calls=left))), answers)
+            assert list(resumed.tool_calls) == CALLS[:size]
             assert resumed.input_responses == answers
             assert resumed.request_state == state
+
+
+def test_what_does_not_say_how_to_go_on_is_no_paused_reply():
+    [call, *_] = [call for call, *_ in _paused_calls()]
+    run = _run(call, turn=[{"role": "assistant", "content": "Hm"}])
+    given = deepcopy(run)
+    odd: list = [None, "x", 1, [], [None], {}, {"a": 1}]
+    for value in odd:
+        assert isinstance(read_run(value), UnreadableRunError)
+    for key, value in product(run, odd):
+        changed = {**run, key: value}
+        read = read_run(changed)
+        if key in ("user_id", "from_ts"):
+            # Read as nobody, and as from the start.
+            assert isinstance(read, PausedRun)
+            assert getattr(read, key) == (value if isinstance(value, str) else None)
+        elif (
+            key == "server"
+            or (key == "request" and value is None)
+            or (key == "turn" and value == [])
+            or (key in ("channel", "thread_ts", "until_ts") and value == "x")
+        ):
+            assert isinstance(read, PausedRun), (key, value)
+        else:
+            assert isinstance(read, UnreadableRunError), (key, value)
+    # One call that cannot be read keeps the others from going on alone.
+    for calls in ([CALL.model_dump(), {}], [None, CALL.model_dump()]):
+        assert isinstance(read_run({**run, "tool_calls": calls}), UnreadableRunError)
+    assert run == given
 
 
 def test_the_metadata_holds_a_run_up_to_what_slack_takes():
@@ -180,6 +254,15 @@ def test_a_press_answers_only_a_question_that_still_waits():
     run = _run(call)
     kept = paused_metadata({"run": run})
     texts: list[dict] = [{}, {"text": ""}, {"text": "asks"}]
+    for blocks in (None, "x", [], [None], {"type": "actions"}):
+        message = {"ts": "1.0", "metadata": kept, "blocks": blocks, "text": None}
+        read = read_pressed_question([message], message_ts="1.0")
+        assert isinstance(read, IgnoredPress)
+        assert read.level == logging.INFO
+        # What is no block is not shown again.
+        message["blocks"] = [None, *call.blocks, "x"]
+        read = read_pressed_question([message], message_ts="1.0")
+        assert read == PressedQuestion("", call.blocks, {"run": run})
     for text, metadata, answered, ts in product(
         texts, [kept, None, {"event_type": "other"}], [False, True], ["1.0", "2.0"]
     ):
@@ -214,7 +297,7 @@ def test_the_conversation_is_what_the_reply_was_answering():
         if first is None:
             # One paused by a version that did not keep where it starts.
             del run["from_ts"]
-        read = conversation_of(run, replies, bot_user_id="UBOT")
+        read = conversation_of(_read(run), replies, bot_user_id="UBOT")
         kept = replies[(first or 1) - 1 : last]
         if request is None:
             assert read == kept
@@ -231,7 +314,74 @@ def test_a_paused_reply_is_in_the_message_or_where_it_says():
         run = _run(call)
         metadata = metadata_holding(run)
         if metadata is not None:
-            assert find_run(metadata["event_payload"]) == run
+            for bucket in (None, "b"):
+                found = find_run(metadata["event_payload"], bucket=bucket)
+                assert found == _read(run)
     for key in ("runs/1.json", "日本"):
         payload = paused_metadata({"run_key": key})["event_payload"]
-        assert find_run(payload) == RunInBucket(key)
+        assert find_run(payload, bucket="b") == RunInBucket("b", key)
+        # The bucket may no longer be set.
+        lost = find_run(payload, bucket=None)
+        assert isinstance(lost, UnreadableRunError)
+        assert key in str(lost)
+    odd: list[dict] = [{}, {"run": None}, {"run": {}}, {"run_key": 1}]
+    for payload in odd:
+        assert isinstance(find_run(payload, bucket="b"), UnreadableRunError)
+
+
+def test_a_run_keeps_the_part_of_the_thread_the_model_was_sent():
+    [call, *_] = [call for call, *_ in _paused_calls()]
+    # The post being answered has no ts when it is outside a thread.
+    thread: list[dict] = [{"ts": "1.0"}, {"ts": "2.0"}, {"text": "hi"}]
+    tss = ["1.0", "2.0", "9.0"]
+    for end in range(1, 4):
+        for start in range(end):
+            run = build_paused_run(
+                call,
+                channel="C1",
+                thread_ts="1.0",
+                user_id=None,
+                waiting_ts="9.0",
+                read=thread[:end],
+                # The oldest are left out when they are more than the model takes.
+                sent=thread[start:end],
+                request=None,
+                turn=[],
+            )
+            assert (run["from_ts"], run["until_ts"]) == (tss[start], tss[end - 1])
+
+
+def test_a_message_says_which_key_its_reply_is_kept_under():
+    for key in ("runs/1.json", "日本", ""):
+        metadata = metadata_pointing_to(key)
+        assert metadata["event_type"] == ELICITATION_EVENT_TYPE
+        assert metadata["event_payload"] == {"run_key": key}
+
+
+def test_a_run_of_no_replies_is_kept_from_the_start_to_the_waiting_post():
+    replies = [{"ts": "2.0"}, {"ts": "3.0"}]
+    for read, sent in product(([], replies), repeat=2):
+        run = build_paused_run(
+            PausedCall((), "s", {}, (), []),
+            channel="C1",
+            thread_ts="1.0",
+            user_id=None,
+            waiting_ts="9.0",
+            read=read,
+            sent=sent,
+            request=None,
+            turn=[],
+        )
+        assert run["from_ts"] == ("2.0" if sent else None)
+        assert run["until_ts"] == ("3.0" if read else "9.0")
+
+
+def test_the_messages_are_those_slack_answered_with_in_order():
+    for count in range(4):
+        for messages in product(({"ts": "1.0"}, {}, "x", None), repeat=count):
+            assert messages_in({"ok": True, "messages": list(messages)}) == [
+                message for message in messages if isinstance(message, dict)
+            ]
+    odd: list = [None, b"", "messages", 1, [], {}, {"messages": None}]
+    for data in [*odd, {"messages": "x"}, {"messages": {"ts": "1.0"}}]:
+        assert messages_in(data) == []
