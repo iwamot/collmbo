@@ -332,7 +332,7 @@ requires-dist = [
     { name = "cobito", specifier = "==0.25.1" },
     { name = "litellm", specifier = "==1.115.1" },
     { name = "mcp", specifier = "==2.4.1" },
-    { name = "slack-as-markdown", specifier = "==0.3.3" },
+    { name = "slack-as-markdown", specifier = "==0.3.5" },
     { name = "slack-bolt", specifier = "==1.31.2" },
     { name = "slack-sdk", specifier = "==3.53.0" },
 ]
@@ -1380,11 +1380,11 @@ wheels = [
 
 [[package]]
 name = "slack-as-markdown"
-version = "0.3.3"
+version = "0.3.5"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/f8/71/a702377e809144bb5325fe8701de043a55e63365a168f6eb7f533e60cbee/slack_as_markdown-0.3.3.tar.gz", hash = "sha256:c0cdf7e3554f71238a79bdc91b7797f139fa908460680dbb5558152d98c6b7a3", size = 51931, upload-time = "2026-12-30T14:43:13.13Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a3/d6/c6f0bb8cb9e121e5ddede56c57b6548019cf6da3e75545d8aa1d859914b6/slack_as_markdown-0.3.5.tar.gz", hash = "sha256:f4258608df7fea88bb5c46d842a40a28d08dc936b5d03c8b3a8f0b4d11c08f2c", size = 52589, upload-time = "2026-12-31T01:21:29.108Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/61/81/7a723351dc6005bc72718af445cc097b7845375c4fcab9e5269d94f36e6f/slack_as_markdown-0.3.3-py3-none-any.whl", hash = "sha256:94128ee04cb6237a2c2877548e2b866285658c8e809c5e255836dff3c6d05dbb", size = 23190, upload-time = "2026-12-30T14:43:12.056Z" },
+    { url = "https://files.pythonhosted.org/packages/dd/c8/ccec87893232b95129dd68ace503b33b377e282b2028d2efc9e25c68f6cd/slack_as_markdown-0.3.5-py3-none-any.whl", hash = "sha256:5ad0368a2ec76051c62d7ee9b16245dbbc8a1e2777639644c7a0a39aae0b80ab", size = 23541, upload-time = "2026-12-31T01:21:28.11Z" },
 ]
 
 [[package]]
