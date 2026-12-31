@@ -216,74 +216,74 @@ url_api = "https://api.github.com/repos/astral-sh/uv/releases/assets/898258082"
 provenance = "github-attestations"
 
 [[tools."aqua:hadolint/hadolint"]]
-version = "2.18.0"
+version = "2.19.0"
 backend = "aqua:hadolint/hadolint"
-specifiers = ["2.18.0"]
+specifiers = ["2.19.0"]
 
 [tools."aqua:hadolint/hadolint"."platforms.linux-arm64"]
-checksum = "sha256:61f3c19cecbc4f68966210e2af62add08648b7d321ef60e92f3710b8834cce3f"
-url = "https://github.com/hadolint/hadolint/releases/download/v2.18.0/hadolint-linux-arm64"
-url_api = "https://api.github.com/repos/hadolint/hadolint/releases/assets/955624820"
+checksum = "sha256:368ae353a7d9f473ec00c641b0d4940de3ee81f51396b8b6aec1e13201b7d89d"
+url = "https://github.com/hadolint/hadolint/releases/download/v2.19.0/hadolint-linux-arm64"
+url_api = "https://api.github.com/repos/hadolint/hadolint/releases/assets/966461197"
 provenance = "github-attestations"
 
 [tools."aqua:hadolint/hadolint"."platforms.linux-arm64-musl"]
-checksum = "sha256:61f3c19cecbc4f68966210e2af62add08648b7d321ef60e92f3710b8834cce3f"
-url = "https://github.com/hadolint/hadolint/releases/download/v2.18.0/hadolint-linux-arm64"
-url_api = "https://api.github.com/repos/hadolint/hadolint/releases/assets/955624820"
+checksum = "sha256:368ae353a7d9f473ec00c641b0d4940de3ee81f51396b8b6aec1e13201b7d89d"
+url = "https://github.com/hadolint/hadolint/releases/download/v2.19.0/hadolint-linux-arm64"
+url_api = "https://api.github.com/repos/hadolint/hadolint/releases/assets/966461197"
 provenance = "github-attestations"
 
 [tools."aqua:hadolint/hadolint"."platforms.linux-x64"]
-checksum = "sha256:5b4c1223c8490760ac79cc6993233a265c6f939ebd76c6abe86b4780b4753c68"
-url = "https://github.com/hadolint/hadolint/releases/download/v2.18.0/hadolint-linux-x86_64"
-url_api = "https://api.github.com/repos/hadolint/hadolint/releases/assets/955624819"
+checksum = "sha256:be87c92c3ffa61ebaaa241784b133250fdc024f3c15c3b86a02137d967af599c"
+url = "https://github.com/hadolint/hadolint/releases/download/v2.19.0/hadolint-linux-x86_64"
+url_api = "https://api.github.com/repos/hadolint/hadolint/releases/assets/966461193"
 provenance = "github-attestations"
 
 [tools."aqua:hadolint/hadolint"."platforms.linux-x64-baseline"]
-checksum = "sha256:5b4c1223c8490760ac79cc6993233a265c6f939ebd76c6abe86b4780b4753c68"
-url = "https://github.com/hadolint/hadolint/releases/download/v2.18.0/hadolint-linux-x86_64"
-url_api = "https://api.github.com/repos/hadolint/hadolint/releases/assets/955624819"
+checksum = "sha256:be87c92c3ffa61ebaaa241784b133250fdc024f3c15c3b86a02137d967af599c"
+url = "https://github.com/hadolint/hadolint/releases/download/v2.19.0/hadolint-linux-x86_64"
+url_api = "https://api.github.com/repos/hadolint/hadolint/releases/assets/966461193"
 provenance = "github-attestations"
 
 [tools."aqua:hadolint/hadolint"."platforms.linux-x64-musl"]
-checksum = "sha256:5b4c1223c8490760ac79cc6993233a265c6f939ebd76c6abe86b4780b4753c68"
-url = "https://github.com/hadolint/hadolint/releases/download/v2.18.0/hadolint-linux-x86_64"
-url_api = "https://api.github.com/repos/hadolint/hadolint/releases/assets/955624819"
+checksum = "sha256:be87c92c3ffa61ebaaa241784b133250fdc024f3c15c3b86a02137d967af599c"
+url = "https://github.com/hadolint/hadolint/releases/download/v2.19.0/hadolint-linux-x86_64"
+url_api = "https://api.github.com/repos/hadolint/hadolint/releases/assets/966461193"
 provenance = "github-attestations"
 
 [tools."aqua:hadolint/hadolint"."platforms.linux-x64-musl-baseline"]
-checksum = "sha256:5b4c1223c8490760ac79cc6993233a265c6f939ebd76c6abe86b4780b4753c68"
-url = "https://github.com/hadolint/hadolint/releases/download/v2.18.0/hadolint-linux-x86_64"
-url_api = "https://api.github.com/repos/hadolint/hadolint/releases/assets/955624819"
+checksum = "sha256:be87c92c3ffa61ebaaa241784b133250fdc024f3c15c3b86a02137d967af599c"
+url = "https://github.com/hadolint/hadolint/releases/download/v2.19.0/hadolint-linux-x86_64"
+url_api = "https://api.github.com/repos/hadolint/hadolint/releases/assets/966461193"
 provenance = "github-attestations"
 
 [tools."aqua:hadolint/hadolint"."platforms.macos-arm64"]
-checksum = "sha256:0b79ded0a6621e0b5d2b03c793dfc7e3112ec6ec56e63505aa9ad16a5eb38bb1"
-url = "https://github.com/hadolint/hadolint/releases/download/v2.18.0/hadolint-macos-arm64"
-url_api = "https://api.github.com/repos/hadolint/hadolint/releases/assets/955624824"
+checksum = "sha256:ff2d6447076b5105bf1f322513c4a8ba6becc77d260b0ec401b5d5e9b9d04209"
+url = "https://github.com/hadolint/hadolint/releases/download/v2.19.0/hadolint-macos-arm64"
+url_api = "https://api.github.com/repos/hadolint/hadolint/releases/assets/966461185"
 provenance = "github-attestations"
 
 [tools."aqua:hadolint/hadolint"."platforms.macos-x64"]
-checksum = "sha256:0c7465c4b661bf40d195cd673b9746db4c4dddb74f259ff6856af86453d135e6"
-url = "https://github.com/hadolint/hadolint/releases/download/v2.18.0/hadolint-macos-x86_64"
-url_api = "https://api.github.com/repos/hadolint/hadolint/releases/assets/955624826"
+checksum = "sha256:4a1a5e637075bb55fd237d8e8efe2c972df3c9a40b8ac2f9a67be35b9af7cb06"
+url = "https://github.com/hadolint/hadolint/releases/download/v2.19.0/hadolint-macos-x86_64"
+url_api = "https://api.github.com/repos/hadolint/hadolint/releases/assets/966461200"
 provenance = "github-attestations"
 
 [tools."aqua:hadolint/hadolint"."platforms.macos-x64-baseline"]
-checksum = "sha256:0c7465c4b661bf40d195cd673b9746db4c4dddb74f259ff6856af86453d135e6"
-url = "https://github.com/hadolint/hadolint/releases/download/v2.18.0/hadolint-macos-x86_64"
-url_api = "https://api.github.com/repos/hadolint/hadolint/releases/assets/955624826"
+checksum = "sha256:4a1a5e637075bb55fd237d8e8efe2c972df3c9a40b8ac2f9a67be35b9af7cb06"
+url = "https://github.com/hadolint/hadolint/releases/download/v2.19.0/hadolint-macos-x86_64"
+url_api = "https://api.github.com/repos/hadolint/hadolint/releases/assets/966461200"
 provenance = "github-attestations"
 
 [tools."aqua:hadolint/hadolint"."platforms.windows-x64"]
-checksum = "sha256:c169a2c76124487714ccb27c52eef47399b88440cb2b4953053df7ebb114bff1"
-url = "https://github.com/hadolint/hadolint/releases/download/v2.18.0/hadolint-windows-x86_64.exe"
-url_api = "https://api.github.com/repos/hadolint/hadolint/releases/assets/955624823"
+checksum = "sha256:38473ffdb2a6b6407398b7855707607ab0ca80be3de9c2a057878c7c4a6c572e"
+url = "https://github.com/hadolint/hadolint/releases/download/v2.19.0/hadolint-windows-x86_64.exe"
+url_api = "https://api.github.com/repos/hadolint/hadolint/releases/assets/966461199"
 provenance = "github-attestations"
 
 [tools."aqua:hadolint/hadolint"."platforms.windows-x64-baseline"]
-checksum = "sha256:c169a2c76124487714ccb27c52eef47399b88440cb2b4953053df7ebb114bff1"
-url = "https://github.com/hadolint/hadolint/releases/download/v2.18.0/hadolint-windows-x86_64.exe"
-url_api = "https://api.github.com/repos/hadolint/hadolint/releases/assets/955624823"
+checksum = "sha256:38473ffdb2a6b6407398b7855707607ab0ca80be3de9c2a057878c7c4a6c572e"
+url = "https://github.com/hadolint/hadolint/releases/download/v2.19.0/hadolint-windows-x86_64.exe"
+url_api = "https://api.github.com/repos/hadolint/hadolint/releases/assets/966461199"
 provenance = "github-attestations"
 
 [[tools."aqua:koalaman/shellcheck"]]
@@ -571,74 +571,74 @@ url_api = "https://api.github.com/repos/suzuki-shunsuke/pinact/releases/assets/6
 provenance = "github-attestations"
 
 [[tools."aqua:zizmorcore/zizmor"]]
-version = "1.33.1"
+version = "1.34.0"
 backend = "aqua:zizmorcore/zizmor"
-specifiers = ["1.33.1"]
+specifiers = ["1.34.0"]
 
 [tools."aqua:zizmorcore/zizmor"."platforms.linux-arm64"]
-checksum = "sha256:aa487c792a7cbbe86e4f8dccd3b66de33b3b51813c090aaa0842d7ea08a3fc35"
-url = "https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-aarch64-unknown-linux-gnu.tar.gz"
-url_api = "https://api.github.com/repos/zizmorcore/zizmor/releases/assets/780655950"
+checksum = "sha256:c150b694fae62a0e7f543dfac0ddb3d2662a2016d3948e5fb7c15ac28212f75f"
+url = "https://github.com/zizmorcore/zizmor/releases/download/v1.34.0/zizmor-aarch64-unknown-linux-gnu.tar.gz"
+url_api = "https://api.github.com/repos/zizmorcore/zizmor/releases/assets/966938636"
 provenance = "github-attestations"
 
 [tools."aqua:zizmorcore/zizmor"."platforms.linux-arm64-musl"]
-checksum = "sha256:aa487c792a7cbbe86e4f8dccd3b66de33b3b51813c090aaa0842d7ea08a3fc35"
-url = "https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-aarch64-unknown-linux-gnu.tar.gz"
-url_api = "https://api.github.com/repos/zizmorcore/zizmor/releases/assets/780655950"
+checksum = "sha256:c150b694fae62a0e7f543dfac0ddb3d2662a2016d3948e5fb7c15ac28212f75f"
+url = "https://github.com/zizmorcore/zizmor/releases/download/v1.34.0/zizmor-aarch64-unknown-linux-gnu.tar.gz"
+url_api = "https://api.github.com/repos/zizmorcore/zizmor/releases/assets/966938636"
 provenance = "github-attestations"
 
 [tools."aqua:zizmorcore/zizmor"."platforms.linux-x64"]
-checksum = "sha256:3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43"
-url = "https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz"
-url_api = "https://api.github.com/repos/zizmorcore/zizmor/releases/assets/780655958"
+checksum = "sha256:00033f081cb32597a3b65c1eb127d463fa2ea3a568ff3f0c0a0b7eeb4c0fed50"
+url = "https://github.com/zizmorcore/zizmor/releases/download/v1.34.0/zizmor-x86_64-unknown-linux-gnu.tar.gz"
+url_api = "https://api.github.com/repos/zizmorcore/zizmor/releases/assets/966938639"
 provenance = "github-attestations"
 
 [tools."aqua:zizmorcore/zizmor"."platforms.linux-x64-baseline"]
-checksum = "sha256:3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43"
-url = "https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz"
-url_api = "https://api.github.com/repos/zizmorcore/zizmor/releases/assets/780655958"
+checksum = "sha256:00033f081cb32597a3b65c1eb127d463fa2ea3a568ff3f0c0a0b7eeb4c0fed50"
+url = "https://github.com/zizmorcore/zizmor/releases/download/v1.34.0/zizmor-x86_64-unknown-linux-gnu.tar.gz"
+url_api = "https://api.github.com/repos/zizmorcore/zizmor/releases/assets/966938639"
 provenance = "github-attestations"
 
 [tools."aqua:zizmorcore/zizmor"."platforms.linux-x64-musl"]
-checksum = "sha256:3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43"
-url = "https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz"
-url_api = "https://api.github.com/repos/zizmorcore/zizmor/releases/assets/780655958"
+checksum = "sha256:00033f081cb32597a3b65c1eb127d463fa2ea3a568ff3f0c0a0b7eeb4c0fed50"
+url = "https://github.com/zizmorcore/zizmor/releases/download/v1.34.0/zizmor-x86_64-unknown-linux-gnu.tar.gz"
+url_api = "https://api.github.com/repos/zizmorcore/zizmor/releases/assets/966938639"
 provenance = "github-attestations"
 
 [tools."aqua:zizmorcore/zizmor"."platforms.linux-x64-musl-baseline"]
-checksum = "sha256:3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43"
-url = "https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz"
-url_api = "https://api.github.com/repos/zizmorcore/zizmor/releases/assets/780655958"
+checksum = "sha256:00033f081cb32597a3b65c1eb127d463fa2ea3a568ff3f0c0a0b7eeb4c0fed50"
+url = "https://github.com/zizmorcore/zizmor/releases/download/v1.34.0/zizmor-x86_64-unknown-linux-gnu.tar.gz"
+url_api = "https://api.github.com/repos/zizmorcore/zizmor/releases/assets/966938639"
 provenance = "github-attestations"
 
 [tools."aqua:zizmorcore/zizmor"."platforms.macos-arm64"]
-checksum = "sha256:68516d45723aac36e9c87c47d56e8418009fcb919c6ceb44514d85b9d0c1c011"
-url = "https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-aarch64-apple-darwin.tar.gz"
-url_api = "https://api.github.com/repos/zizmorcore/zizmor/releases/assets/780655957"
+checksum = "sha256:11900d0d5422481b8991367e94ae4951f351060948e3ba8cd5d7436c6bc8ae0d"
+url = "https://github.com/zizmorcore/zizmor/releases/download/v1.34.0/zizmor-aarch64-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/zizmorcore/zizmor/releases/assets/966938646"
 provenance = "github-attestations"
 
 [tools."aqua:zizmorcore/zizmor"."platforms.macos-x64"]
-checksum = "sha256:8b609d38243c6dd6ddd29bf93d02d886eb507383fe4735b1cde73e66e4de4f29"
-url = "https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-apple-darwin.tar.gz"
-url_api = "https://api.github.com/repos/zizmorcore/zizmor/releases/assets/780655956"
+checksum = "sha256:ac98b6446bc3bf7d47f977414ffb2f4a61f870bfcd6dc264a859f96b958923e0"
+url = "https://github.com/zizmorcore/zizmor/releases/download/v1.34.0/zizmor-x86_64-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/zizmorcore/zizmor/releases/assets/966938648"
 provenance = "github-attestations"
 
 [tools."aqua:zizmorcore/zizmor"."platforms.macos-x64-baseline"]
-checksum = "sha256:8b609d38243c6dd6ddd29bf93d02d886eb507383fe4735b1cde73e66e4de4f29"
-url = "https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-apple-darwin.tar.gz"
-url_api = "https://api.github.com/repos/zizmorcore/zizmor/releases/assets/780655956"
+checksum = "sha256:ac98b6446bc3bf7d47f977414ffb2f4a61f870bfcd6dc264a859f96b958923e0"
+url = "https://github.com/zizmorcore/zizmor/releases/download/v1.34.0/zizmor-x86_64-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/zizmorcore/zizmor/releases/assets/966938648"
 provenance = "github-attestations"
 
 [tools."aqua:zizmorcore/zizmor"."platforms.windows-x64"]
-checksum = "sha256:f02ebeedf651da468b4de19d31f0609050af74e11be41dc46d82e355cf44f68b"
-url = "https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-pc-windows-msvc.zip"
-url_api = "https://api.github.com/repos/zizmorcore/zizmor/releases/assets/780655954"
+checksum = "sha256:c80588cb3a9e2babd751f8eb0af2952b1e678b663ad35b0e75a67042514b76ba"
+url = "https://github.com/zizmorcore/zizmor/releases/download/v1.34.0/zizmor-x86_64-pc-windows-msvc.zip"
+url_api = "https://api.github.com/repos/zizmorcore/zizmor/releases/assets/966938651"
 provenance = "github-attestations"
 
 [tools."aqua:zizmorcore/zizmor"."platforms.windows-x64-baseline"]
-checksum = "sha256:f02ebeedf651da468b4de19d31f0609050af74e11be41dc46d82e355cf44f68b"
-url = "https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-pc-windows-msvc.zip"
-url_api = "https://api.github.com/repos/zizmorcore/zizmor/releases/assets/780655954"
+checksum = "sha256:c80588cb3a9e2babd751f8eb0af2952b1e678b663ad35b0e75a67042514b76ba"
+url = "https://github.com/zizmorcore/zizmor/releases/download/v1.34.0/zizmor-x86_64-pc-windows-msvc.zip"
+url_api = "https://api.github.com/repos/zizmorcore/zizmor/releases/assets/966938651"
 provenance = "github-attestations"
 
 [[tools.gh]]
@@ -784,74 +784,74 @@ url_api = "https://api.github.com/repos/github/gh-actions-lock/releases/assets/7
 provenance = "github-attestations"
 
 [[tools."github:iwamot/gitignore-prune"]]
-version = "1.0.9"
+version = "1.0.10"
 backend = "github:iwamot/gitignore-prune"
-specifiers = ["v1.0.9"]
+specifiers = ["v1.0.10"]
 
 [tools."github:iwamot/gitignore-prune"."platforms.linux-arm64"]
-checksum = "sha256:b5bb24b22ff28dc73debdb70f5d129f975a1907d49dad27e99de8645be7e64c0"
-url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.9/gitignore-prune_1.0.9_linux_arm64.tar.gz"
-url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/972309832"
+checksum = "sha256:c6b44bef5aff0bacf748cc11ff6db5ae89fb98bd5f89e2dce1337173bac7aa0b"
+url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.10/gitignore-prune_1.0.10_linux_arm64.tar.gz"
+url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/973195119"
 provenance = "github-attestations"
 
 [tools."github:iwamot/gitignore-prune"."platforms.linux-arm64-musl"]
-checksum = "sha256:b5bb24b22ff28dc73debdb70f5d129f975a1907d49dad27e99de8645be7e64c0"
-url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.9/gitignore-prune_1.0.9_linux_arm64.tar.gz"
-url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/972309832"
+checksum = "sha256:c6b44bef5aff0bacf748cc11ff6db5ae89fb98bd5f89e2dce1337173bac7aa0b"
+url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.10/gitignore-prune_1.0.10_linux_arm64.tar.gz"
+url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/973195119"
 provenance = "github-attestations"
 
 [tools."github:iwamot/gitignore-prune"."platforms.linux-x64"]
-checksum = "sha256:ac8456d74b0c2e6788f80160a48e12da56a1e27d2cee3e620a871c8adf7d4f1d"
-url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.9/gitignore-prune_1.0.9_linux_amd64.tar.gz"
-url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/972309778"
+checksum = "sha256:bbf5cc61ad843f7fd8b3924a294f51b8cf2297233019a3b635398d997503d992"
+url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.10/gitignore-prune_1.0.10_linux_amd64.tar.gz"
+url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/973195120"
 provenance = "github-attestations"
 
 [tools."github:iwamot/gitignore-prune"."platforms.linux-x64-baseline"]
-checksum = "sha256:ac8456d74b0c2e6788f80160a48e12da56a1e27d2cee3e620a871c8adf7d4f1d"
-url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.9/gitignore-prune_1.0.9_linux_amd64.tar.gz"
-url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/972309778"
+checksum = "sha256:bbf5cc61ad843f7fd8b3924a294f51b8cf2297233019a3b635398d997503d992"
+url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.10/gitignore-prune_1.0.10_linux_amd64.tar.gz"
+url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/973195120"
 provenance = "github-attestations"
 
 [tools."github:iwamot/gitignore-prune"."platforms.linux-x64-musl"]
-checksum = "sha256:ac8456d74b0c2e6788f80160a48e12da56a1e27d2cee3e620a871c8adf7d4f1d"
-url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.9/gitignore-prune_1.0.9_linux_amd64.tar.gz"
-url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/972309778"
+checksum = "sha256:bbf5cc61ad843f7fd8b3924a294f51b8cf2297233019a3b635398d997503d992"
+url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.10/gitignore-prune_1.0.10_linux_amd64.tar.gz"
+url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/973195120"
 provenance = "github-attestations"
 
 [tools."github:iwamot/gitignore-prune"."platforms.linux-x64-musl-baseline"]
-checksum = "sha256:ac8456d74b0c2e6788f80160a48e12da56a1e27d2cee3e620a871c8adf7d4f1d"
-url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.9/gitignore-prune_1.0.9_linux_amd64.tar.gz"
-url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/972309778"
+checksum = "sha256:bbf5cc61ad843f7fd8b3924a294f51b8cf2297233019a3b635398d997503d992"
+url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.10/gitignore-prune_1.0.10_linux_amd64.tar.gz"
+url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/973195120"
 provenance = "github-attestations"
 
 [tools."github:iwamot/gitignore-prune"."platforms.macos-arm64"]
-checksum = "sha256:aefb3d53458f82458c3067501158eccb5363e621dbce671c21115cf7131ceea1"
-url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.9/gitignore-prune_1.0.9_darwin_arm64.tar.gz"
-url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/972309828"
+checksum = "sha256:1896cd84d9dd84d9c7f931894cc1f92e5d97b9a2dc19d11283e1defc86274bfa"
+url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.10/gitignore-prune_1.0.10_darwin_arm64.tar.gz"
+url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/973195269"
 provenance = "github-attestations"
 
 [tools."github:iwamot/gitignore-prune"."platforms.macos-x64"]
-checksum = "sha256:efdf12abd8d4eeea75d575ee63a50c3142b3fd3904dc0223faf4219655f31c85"
-url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.9/gitignore-prune_1.0.9_darwin_amd64.tar.gz"
-url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/972309776"
+checksum = "sha256:35ab66c69f757324ae68be246450713999ee1a76a204db90d2568d641fd83b4b"
+url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.10/gitignore-prune_1.0.10_darwin_amd64.tar.gz"
+url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/973195199"
 provenance = "github-attestations"
 
 [tools."github:iwamot/gitignore-prune"."platforms.macos-x64-baseline"]
-checksum = "sha256:efdf12abd8d4eeea75d575ee63a50c3142b3fd3904dc0223faf4219655f31c85"
-url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.9/gitignore-prune_1.0.9_darwin_amd64.tar.gz"
-url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/972309776"
+checksum = "sha256:35ab66c69f757324ae68be246450713999ee1a76a204db90d2568d641fd83b4b"
+url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.10/gitignore-prune_1.0.10_darwin_amd64.tar.gz"
+url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/973195199"
 provenance = "github-attestations"
 
 [tools."github:iwamot/gitignore-prune"."platforms.windows-x64"]
-checksum = "sha256:0dd19409e02b6e17fca0bd5e335d19b6929943ae44e6ba23a4d09d2b63d1105d"
-url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.9/gitignore-prune_1.0.9_windows_amd64.zip"
-url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/972309780"
+checksum = "sha256:38477eb911f35f2e38ed16bbbd5ab1020cf2ae432ac23e1a81e8dd5411426a57"
+url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.10/gitignore-prune_1.0.10_windows_amd64.zip"
+url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/973195118"
 provenance = "github-attestations"
 
 [tools."github:iwamot/gitignore-prune"."platforms.windows-x64-baseline"]
-checksum = "sha256:0dd19409e02b6e17fca0bd5e335d19b6929943ae44e6ba23a4d09d2b63d1105d"
-url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.9/gitignore-prune_1.0.9_windows_amd64.zip"
-url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/972309780"
+checksum = "sha256:38477eb911f35f2e38ed16bbbd5ab1020cf2ae432ac23e1a81e8dd5411426a57"
+url = "https://github.com/iwamot/gitignore-prune/releases/download/v1.0.10/gitignore-prune_1.0.10_windows_amd64.zip"
+url_api = "https://api.github.com/repos/iwamot/gitignore-prune/releases/assets/973195118"
 provenance = "github-attestations"
 
 [[tools."github:jdx/arbitre"]]
