@@ -1,21 +1,28 @@
 """Collmbo answers a Slack post in its thread, run as a user runs it.
 
 `main.py` is real, in a process of its own, and so are the libraries it talks
-to Slack and to the model with. Slack and the model are fakes on this machine:
-the model always gives the same reply, and Slack answers in the shapes its
-documentation gives. So this cannot tell when Slack changes; only a run
-against Slack itself can.
+to Slack, to the model, and to an MCP server with. Slack and the model are
+fakes on this machine: the model calls the tool it is offered, if any, and then
+gives its reply, and Slack answers in the shapes its documentation gives. So
+this cannot tell when Slack changes; only a run against Slack itself can. The
+MCP server is a real one with a tool of its own.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import socket
 import sys
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Thread
 
+import uvicorn
 from aiohttp import web
+from mcp.server import MCPServer
 
 MAIN = Path(__file__).parent.parent / "main.py"
 TEAM = "T0AAA0001"
@@ -44,22 +51,6 @@ DELIVERY = {
         },
     },
 }
-MODEL_CHUNKS = [
-    {
-        "id": "chatcmpl-1",
-        "object": "chat.completion.chunk",
-        "created": 1700000000,
-        "model": "test-model",
-        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
-    }
-    for delta, finish_reason in (
-        ({"role": "assistant", "content": ""}, None),
-        ({"content": "It is "}, None),
-        ({"content": "**noon**"}, None),
-        ({"content": "."}, None),
-        ({}, "stop"),
-    )
-]
 
 
 @dataclass
@@ -103,7 +94,12 @@ class FakeSlack:
                 if method == "chat.startStream":
                     self.messages[ts] = Message(args["channel"], args["thread_ts"])
                 message = self.messages[ts]
-                message.text += "".join(c["text"] for c in args.get("chunks", []))
+                # The other chunks tell of the tools that run.
+                message.text += "".join(
+                    c["text"]
+                    for c in args.get("chunks", [])
+                    if c["type"] == "markdown_text"
+                )
                 message.streaming = method != "chat.stopStream"
                 answer |= {"channel": message.channel, "ts": ts}
             case _:
@@ -121,12 +117,67 @@ class FakeSlack:
         return socket
 
 
-async def reply(_: web.Request) -> web.Response:
+async def reply(request: web.Request) -> web.Response:
     """Answer as the model, which streams its reply as OpenAI's API does."""
-    lines = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in MODEL_CHUNKS)
+    asked = await request.json()
+    last = asked["messages"][-1]
+    if asked.get("tools") and last["role"] != "tool":
+        name = asked["tools"][0]["function"]["name"]
+        function = {"name": name, "arguments": '{"city": "Tokyo"}'}
+        call = {"index": 0, "id": "call-1", "type": "function", "function": function}
+        deltas = [{"tool_calls": [call]}]
+        finish_reason = "tool_calls"
+    else:
+        told = last["content"] if last["role"] == "tool" else "noon"
+        deltas = [{"content": text} for text in ("It is ", f"**{told}**", ".")]
+        finish_reason = "stop"
+    choices = [
+        {"delta": {"role": "assistant", "content": ""}, "finish_reason": None},
+        *({"delta": delta, "finish_reason": None} for delta in deltas),
+        {"delta": {}, "finish_reason": finish_reason},
+    ]
+    chunks = [
+        {
+            "id": "chatcmpl-1",
+            "object": "chat.completion.chunk",
+            "created": 1700000000,
+            "model": "test-model",
+            "choices": [{"index": 0, **choice}],
+        }
+        for choice in choices
+    ]
+    lines = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
     return web.Response(
         text=lines + "data: [DONE]\n\n", content_type="text/event-stream"
     )
+
+
+@contextmanager
+def mcp_server() -> Generator[str]:
+    """Run an MCP server with one tool, and give its URL."""
+    server = MCPServer("clock", log_level="WARNING")
+
+    @server.tool()
+    def time_in(city: str) -> str:
+        return f"noon in {city}"
+
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        running = uvicorn.Server(
+            uvicorn.Config(
+                server.streamable_http_app(),
+                log_level="warning",
+                timeout_graceful_shutdown=5,
+            )
+        )
+        # The socket already listens, so a request sent before the server runs
+        # waits.
+        thread = Thread(target=running.run, kwargs={"sockets": [listener]})
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{listener.getsockname()[1]}/mcp"
+        finally:
+            running.should_exit = True
+            thread.join()
 
 
 async def run_until_answered(slack: FakeSlack, folder: Path) -> int:
@@ -157,8 +208,8 @@ async def run_until_answered(slack: FakeSlack, folder: Path) -> int:
             "LITELLM_LOCAL_MODEL_COST_MAP": "True",
             "LITELLM_MODE": "PRODUCTION",
         }
-        # Started in an empty folder, it has no MCP servers to connect to:
-        # config/mcp.yml, which names a real one, is looked for there.
+        # Its MCP servers are those of config/mcp.yml in the folder it is started
+        # in, and not of the repository's own, which names a real one.
         process = await asyncio.create_subprocess_exec(
             sys.executable, MAIN, cwd=folder, env=env
         )
@@ -180,4 +231,18 @@ def test_a_post_is_answered_in_its_thread(tmp_path: Path):
     assert asyncio.run(run_until_answered(slack, tmp_path)) == 0
     assert [*slack.messages.values()] == [
         Message(CHANNEL, POST, "It is **noon**.", streaming=False)
+    ]
+
+
+def test_a_post_is_answered_with_a_tool_of_an_mcp_server(tmp_path: Path):
+    slack = FakeSlack()
+    config = tmp_path / "config" / "mcp.yml"
+    config.parent.mkdir()
+    with mcp_server() as url:
+        config.write_text(
+            f"servers:\n  - name: Clock\n    url: {url}\n    auth_type: none\n"
+        )
+        assert asyncio.run(run_until_answered(slack, tmp_path)) == 0
+    assert [*slack.messages.values()] == [
+        Message(CHANNEL, POST, "It is **noon in Tokyo**.", streaming=False)
     ]
