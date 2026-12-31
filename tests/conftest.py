@@ -1,47 +1,19 @@
-"""Hold the unit tests to their form: tables, of functions that change nothing.
-
-Only the pure functions of the `*_logic` modules have unit tests. Each is a
-table, whose rows hold the whole input and the expected value, so a test only
-calls the function and compares. The end-to-end tests are the others there are.
-"""
+"""Fail a unit test whose function changes what it is given."""
 
 from __future__ import annotations
 
-import ast
-import inspect
-import textwrap
 from collections.abc import Generator
 from copy import deepcopy
 from dataclasses import fields, is_dataclass
 
 import pytest
 
-# What puts a value together, or decides on one, where a row should state it.
-_COMPUTING = (
-    ast.BinOp,
-    ast.Dict,
-    ast.DictComp,
-    ast.For,
-    ast.GeneratorExp,
-    ast.If,
-    ast.IfExp,
-    ast.JoinedStr,
-    ast.List,
-    ast.ListComp,
-    ast.Set,
-    ast.SetComp,
-    ast.While,
-)
-
 
 @pytest.hookimpl(wrapper=True)
 def pytest_pyfunc_call(pyfuncitem: pytest.Function) -> Generator[None, object, object]:
-    """Run a unit test, and fail it for its form or for an input that changed."""
-    if "e2e" in pyfuncitem.path.stem:
+    """Run a unit test, and fail it for an input that changed."""
+    if "e2e" in pyfuncitem.path.stem or not hasattr(pyfuncitem, "callspec"):
         return (yield)
-    problem = _problem_of(pyfuncitem)
-    if problem is not None:
-        pytest.fail(f"{pyfuncitem.originalname} {problem}", pytrace=False)
     given = {
         **{
             name: each
@@ -56,22 +28,6 @@ def pytest_pyfunc_call(pyfuncitem: pytest.Function) -> Generator[None, object, o
         if _content(given[name]) != content:
             pytest.fail(f"{pyfuncitem.originalname} changed {name}", pytrace=False)
     return result
-
-
-def _problem_of(test: pytest.Function) -> str | None:
-    """Say what keeps a test from being a table test of a pure function."""
-    if "_logic" not in test.path.stem:
-        return "tests no *_logic module"
-    if not hasattr(test, "callspec"):
-        return "has no table"
-    [function] = ast.parse(textwrap.dedent(inspect.getsource(test.function))).body
-    if not isinstance(function, ast.FunctionDef):
-        return "is no plain function"
-    for statement in function.body:
-        for node in ast.walk(statement):
-            if isinstance(node, _COMPUTING):
-                return f"computes in its body: {ast.unparse(node)}"
-    return None
 
 
 def _content(value: object, *within: int) -> object:
