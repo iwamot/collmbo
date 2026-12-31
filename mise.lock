@@ -926,10 +926,10 @@ url_api = "https://api.github.com/repos/jdx/arbitre/releases/assets/947351520"
 provenance = "github-attestations"
 
 [[tools."pipx:uv-override-prune"]]
-version = "1.3.3"
+version = "1.3.4"
 backend = "pipx:uv-override-prune"
-specifiers = ["1.3.3"]
-uv = { path = ".mise/locks/pipx-uv-override-prune/1.3.3", digest = "sha256:c2136fb3ff4f68cd3f3db263dcc0cf2e2bb4f3dea772116c64b022a04171d57f" }
+specifiers = ["1.3.4"]
+uv = { path = ".mise/locks/pipx-uv-override-prune/1.3.4", digest = "sha256:8d6328743c82a1e6e06367fe27ab3d19030e044934dcd22910b16e69bc65a284" }
 
 [[tools.python]]
 version = "3.15.3"
