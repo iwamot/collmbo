@@ -1,6 +1,6 @@
 FROM dhi.io/python:3.15.3-debian13-dev@sha256:c44d69644f39ce4fe808d613df618da2d763e7b990b8f472a14bd14ffe088874 AS builder
 WORKDIR /build/
-COPY --from=dhi.io/uv:0.14.0-debian13-dev@sha256:051f7ecf722fcc78d962beb59a86f34e22345739b9792aadbe807910926fbedf /uv /usr/local/bin/uv
+COPY --from=dhi.io/uv:0.14.0-debian13-dev@sha256:9bb04cfde49e3bd09b85f7b4b937f2f4bebb0af94821e2979420f27eeb926d7d /uv /usr/local/bin/uv
 COPY pyproject.toml uv.lock /build/
 RUN uv sync --frozen --no-dev
 
