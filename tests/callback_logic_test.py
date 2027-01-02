@@ -26,6 +26,36 @@ def test_read_region(environ: dict[str, str], expected: str):
 
 
 @pytest.mark.parametrize(
+    ("holder", "expected"),
+    [
+        ({"k": {"a": 1}}, {"a": 1}),
+        ({"k": {}}, {}),
+        ({"k": None}, {}),
+        ({"k": "a"}, {}),
+        ({"k": ["a"]}, {}),
+        ({"other": {"a": 1}}, {}),
+    ],
+)
+def test_part(holder: dict, expected: dict):
+    assert callback._part(holder, "k") == expected
+
+
+@pytest.mark.parametrize(
+    ("holder", "expected"),
+    [
+        ({"k": "a"}, "a"),
+        ({"k": ""}, ""),
+        ({"k": None}, ""),
+        ({"k": 1}, ""),
+        ({"k": ["a"]}, ""),
+        ({"other": "a"}, ""),
+    ],
+)
+def test_text(holder: dict, expected: str):
+    assert callback._text(holder, "k") == expected
+
+
+@pytest.mark.parametrize(
     ("event", "expected"),
     [
         (
@@ -56,6 +86,11 @@ def test_read_region(environ: dict[str, str], expected: str):
         ({"body": "/w==", "isBase64Encoded": True}, {}),
         ({"body": ""}, {}),
         ({}, {}),
+        # A body that is no text holds no form.
+        ({"body": None}, {}),
+        ({"body": 1}, {}),
+        ({"body": {"a": "1"}}, {}),
+        ({"body": None, "isBase64Encoded": True}, {}),
     ],
 )
 def test_read_form(event: dict, expected: dict[str, str]):
@@ -152,6 +187,21 @@ def test_read_request_of_a_sign_in(event: dict, expected: callback.SignIn):
             "Missing required parameters.",
         ),
         (CALLBACK, 400, "Missing required parameters."),
+        (
+            {**CALLBACK, "queryStringParameters": ["state"]},
+            400,
+            "Missing required parameters.",
+        ),
+        (
+            {**CALLBACK, "queryStringParameters": {**QUERY, "state": 1}},
+            400,
+            "Missing required parameters.",
+        ),
+        (
+            {**CALLBACK, "queryStringParameters": {**QUERY, "completion_code": 1}},
+            200,
+            '<input type="hidden" name="completion_code" value="">',
+        ),
         # Only a form with a session is a sign-in.
         ({**VERIFY, "body": ""}, 400, "Missing session information."),
         ({**VERIFY, "body": "session_id="}, 400, "Missing session information."),
@@ -162,6 +212,7 @@ def test_read_request_of_a_sign_in(event: dict, expected: callback.SignIn):
             "Missing session information.",
         ),
         (VERIFY, 400, "Missing session information."),
+        ({**VERIFY, "body": None}, 400, "Missing session information."),
         # No other path, and neither of the two by another method.
         (
             {
@@ -211,6 +262,8 @@ def test_read_request_of_a_sign_in(event: dict, expected: callback.SignIn):
             "Not Found",
         ),
         ({}, 404, "Not Found"),
+        ({"requestContext": None, "rawPath": "/verify"}, 404, "Not Found"),
+        ({"requestContext": {"http": "POST"}, "rawPath": "/verify"}, 404, "Not Found"),
     ],
 )
 def test_read_request_answered_at_once(event: dict, status: int, part: str):

@@ -179,6 +179,18 @@ NOT_FOUND = {
 }
 
 
+def _part(holder: dict, name: str) -> dict:
+    """Give what an event holds under a name; empty when it is no mapping."""
+    part = holder.get(name)
+    return part if isinstance(part, dict) else {}
+
+
+def _text(holder: dict, name: str) -> str:
+    """Give the text an event holds under a name; empty when it is none."""
+    text = holder.get(name)
+    return text if isinstance(text, str) else ""
+
+
 def read_form(event: dict) -> dict[str, str]:
     """
     Read the form a request carries.
@@ -190,7 +202,7 @@ def read_form(event: dict) -> dict[str, str]:
         dict[str, str]: Each field's value by its name; empty when the body
             is said to be base64 and is not, or holds no text.
     """
-    body = event.get("body", "")
+    body = _text(event, "body")
     if event.get("isBase64Encoded", False):
         try:
             body = base64.b64decode(body).decode("utf-8")
@@ -210,16 +222,16 @@ def read_request(event: dict) -> SignIn | dict:
         SignIn | dict: The sign-in to tell AgentCore Identity of, or the
             response.
     """
-    method = event.get("requestContext", {}).get("http", {}).get("method", "GET")
+    method = _part(_part(event, "requestContext"), "http").get("method", "GET")
     route = (method, event.get("rawPath", "/"))
     if route == ("GET", "/callback"):
-        query = event.get("queryStringParameters") or {}
-        user_id_prefix = query.get("state", "")
-        session_id = query.get("session_id", "")
+        query = _part(event, "queryStringParameters")
+        user_id_prefix = _text(query, "state")
+        session_id = _text(query, "session_id")
         if not user_id_prefix or not session_id:
             return INVALID_REQUEST
         return build_form_page(
-            user_id_prefix, session_id, query.get("completion_code", "")
+            user_id_prefix, session_id, _text(query, "completion_code")
         )
     if route == ("POST", "/verify"):
         form = read_form(event)
