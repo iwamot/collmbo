@@ -211,8 +211,21 @@ def _metadata(payload: dict) -> dict:
         ({"x": "/" * 2000}, None),
         ({"x": "日" * 650}, _metadata({"run": {"x": "日" * 650}})),
         ({"x": "日" * 667}, None),
+        ({"x": {1}}, None),
+        # Python writes no more than 4300 digits.
+        ({"x": 10**5000}, None),
     ],
-    ids=["empty", "a fits", "a", "/ fits", "/", "日 fits", "日"],
+    ids=[
+        "empty",
+        "a fits",
+        "a",
+        "/ fits",
+        "/",
+        "日 fits",
+        "日",
+        "no JSON",
+        "5001 digits",
+    ],
 )
 def test_metadata_holding(run: dict, expected: dict | None):
     assert metadata_holding(run) == expected
@@ -226,8 +239,9 @@ def test_metadata_holding(run: dict, expected: dict | None):
         ({"x": "a"}, "runs", _metadata({"run": {"x": "a"}})),
         ({"x": "a" * 4000}, "runs", KeepInBucket("runs")),
         ({"x": "a" * 4000}, None, None),
+        ({"x": {1}}, None, None),
     ],
-    ids=["fits", "fits, bucket", "too long, bucket", "too long"],
+    ids=["fits", "fits, bucket", "too long, bucket", "too long", "no JSON"],
 )
 def test_place_to_keep(run: dict, bucket: str | None, expected: object):
     assert place_to_keep(run, bucket=bucket) == expected

@@ -137,10 +137,11 @@ def metadata_holding(run: dict) -> dict | None:
 
     Returns:
         dict | None: The message's metadata, or None when the run is more than
-            Slack takes.
+            Slack takes, or no JSON.
     """
     metadata = paused_metadata({"run": run})
-    return metadata if metadata_bytes(metadata) <= METADATA_MAX_BYTES else None
+    size = metadata_bytes(metadata)
+    return metadata if isinstance(size, int) and size <= METADATA_MAX_BYTES else None
 
 
 @dataclass(frozen=True)
