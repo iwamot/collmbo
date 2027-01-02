@@ -126,7 +126,7 @@ def read_questions(input_requests: object) -> list[Question] | str:
     for key, request in input_requests.items():
         method = request.get("method") if isinstance(request, Mapping) else None
         if method != "elicitation/create":
-            return f"it asks for {method!r}, which Collmbo does not support"
+            return f"it asks for {_written(method)}, which Collmbo does not support"
         params = request.get("params")
         params = params if isinstance(params, Mapping) else {}
         message = params.get("message")
@@ -142,6 +142,14 @@ def read_questions(input_requests: object) -> list[Question] | str:
             return str(form)
         questions.append(Question(key=str(key), message=message, form=form))
     return questions
+
+
+def _written(value: object) -> str:
+    """Write a value as Python does, or say that Python cannot."""
+    try:
+        return repr(value)
+    except ValueError, RecursionError:
+        return "(too long to write)"
 
 
 def _domain(url: str) -> str | None:

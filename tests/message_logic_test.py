@@ -67,6 +67,12 @@ def _user(*content: dict) -> dict:
         ("{bot_user_id} {x}", None, "None {x}"),
         ("{bot_user_id} {bot_user_id[a]}", "U1", "U1 {bot_user_id[a]}"),
         ("{bot_user_id} {bot_user_id:>5}", None, "None {bot_user_id:>5}"),
+        # A width that no memory holds.
+        (
+            "{bot_user_id} {bot_user_id:>1000000000000000}",
+            "U1",
+            "U1 {bot_user_id:>1000000000000000}",
+        ),
     ],
 )
 def test_filled_in(template: str, bot_user_id: str | None, expected: str):

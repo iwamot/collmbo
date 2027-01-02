@@ -31,6 +31,7 @@ from app.elicitation_logic import (
     _text_at,
     _time_of,
     _url_block,
+    _written,
     answered_blocks,
     awaits_answer,
     build_question_blocks,
@@ -165,6 +166,11 @@ TOO_MANY = "it has more fields than one Slack message can hold (50)"
             "it asks for 'roots/list', which Collmbo does not support",
         ),
         ({"k": "x"}, "it asks for None, which Collmbo does not support"),
+        pytest.param(
+            {"k": {"method": 10**5000}},
+            "it asks for (too long to write), which Collmbo does not support",
+            id="method of 5001 digits",
+        ),
         ({"k": _asks_url("", "javascript:alert(1)")}, NOT_WEB),
         ({"k": _asks_url("", "https://")}, NOT_WEB),
         ({"k": _asks_url("", "ftp://x")}, NOT_WEB),
@@ -183,6 +189,20 @@ TOO_MANY = "it has more fields than one Slack message can hold (50)"
 )
 def test_read_questions(input_requests: object, expected: list[Question] | str):
     assert read_questions(input_requests) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, "None"),
+        ("roots/list", "'roots/list'"),
+        ([1], "[1]"),
+        pytest.param(10**5000, "(too long to write)", id="5001 digits"),
+        pytest.param([10**5000], "(too long to write)", id="list of 5001 digits"),
+    ],
+)
+def test_written(value: object, expected: str):
+    assert _written(value) == expected
 
 
 @pytest.mark.parametrize(

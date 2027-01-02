@@ -54,7 +54,7 @@ def _filled_in(template: str, bot_user_id: str | None) -> str:
     """Put the bot's user ID in the template; other braces stay as written."""
     try:
         return template.format(bot_user_id=bot_user_id)
-    except ValueError, LookupError, AttributeError, TypeError:
+    except ValueError, LookupError, AttributeError, TypeError, MemoryError:
         return template.replace("{bot_user_id}", str(bot_user_id))
 
 
