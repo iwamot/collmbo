@@ -12,4 +12,4 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-${{ github.job }}-${{ github.event.pull_request.number }}
       cancel-in-progress: true
-    uses: iwamot/workflows/.github/workflows/dco.yml@01c3ae864f2d3e128d1c51f05a00291266471890 # v8.27.1
+    uses: iwamot/workflows/.github/workflows/dco.yml@ed8f1ddd45db8d239ce14bc8e59a954782e32374 # v8.28.0
