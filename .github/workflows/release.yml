@@ -18,10 +18,11 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-${{ github.job }}-${{ github.ref }}
       cancel-in-progress: false
-    uses: iwamot/workflows/.github/workflows/release-ghcr.yml@01c3ae864f2d3e128d1c51f05a00291266471890 # v8.27.1
+    uses: iwamot/workflows/.github/workflows/release-ghcr.yml@ed8f1ddd45db8d239ce14bc8e59a954782e32374 # v8.28.0
     with:
       tag: ${{ inputs.tag || '' }}
       allowed_endpoints: 'pypi.org:443'
+      python_import: main
     permissions:
       checks: read  # allow the shared release workflow to inspect required CI
       statuses: read  # allow inspection of required legacy commit statuses
